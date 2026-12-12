@@ -1,0 +1,6 @@
+{
+  "name": "SSO Events",
+  "description": "Event invitations, automated WhatsApp QR passes, and high-speed door check-in for SSO Hospitals.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

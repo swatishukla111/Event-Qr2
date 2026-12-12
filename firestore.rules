@@ -1,0 +1,178 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'swatiwork0019@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidOrganiserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'lastActiveAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'lastActiveAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && data.lastActiveAt is timestamp;
+    }
+
+    function isValidAllowlistMember(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'createdAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.role in ['owner', 'organiser']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidEventBackup(data, userId) {
+      return data.keys().hasAll(['ownerId', 'slug', 'name', 'payload', 'chunkCount', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'slug', 'name', 'payload', 'chunkCount', 'updatedAt'])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.slug is string
+        && data.slug.size() >= 1
+        && data.slug.size() <= 80
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 200
+        && data.payload is map
+        && data.chunkCount is int
+        && data.chunkCount >= 0
+        && data.chunkCount <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGuestChunk(data, userId) {
+      return data.keys().hasAll(['ownerId', 'chunkIndex', 'guests', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'chunkIndex', 'guests', 'updatedAt'])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.chunkIndex is int
+        && data.chunkIndex >= 0
+        && data.chunkIndex <= 100
+        && data.guests is list
+        && data.guests.size() <= 250
+        && (data.guests.size() == 0 || data.guests[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidOrganiserProfile(incoming(), userId)
+        && incoming().lastActiveAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidOrganiserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().lastActiveAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'lastActiveAt']);
+      allow delete: if isValidId(userId) && isAdmin();
+
+      match /events/{eventId} {
+        allow get: if isValidId(userId) && isValidId(eventId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(eventId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidEventBackup(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(eventId)
+          && isOwner(userId)
+          && isValidEventBackup(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['slug', 'name', 'payload', 'chunkCount', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(eventId) && isOwner(userId);
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(userId) && isValidId(eventId) && isValidId(chunkId) && isOwner(userId);
+          allow list: if isValidId(userId) && isValidId(eventId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+          allow create: if isValidId(userId)
+            && isValidId(eventId)
+            && isValidId(chunkId)
+            && isOwner(userId)
+            && exists(/databases/$(database)/documents/users/$(userId)/events/$(eventId))
+            && isValidGuestChunk(incoming(), userId)
+            && incoming().updatedAt == request.time;
+          allow update: if isValidId(userId)
+            && isValidId(eventId)
+            && isValidId(chunkId)
+            && isOwner(userId)
+            && isValidGuestChunk(incoming(), userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['chunkIndex', 'guests', 'updatedAt']);
+          allow delete: if isValidId(userId) && isValidId(eventId) && isValidId(chunkId) && isOwner(userId);
+        }
+      }
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidAllowlistMember(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId)
+        && isAdmin()
+        && isValidAllowlistMember(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role']);
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+  }
+}

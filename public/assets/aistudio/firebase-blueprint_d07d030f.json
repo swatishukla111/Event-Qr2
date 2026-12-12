@@ -1,0 +1,103 @@
+{
+  "entities": {
+    "OrganiserProfile": {
+      "title": "Organiser Profile",
+      "description": "Private profile for an authenticated SSO Events organiser.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "lastActiveAt"]
+    },
+    "AllowlistMember": {
+      "title": "Allowlist Member",
+      "description": "Admin-managed allow-list entry controlling organiser dashboard access.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "organiser"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "EventBackup": {
+      "title": "Event Backup",
+      "description": "Organiser event metadata and layout backed up in Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "payload": { "type": "object" },
+        "chunkCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "slug", "name", "payload", "chunkCount", "updatedAt"]
+    },
+    "GuestChunkBackup": {
+      "title": "Guest Chunk Backup",
+      "description": "Chunk of up to 250 guests backed up under an organiser event.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "number" },
+        "guests": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "chunkIndex", "guests", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/OrganiserProfile" },
+      "description": "Private organiser profile document isolated by user ID."
+    },
+    "/users/{userId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/EventBackup" },
+      "description": "Organiser-owned event configuration backup."
+    },
+    "/users/{userId}/events/{eventId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/GuestChunkBackup" },
+      "description": "Organiser-owned guest list backup chunks."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AllowlistMember" },
+      "description": "Bootstrapped owner and admin membership records."
+    }
+  }
+}

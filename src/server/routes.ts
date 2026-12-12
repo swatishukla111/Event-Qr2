@@ -1,0 +1,2925 @@
+import type Database from 'better-sqlite3';
+import crypto from 'node:crypto';
+import ExcelJS from 'exceljs';
+import express, { type Request, type Response } from 'express';
+import multer from 'multer';
+import Papa from 'papaparse';
+import {
+  checkPinRateLimit,
+  clearPinAttempts,
+  createOrganiserMiddleware,
+  createStaffMiddleware,
+  createStaffSession,
+  getClientDeviceKey,
+  recordFailedPinAttempt,
+  type OrganiserRequest,
+  type StaffRequest,
+} from './auth.ts';
+import {
+  DEFAULT_SCANNER_PIN,
+  claimCheckinMsgForGuest,
+  generateBridgeToken,
+  generateUniquePassIdForEvent,
+  getDefaultEventPayload,
+  logActivity,
+  makeUniqueEventSlug,
+  parseEventPassLayout,
+  performAtomicCheckIn,
+  rememberDeletedGuest,
+  type EventRow,
+  type GuestRow,
+} from './db.ts';
+import {
+  DEFAULT_NO_PHRASES,
+  DEFAULT_YES_PHRASES,
+  cleanGuestName,
+  cleanPhoneNumber,
+  sanitizePassPrefix,
+  type PassLayout,
+} from './domain.ts';
+import { renderDefaultPassArtwork, renderOrLoadPassPng, renderPassPngBuffer } from './passRenderer.ts';
+import { generateAppsScriptCode, processBridgeSync, signCheckinNote } from './bridgeScript.ts';
+import { setInMemorySheetsToken, syncGoogleSheetForEvent } from './sheets.ts';
+import { formatIst, getIstDayUtcBounds, nowUtcIso } from './time.ts';
+import {
+  fetchTubelightTemplates,
+  getTubelightCredentials,
+  loginTubelight,
+  saveTubelightCredentials,
+  sendWhatsAppTemplate,
+} from './tubelight.ts';
+import {
+  applyGuestRsvpDecision,
+  assessAppUrlForWhatsApp,
+  buildEventInviteImageUrl,
+  buildGuestPassImageUrl,
+  computeWebhookEventHash,
+  getPublicBaseUrl,
+  getTodaySendCount,
+  processWebhookEvent,
+  recordIncomingWebhook,
+  sendCheckinMessageToGuest,
+  sendInviteToGuest,
+  sendPassToGuest,
+  sendReminderToGuest,
+  sendThankyouToGuest,
+} from './workers.ts';
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+});
+
+function isValidImageBuffer(buf: Buffer): 'image/png' | 'image/jpeg' | null {
+  if (buf.length < 8) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  return null;
+}
+
+function timingSafeMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// Simple fixed-window in-memory rate limiter for public routes
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+  return (req: Request, res: Response, next: express.NextFunction) => {
+    const ip =
+      (typeof req.headers['x-forwarded-for'] === 'string' && req.headers['x-forwarded-for'].split(',')[0].trim()) ||
+      req.ip ||
+      'unknown';
+    const now = Date.now();
+    const cur = hits.get(ip);
+    if (!cur || now >= cur.resetAt) {
+      hits.set(ip, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (cur.count >= maxRequests) {
+      res.status(429).json({ error: 'Too many requests. Please slow down.' });
+      return;
+    }
+    cur.count += 1;
+    next();
+  };
+}
+
+function normalizeBodyVars(val: unknown, fallback: 'none' | 'guest_name'): 'none' | 'guest_name' {
+  if (val === 'none' || val === 'guest_name') return val;
+  return fallback;
+}
+
+interface MessageLogSummaryRow {
+  id: number;
+  guest_id: number | null;
+  kind: string;
+  status: string;
+  error_code: string;
+  error_detail: string;
+  raw_response: string;
+  updated_at: string;
+}
+
+interface GuestDeliveryMeta {
+  inviteError?: string;
+  passError?: string;
+  reminderError?: string;
+  checkinMsgError?: string;
+  thankyouError?: string;
+  latestDelivery?: {
+    kind: string;
+    status: string;
+    errorCode: string;
+    errorDetail: string;
+    rawResponse: string;
+    updatedIst: string;
+  } | null;
+}
+
+function formatLogError(row: MessageLogSummaryRow): string {
+  const code = row.error_code.trim();
+  const detail = row.error_detail.trim();
+  if (code && detail && !detail.includes(code)) return `[${code}] ${detail}`;
+  return detail || (code ? `Error ${code}` : 'Delivery failed');
+}
+
+function buildGuestDeliveryMetaMap(
+  db: Database.Database,
+  eventId: number,
+  guestIds?: number[],
+): Map<number, GuestDeliveryMeta> {
+  if (guestIds && guestIds.length === 0) {
+    return new Map();
+  }
+  const rows = guestIds
+    ? (db
+        .prepare(
+          `SELECT id, guest_id, kind, status, error_code, error_detail, raw_response, updated_at
+           FROM message_logs
+           WHERE event_id = ? AND guest_id IN (${guestIds.map(() => '?').join(',')})
+           ORDER BY id DESC`,
+        )
+        .all(eventId, ...guestIds) as MessageLogSummaryRow[])
+    : (db
+        .prepare(
+          `SELECT id, guest_id, kind, status, error_code, error_detail, raw_response, updated_at
+           FROM message_logs
+           WHERE event_id = ? AND guest_id IS NOT NULL
+           ORDER BY id DESC
+           LIMIT 5000`,
+        )
+        .all(eventId) as MessageLogSummaryRow[]);
+
+  const map = new Map<number, GuestDeliveryMeta>();
+  for (const r of rows) {
+    if (!r.guest_id) continue;
+    let meta = map.get(r.guest_id);
+    if (!meta) {
+      meta = {
+        latestDelivery: {
+          kind: r.kind,
+          status: r.status,
+          errorCode: r.error_code,
+          errorDetail: r.error_detail,
+          rawResponse: r.raw_response,
+          updatedIst: formatIst(r.updated_at),
+        },
+      };
+      map.set(r.guest_id, meta);
+    }
+    if (r.kind === 'invite' && meta.inviteError === undefined) {
+      meta.inviteError = r.status === 'failed' ? formatLogError(r) : '';
+    } else if (r.kind === 'pass' && meta.passError === undefined) {
+      meta.passError = r.status === 'failed' ? formatLogError(r) : '';
+    } else if ((r.kind === 'reminder' || r.kind.startsWith('reminder_')) && meta.reminderError === undefined) {
+      meta.reminderError = r.status === 'failed' ? formatLogError(r) : '';
+    } else if (r.kind === 'checkin_msg' && meta.checkinMsgError === undefined) {
+      meta.checkinMsgError = r.status === 'failed' ? formatLogError(r) : '';
+    } else if (r.kind === 'thankyou' && meta.thankyouError === undefined) {
+      meta.thankyouError = r.status === 'failed' ? formatLogError(r) : '';
+    }
+  }
+  return map;
+}
+
+function getSingleGuestDeliveryMeta(db: Database.Database, guestId: number): GuestDeliveryMeta | undefined {
+  const rows = db
+    .prepare(
+      `SELECT id, guest_id, kind, status, error_code, error_detail, raw_response, updated_at
+       FROM message_logs
+       WHERE guest_id = ?
+       ORDER BY id DESC
+       LIMIT 20`,
+    )
+    .all(guestId) as MessageLogSummaryRow[];
+  if (rows.length === 0) return undefined;
+  const latest = rows[0];
+  const meta: GuestDeliveryMeta = {
+    latestDelivery: {
+      kind: latest.kind,
+      status: latest.status,
+      errorCode: latest.error_code,
+      errorDetail: latest.error_detail,
+      rawResponse: latest.raw_response,
+      updatedIst: formatIst(latest.updated_at),
+    },
+  };
+  for (const r of rows) {
+    if (r.kind === 'invite' && meta.inviteError === undefined) {
+      meta.inviteError = r.status === 'failed' ? formatLogError(r) : '';
+    } else if (r.kind === 'pass' && meta.passError === undefined) {
+      meta.passError = r.status === 'failed' ? formatLogError(r) : '';
+    } else if ((r.kind === 'reminder' || r.kind.startsWith('reminder_')) && meta.reminderError === undefined) {
+      meta.reminderError = r.status === 'failed' ? formatLogError(r) : '';
+    } else if (r.kind === 'checkin_msg' && meta.checkinMsgError === undefined) {
+      meta.checkinMsgError = r.status === 'failed' ? formatLogError(r) : '';
+    } else if (r.kind === 'thankyou' && meta.thankyouError === undefined) {
+      meta.thankyouError = r.status === 'failed' ? formatLogError(r) : '';
+    }
+  }
+  return meta;
+}
+
+function serializeEvent(ev: EventRow) {
+  let yesPhrases = DEFAULT_YES_PHRASES;
+  let noPhrases = DEFAULT_NO_PHRASES;
+  try {
+    yesPhrases = JSON.parse(ev.yes_phrases_json) as string[];
+    noPhrases = JSON.parse(ev.no_phrases_json) as string[];
+  } catch {
+    // defaults
+  }
+  return {
+    id: ev.id,
+    slug: ev.slug,
+    name: ev.name,
+    eventDate: ev.event_date,
+    startTime: ev.start_time,
+    endTime: ev.end_time,
+    venueName: ev.venue_name,
+    venueAddress: ev.venue_address,
+    status: ev.status,
+    staffPin: ev.staff_pin,
+    passPrefix: ev.pass_prefix,
+    inviteImageUrl: ev.invite_image_url,
+    hasUploadedInviteImage: Boolean(ev.invite_image_blob && ev.invite_image_blob.length > 0),
+    hasUploadedArtwork: Boolean(ev.pass_artwork_blob && ev.pass_artwork_blob.length > 0),
+    passLayout: parseEventPassLayout(ev.pass_layout_json),
+    templateInvite: ev.template_invite,
+    templateInviteBodyVars: normalizeBodyVars(ev.template_invite_body_vars, 'none'),
+    templatePass: ev.template_pass,
+    templatePassBodyVars: normalizeBodyVars(ev.template_pass_body_vars, 'guest_name'),
+    templateReminder: ev.template_reminder,
+    templateReminderBodyVars: normalizeBodyVars(ev.template_reminder_body_vars, 'guest_name'),
+    templateReminder2: ev.template_reminder_2 ?? '',
+    templateReminder2BodyVars: normalizeBodyVars(ev.template_reminder_2_body_vars, 'guest_name'),
+    templateReminder3: ev.template_reminder_3 ?? '',
+    templateReminder3BodyVars: normalizeBodyVars(ev.template_reminder_3_body_vars, 'guest_name'),
+    templateCheckin: ev.template_checkin ?? '',
+    templateCheckinBodyVars: normalizeBodyVars(ev.template_checkin_body_vars, 'guest_name'),
+    sendOnCheckin: ev.send_on_checkin === 1,
+    templateThankyou: ev.template_thankyou ?? '',
+    templateThankyouBodyVars: normalizeBodyVars(ev.template_thankyou_body_vars, 'guest_name'),
+    templateLanguage: ev.template_language,
+    dailyCap: ev.daily_cap,
+    sendRateMs: ev.send_rate_ms,
+    sendConcurrency: ev.send_concurrency || 2,
+    qrOnYes: ev.qr_on_yes === 1,
+    practiceMode: ev.practice_mode === 1,
+    yesPhrases,
+    noPhrases,
+    sheetId: ev.sheet_id,
+    sheetTab: ev.sheet_tab || 'qr_invite',
+    sheetAutoSync: ev.sheet_auto_sync === 1,
+    sheetLastSyncAt: ev.sheet_last_sync_at,
+    sheetLastSyncIst: formatIst(ev.sheet_last_sync_at),
+    sheetLastError: ev.sheet_last_error,
+    appsScriptUrl: ev.apps_script_url ?? '',
+    bridgeToken: ev.bridge_token ?? '',
+    createdAt: ev.created_at,
+    updatedAt: ev.updated_at,
+  };
+}
+
+function serializeGuest(g: GuestRow, deliveryMeta?: GuestDeliveryMeta) {
+  return {
+    id: g.id,
+    eventId: g.event_id,
+    name: g.name,
+    phone: g.phone,
+    passId: g.pass_id,
+    rsvp: g.rsvp,
+    rsvpAt: g.rsvp_at,
+    rsvpIst: formatIst(g.rsvp_at),
+    inviteStatus: g.invite_status,
+    inviteAt: g.invite_at,
+    inviteIst: formatIst(g.invite_at),
+    passStatus: g.pass_status,
+    passAt: g.pass_at,
+    passIst: formatIst(g.pass_at),
+    reminderStatus: g.reminder_status,
+    reminderAt: g.reminder_at,
+    reminderIst: formatIst(g.reminder_at),
+    reminderCount: g.reminder_count ?? 0,
+    reminder1At: g.reminder_1_at ?? null,
+    reminder1Ist: formatIst(g.reminder_1_at),
+    reminder2At: g.reminder_2_at ?? null,
+    reminder2Ist: formatIst(g.reminder_2_at),
+    reminder3At: g.reminder_3_at ?? null,
+    reminder3Ist: formatIst(g.reminder_3_at),
+    checkinMsgStatus: g.checkin_msg_status || 'not_sent',
+    checkinMsgAt: g.checkin_msg_at ?? null,
+    checkinMsgIst: formatIst(g.checkin_msg_at),
+    thankyouStatus: g.thankyou_status || 'not_sent',
+    thankyouAt: g.thankyou_at ?? null,
+    thankyouIst: formatIst(g.thankyou_at),
+    checkedInAt: g.checked_in_at,
+    checkedInIst: formatIst(g.checked_in_at),
+    checkedInBy: g.checked_in_by ?? '',
+    remarks: g.remarks,
+    lastError: g.last_error,
+    lastResult: g.last_result,
+    inviteError: deliveryMeta?.inviteError || (g.invite_status === 'failed' ? g.last_error : ''),
+    passError: deliveryMeta?.passError || (g.pass_status === 'failed' ? g.last_error : ''),
+    reminderError: deliveryMeta?.reminderError || (g.reminder_status === 'failed' ? g.last_error : ''),
+    checkinMsgError: deliveryMeta?.checkinMsgError || (g.checkin_msg_status === 'failed' ? g.last_error : ''),
+    thankyouError: deliveryMeta?.thankyouError || (g.thankyou_status === 'failed' ? g.last_error : ''),
+    latestDelivery: deliveryMeta?.latestDelivery ?? null,
+    createdAt: g.created_at,
+    updatedAt: g.updated_at,
+  };
+}
+
+function csvEscape(val: unknown): string {
+  const s = String(val ?? '');
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function registerAppRoutes(
+  app: express.Express,
+  db: Database.Database,
+  secrets: { passIdSecret: string; webhookToken: string; localPort?: number },
+): void {
+  const requireOrganiser = createOrganiserMiddleware(db);
+  const requireStaff = createStaffMiddleware(db);
+
+  const publicPassLimiter = createRateLimiter(300, 60_000);
+  const webhookLimiter = createRateLimiter(600, 60_000);
+  const scannerLimiter = createRateLimiter(900, 60_000);
+  const authLimiter = createRateLimiter(60, 60_000);
+
+  // --------------------------------------------------------------------------
+  // 1. PUBLIC PASS PNG (/pass/<PassID>.png) — Section 7
+  // --------------------------------------------------------------------------
+  app.get('/pass/:passFile', publicPassLimiter, async (req: Request, res: Response) => {
+    try {
+      const rawFile = String(req.params.passFile ?? '');
+      if (!rawFile.endsWith('.png')) {
+        res.status(404).send('Not found');
+        return;
+      }
+      const passId = rawFile.slice(0, -4).trim();
+      if (!/^[A-Z]{2,4}\d{4}[a-z]{3}$/.test(passId)) {
+        res.status(404).send('Not found');
+        return;
+      }
+
+      const row = db
+        .prepare(
+          `SELECT g.*, e.status AS event_status
+           FROM guests g
+           JOIN events e ON e.id = g.event_id
+           WHERE g.pass_id = ?
+           ORDER BY CASE WHEN e.status = 'live' THEN 0 ELSE 1 END, g.id DESC
+           LIMIT 1`,
+        )
+        .get(passId) as (GuestRow & { event_status: string }) | undefined;
+
+      if (!row) {
+        res.status(404).send('Not found');
+        return;
+      }
+
+      const event = db.prepare('SELECT * FROM events WHERE id = ?').get(row.event_id) as EventRow | undefined;
+      if (!event) {
+        res.status(404).send('Not found');
+        return;
+      }
+
+      const png = await renderOrLoadPassPng({
+        eventId: event.id,
+        eventName: event.name,
+        venueName: event.venue_name,
+        eventDateLabel: formatIst(`${event.event_date}T${event.start_time}:00+05:30`).split(',')[0] || event.event_date,
+        passId: row.pass_id,
+        guestName: row.name,
+        artworkBuffer: event.pass_artwork_blob,
+        layout: parseEventPassLayout(event.pass_layout_json),
+      });
+
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.status(200).send(png);
+    } catch (err) {
+      console.error('Pass PNG generation error:', err);
+      res.status(500).send('Unable to generate pass');
+    }
+  });
+
+  // Public invite image endpoint (used when organiser uploads invite banner directly)
+  app.get('/api/public/events/:slug/invite-image.png', publicPassLimiter, (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db.prepare('SELECT * FROM events WHERE slug = ?').get(slug) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).send('Not found');
+      return;
+    }
+    if (ev.invite_image_blob && ev.invite_image_blob.length > 0) {
+      res.setHeader('Content-Type', ev.invite_image_mime || 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.status(200).send(ev.invite_image_blob);
+      return;
+    }
+    const fallback = renderDefaultPassArtwork(ev.name, ev.venue_name, ev.event_date);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).send(fallback);
+  });
+
+  // --------------------------------------------------------------------------
+  // 2. TUBELIGHT WEBHOOK (/webhook/tubelight/:token) — Section 9.2
+  // --------------------------------------------------------------------------
+  app.post('/webhook/tubelight/:token', webhookLimiter, (req: Request, res: Response) => {
+    const provided = String(req.params.token ?? '');
+    if (!timingSafeMatch(provided, secrets.webhookToken)) {
+      res.status(403).json({ error: 'Invalid webhook token' });
+      return;
+    }
+
+    const payload = req.body ?? {};
+    const { duplicate, webhookId } = recordIncomingWebhook(db, payload);
+
+    // Always reply 200 within 2 seconds before doing external or slow work
+    res.status(200).json({ ok: true, duplicate });
+
+    if (!duplicate) {
+      const reqOrigin = `${req.protocol}://${req.get('host')}`;
+      const baseUrl = getPublicBaseUrl(reqOrigin);
+      setImmediate(() => {
+        void processWebhookEvent(db, webhookId, baseUrl);
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // 3. DOOR SCANNER API (/api/scan/:slug/*) — Section 10
+  // --------------------------------------------------------------------------
+  app.get('/api/scan/:slug/info', scannerLimiter, (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db
+      .prepare('SELECT id, slug, name, event_date, start_time, end_time, venue_name, venue_address, status FROM events WHERE slug = ?')
+      .get(slug) as
+      | {
+          id: number;
+          slug: string;
+          name: string;
+          event_date: string;
+          start_time: string;
+          end_time: string;
+          venue_name: string;
+          venue_address: string;
+          status: string;
+        }
+      | undefined;
+
+    if (!ev) {
+      res.status(404).json({ error: 'Event scanner link not found.' });
+      return;
+    }
+
+    res.json({
+      event: {
+        id: ev.id,
+        slug: ev.slug,
+        name: ev.name,
+        eventDate: ev.event_date,
+        startTime: ev.start_time,
+        endTime: ev.end_time,
+        venueName: ev.venue_name,
+        venueAddress: ev.venue_address,
+        status: ev.status,
+      },
+    });
+  });
+
+  app.post('/api/scan/:slug/login', scannerLimiter, (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db.prepare('SELECT id, name, staff_pin, status FROM events WHERE slug = ?').get(slug) as
+      | { id: number; name: string; staff_pin: string; status: string }
+      | undefined;
+
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const deviceKey = getClientDeviceKey(req);
+    const rate = checkPinRateLimit(db, deviceKey, ev.id);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: 'Too many wrong PIN attempts. Please wait 10 minutes before trying again.',
+      });
+      return;
+    }
+
+    const pin = String(req.body?.pin ?? '').trim();
+    const staffName = String(req.body?.staffName ?? '').trim().replace(/\s+/g, ' ');
+
+    if (!staffName || staffName.length < 2 || staffName.length > 60) {
+      res.status(400).json({ error: 'Please enter your name (2 to 60 characters).' });
+      return;
+    }
+
+    if (!/^\d{6}$/.test(pin) || !timingSafeMatch(pin, ev.staff_pin)) {
+      recordFailedPinAttempt(db, deviceKey, ev.id);
+      const after = checkPinRateLimit(db, deviceKey, ev.id);
+      res.status(401).json({
+        error:
+          after.remainingAttempts > 0
+            ? `Incorrect 6-digit PIN. ${after.remainingAttempts} attempt(s) remaining.`
+            : 'Too many wrong PIN attempts. Please wait 10 minutes before trying again.',
+      });
+      return;
+    }
+
+    clearPinAttempts(db, deviceKey, ev.id);
+    const session = createStaffSession(db, ev.id, staffName);
+    logActivity(db, ev.id, staffName, 'staff_signin', `${staffName} signed in to the door scanner.`);
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      staffName,
+      eventStatus: ev.status,
+    });
+  });
+
+  app.get('/api/scan/:slug/stats', scannerLimiter, requireStaff, (req: StaffRequest, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db.prepare('SELECT id, status FROM events WHERE slug = ?').get(slug) as
+      | { id: number; status: string }
+      | undefined;
+    if (!ev || ev.id !== req.staff?.eventId) {
+      res.status(403).json({ error: 'Staff session does not match this event.' });
+      return;
+    }
+
+    const counts = db
+      .prepare(
+        `SELECT
+           COUNT(*) AS totalGuests,
+           SUM(CASE WHEN checked_in_at IS NOT NULL THEN 1 ELSE 0 END) AS checkedIn
+         FROM guests
+         WHERE event_id = ?`,
+      )
+      .get(ev.id) as { totalGuests: number; checkedIn: number | null };
+
+    res.json({
+      totalGuests: counts.totalGuests ?? 0,
+      checkedIn: counts.checkedIn ?? 0,
+      eventStatus: ev.status,
+    });
+  });
+
+  app.get('/api/scan/:slug/search', scannerLimiter, requireStaff, (req: StaffRequest, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db.prepare('SELECT id FROM events WHERE slug = ?').get(slug) as { id: number } | undefined;
+    if (!ev || ev.id !== req.staff?.eventId) {
+      res.status(403).json({ error: 'Staff session does not match this event.' });
+      return;
+    }
+
+    const q = String(req.query.q ?? '').trim();
+    if (q.length < 2) {
+      res.json({ guests: [] });
+      return;
+    }
+
+    const digitsOnly = q.replace(/\D/g, '');
+    let rows: GuestRow[] = [];
+
+    if (digitsOnly.length >= 4 && /^\d+$/.test(q.replace(/[\s+\-()]/g, ''))) {
+      rows = db
+        .prepare(
+          `SELECT * FROM guests
+           WHERE event_id = ? AND phone LIKE ?
+           ORDER BY name ASC
+           LIMIT 25`,
+        )
+        .all(ev.id, `%${digitsOnly}%`) as GuestRow[];
+    } else {
+      rows = db
+        .prepare(
+          `SELECT * FROM guests
+           WHERE event_id = ? AND (LOWER(name) LIKE LOWER(?) OR LOWER(pass_id) LIKE LOWER(?) OR (? != '' AND LENGTH(?) >= 4 AND phone LIKE ?))
+           ORDER BY name ASC
+           LIMIT 25`,
+        )
+        .all(ev.id, `%${q}%`, `%${q}%`, digitsOnly, digitsOnly, `%${digitsOnly}%`) as GuestRow[];
+    }
+
+    res.json({
+      guests: rows.map((g) => ({
+        id: g.id,
+        name: g.name,
+        phoneTail: g.phone.slice(-4),
+        passId: g.pass_id,
+        checkedInAt: g.checked_in_at,
+        checkedInIst: formatIst(g.checked_in_at),
+        checkedInBy: g.checked_in_by ?? '',
+      })),
+    });
+  });
+
+  app.post('/api/scan/:slug/checkin', scannerLimiter, requireStaff, (req: StaffRequest, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db.prepare('SELECT * FROM events WHERE slug = ?').get(slug) as EventRow | undefined;
+    if (!ev || ev.id !== req.staff?.eventId) {
+      res.status(403).json({ error: 'Staff session does not match this event.' });
+      return;
+    }
+
+    const passId = typeof req.body?.passId === 'string' ? req.body.passId.trim() : undefined;
+    const guestId = typeof req.body?.guestId === 'number' ? req.body.guestId : undefined;
+
+    if (!passId && guestId == null) {
+      res.status(400).json({ error: 'Pass ID or guest ID is required.' });
+      return;
+    }
+
+    const outcome = performAtomicCheckIn(db, ev.id, { passId, guestId }, req.staff!.staffName);
+    if (outcome.outcome === 'welcome') {
+      const checkedInIst = formatIst(outcome.checkedInAt);
+      const checkinNote = ev.bridge_token
+        ? signCheckinNote(ev.bridge_token, {
+            eventSlug: ev.slug,
+            passId: outcome.passId,
+            name: outcome.name,
+            checkedInAt: outcome.checkedInAt,
+            checkedInIst,
+            checkedInBy: outcome.checkedInBy,
+          })
+        : null;
+
+      // Asynchronous Check-in WhatsApp message (never delays the scanner screen)
+      if (ev.send_on_checkin === 1 && ev.template_checkin.trim() && claimCheckinMsgForGuest(db, outcome.guestId)) {
+        const guestRow = db.prepare('SELECT * FROM guests WHERE id = ?').get(outcome.guestId) as GuestRow | undefined;
+        if (guestRow) {
+          const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+          setImmediate(() => {
+            void sendCheckinMessageToGuest(db, ev, guestRow, baseUrl);
+          });
+        }
+      }
+
+      res.json({
+        outcome: 'welcome',
+        name: outcome.name,
+        passId: outcome.passId,
+        checkedInAt: outcome.checkedInAt,
+        checkedInIst,
+        checkedInBy: outcome.checkedInBy,
+        checkinNote,
+        appsScriptUrl: ev.apps_script_url || '',
+      });
+      return;
+    }
+    if (outcome.outcome === 'already_checked_in') {
+      res.json({
+        outcome: 'already_checked_in',
+        name: outcome.name,
+        passId: outcome.passId,
+        checkedInAt: outcome.checkedInAt,
+        checkedInIst: formatIst(outcome.checkedInAt),
+        checkedInBy: outcome.checkedInBy,
+      });
+      return;
+    }
+    if (outcome.outcome === 'event_closed') {
+      res.status(409).json({
+        outcome: 'event_closed',
+        error: 'This event is closed. The door scanner is read-only.',
+      });
+      return;
+    }
+    res.json({ outcome: 'invalid' });
+  });
+
+  // --------------------------------------------------------------------------
+  // 3B. GOOGLE APPS SCRIPT BRIDGE (/api/bridge/:slug/sync) — Flows 1, 2, 3
+  // --------------------------------------------------------------------------
+  app.post('/api/bridge/:slug/sync', webhookLimiter, (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db.prepare('SELECT * FROM events WHERE slug = ?').get(slug) as EventRow | undefined;
+    if (!ev || !ev.bridge_token) {
+      res.status(404).json({ error: 'Event bridge not found.' });
+      return;
+    }
+    const provided = String(req.headers['x-bridge-token'] ?? req.body?.bridgeToken ?? '').trim();
+    if (!provided || !timingSafeMatch(provided, ev.bridge_token)) {
+      res.status(403).json({ error: 'Invalid bridge token.' });
+      return;
+    }
+    try {
+      const result = processBridgeSync(db, ev, secrets.passIdSecret, req.body ?? {});
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Bridge sync failed.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // 4. ORGANISER API (/api/organiser/*)
+  // --------------------------------------------------------------------------
+  app.get('/api/organiser/me', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const reqOrigin = `${req.protocol}://${req.get('host')}`;
+    const baseUrl = getPublicBaseUrl(reqOrigin);
+    const creds = getTubelightCredentials(db);
+    const eventCount = (db.prepare('SELECT COUNT(*) AS cnt FROM events').get() as { cnt: number }).cnt;
+
+    res.json({
+      email: req.organiser!.email,
+      role: req.organiser!.role,
+      webhookUrl: `${baseUrl}/webhook/tubelight/${secrets.webhookToken}`,
+      publicBaseUrl: baseUrl,
+      appUrlWarning: assessAppUrlForWhatsApp(),
+      tubelightConfigured: Boolean(creds.username && creds.password),
+      tubelightSource: creds.source,
+      tubelightUsername: creds.username,
+      hasEvents: eventCount > 0,
+      secretsConfiguredInEnv: {
+        tubelight: Boolean(process.env['TUBELIGHT_USERNAME'] && process.env['TUBELIGHT_PASSWORD']),
+        passIdSecret: Boolean(process.env['PASS_ID_SECRET']),
+        webhookToken: Boolean(process.env['WEBHOOK_TOKEN']),
+      },
+    });
+  });
+
+  app.post('/api/organiser/settings/tubelight', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const username = String(req.body?.username ?? '').trim();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!username) {
+      res.status(400).json({ error: 'Tubelight username is required.' });
+      return;
+    }
+    saveTubelightCredentials(db, username, password);
+    logActivity(db, null, req.organiser!.email, 'tubelight_credentials_updated', 'Saved Tubelight sign-in credentials.');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/organiser/settings/tubelight/test', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+    const result = await loginTubelight(db, true);
+    logActivity(
+      db,
+      null,
+      req.organiser!.email,
+      'tubelight_connection_test',
+      result.ok ? 'Tubelight connection succeeded.' : `Tubelight connection failed: ${result.error}`,
+    );
+    res.json({
+      ok: result.ok,
+      message: result.ok ? 'Connected to Tubelight portal.' : result.error || 'Connection failed.',
+    });
+  });
+
+  app.get('/api/organiser/settings/tubelight/templates', requireOrganiser, async (_req: OrganiserRequest, res: Response) => {
+    const result = await fetchTubelightTemplates(db);
+    if (!result.ok) {
+      res.status(502).json({ ok: false, error: result.error, templates: [] });
+      return;
+    }
+    res.json({ ok: true, templates: result.templates });
+  });
+
+  // Events CRUD & duplication
+  app.get('/api/organiser/events', requireOrganiser, (_req: OrganiserRequest, res: Response) => {
+    const rows = db.prepare('SELECT * FROM events ORDER BY created_at DESC').all() as EventRow[];
+    res.json({ events: rows.map(serializeEvent) });
+  });
+
+  app.post('/api/organiser/events', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const defaults = getDefaultEventPayload(String(req.body?.name ?? '').trim() || 'SSO Hospital Event');
+    const name = String(req.body?.name ?? defaults.name).trim();
+    const eventDate = String(req.body?.eventDate ?? defaults.event_date).trim();
+    const startTime = String(req.body?.startTime ?? defaults.start_time).trim();
+    const endTime = String(req.body?.endTime ?? defaults.end_time).trim();
+    const venueName = String(req.body?.venueName ?? defaults.venue_name).trim();
+    const venueAddress = String(req.body?.venueAddress ?? defaults.venue_address).trim();
+    const passPrefix = sanitizePassPrefix(req.body?.passPrefix);
+    const staffPin = /^\d{6}$/.test(String(req.body?.staffPin ?? ''))
+      ? String(req.body.staffPin)
+      : DEFAULT_SCANNER_PIN;
+    const status =
+      req.body?.status === 'draft' || req.body?.status === 'live' || req.body?.status === 'closed'
+        ? req.body.status
+        : 'live';
+    const slug = makeUniqueEventSlug(db, name);
+    const now = nowUtcIso();
+
+    const info = db
+      .prepare(
+        `INSERT INTO events
+         (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix, pass_layout_json,
+          template_invite, template_invite_body_vars, template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
+          template_reminder_2, template_reminder_2_body_vars, template_reminder_3, template_reminder_3_body_vars,
+          template_checkin, template_checkin_body_vars, send_on_checkin, template_thankyou, template_thankyou_body_vars,
+          send_rate_ms, send_concurrency, sheet_tab, apps_script_url, bridge_token,
+          yes_phrases_json, no_phrases_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        slug,
+        name,
+        eventDate,
+        startTime,
+        endTime,
+        venueName,
+        venueAddress,
+        status,
+        staffPin,
+        passPrefix,
+        defaults.pass_layout_json,
+        String(req.body?.templateInvite ?? defaults.template_invite),
+        normalizeBodyVars(req.body?.templateInviteBodyVars, defaults.template_invite_body_vars),
+        String(req.body?.templatePass ?? defaults.template_pass),
+        normalizeBodyVars(req.body?.templatePassBodyVars, defaults.template_pass_body_vars),
+        String(req.body?.templateReminder ?? defaults.template_reminder),
+        normalizeBodyVars(req.body?.templateReminderBodyVars, defaults.template_reminder_body_vars),
+        String(req.body?.templateReminder2 ?? defaults.template_reminder_2),
+        normalizeBodyVars(req.body?.templateReminder2BodyVars, defaults.template_reminder_2_body_vars),
+        String(req.body?.templateReminder3 ?? defaults.template_reminder_3),
+        normalizeBodyVars(req.body?.templateReminder3BodyVars, defaults.template_reminder_3_body_vars),
+        String(req.body?.templateCheckin ?? defaults.template_checkin),
+        normalizeBodyVars(req.body?.templateCheckinBodyVars, defaults.template_checkin_body_vars),
+        req.body?.sendOnCheckin ? 1 : 0,
+        String(req.body?.templateThankyou ?? defaults.template_thankyou),
+        normalizeBodyVars(req.body?.templateThankyouBodyVars, defaults.template_thankyou_body_vars),
+        defaults.send_rate_ms,
+        defaults.send_concurrency,
+        defaults.sheet_tab,
+        String(req.body?.appsScriptUrl ?? '').trim(),
+        generateBridgeToken(),
+        defaults.yes_phrases_json,
+        defaults.no_phrases_json,
+        now,
+        now,
+      );
+
+    const created = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(info.lastInsertRowid)) as EventRow;
+    logActivity(db, created.id, req.organiser!.email, 'event_created', `Created event "${created.name}".`);
+    res.status(201).json({ event: serializeEvent(created) });
+  });
+
+  app.patch('/api/organiser/events/:id', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const b = req.body ?? {};
+    const nextName = b.name != null ? String(b.name).trim() : ev.name;
+    const nextDate = b.eventDate != null ? String(b.eventDate).trim() : ev.event_date;
+    const nextStart = b.startTime != null ? String(b.startTime).trim() : ev.start_time;
+    const nextEnd = b.endTime != null ? String(b.endTime).trim() : ev.end_time;
+    const nextVenue = b.venueName != null ? String(b.venueName).trim() : ev.venue_name;
+    const nextAddr = b.venueAddress != null ? String(b.venueAddress).trim() : ev.venue_address;
+    const nextStatus =
+      b.status === 'draft' || b.status === 'live' || b.status === 'closed' ? b.status : ev.status;
+    const nextPin =
+      typeof b.staffPin === 'string' && /^\d{6}$/.test(b.staffPin.trim()) ? b.staffPin.trim() : ev.staff_pin;
+    const nextPrefix = b.passPrefix != null ? sanitizePassPrefix(b.passPrefix) : ev.pass_prefix;
+    const nextInviteImgUrl = b.inviteImageUrl != null ? String(b.inviteImageUrl).trim() : ev.invite_image_url;
+    const nextLayout = b.passLayout != null ? JSON.stringify(b.passLayout as PassLayout) : ev.pass_layout_json;
+    const nextTplInvite = b.templateInvite != null ? String(b.templateInvite).trim() : ev.template_invite;
+    const nextTplInviteBodyVars =
+      b.templateInviteBodyVars != null
+        ? normalizeBodyVars(b.templateInviteBodyVars, 'none')
+        : normalizeBodyVars(ev.template_invite_body_vars, 'none');
+    const nextTplPass = b.templatePass != null ? String(b.templatePass).trim() : ev.template_pass;
+    const nextTplPassBodyVars =
+      b.templatePassBodyVars != null
+        ? normalizeBodyVars(b.templatePassBodyVars, 'guest_name')
+        : normalizeBodyVars(ev.template_pass_body_vars, 'guest_name');
+    const nextTplReminder = b.templateReminder != null ? String(b.templateReminder).trim() : ev.template_reminder;
+    const nextTplReminderBodyVars =
+      b.templateReminderBodyVars != null
+        ? normalizeBodyVars(b.templateReminderBodyVars, 'guest_name')
+        : normalizeBodyVars(ev.template_reminder_body_vars, 'guest_name');
+    const nextTplReminder2 = b.templateReminder2 != null ? String(b.templateReminder2).trim() : (ev.template_reminder_2 ?? '');
+    const nextTplReminder2BodyVars =
+      b.templateReminder2BodyVars != null
+        ? normalizeBodyVars(b.templateReminder2BodyVars, 'guest_name')
+        : normalizeBodyVars(ev.template_reminder_2_body_vars, 'guest_name');
+    const nextTplReminder3 = b.templateReminder3 != null ? String(b.templateReminder3).trim() : (ev.template_reminder_3 ?? '');
+    const nextTplReminder3BodyVars =
+      b.templateReminder3BodyVars != null
+        ? normalizeBodyVars(b.templateReminder3BodyVars, 'guest_name')
+        : normalizeBodyVars(ev.template_reminder_3_body_vars, 'guest_name');
+    const nextTplCheckin = b.templateCheckin != null ? String(b.templateCheckin).trim() : (ev.template_checkin ?? '');
+    const nextTplCheckinBodyVars =
+      b.templateCheckinBodyVars != null
+        ? normalizeBodyVars(b.templateCheckinBodyVars, 'guest_name')
+        : normalizeBodyVars(ev.template_checkin_body_vars, 'guest_name');
+    const nextSendOnCheckin = b.sendOnCheckin !== undefined ? (b.sendOnCheckin ? 1 : 0) : (ev.send_on_checkin ?? 0);
+    const nextTplThankyou = b.templateThankyou != null ? String(b.templateThankyou).trim() : (ev.template_thankyou ?? '');
+    const nextTplThankyouBodyVars =
+      b.templateThankyouBodyVars != null
+        ? normalizeBodyVars(b.templateThankyouBodyVars, 'guest_name')
+        : normalizeBodyVars(ev.template_thankyou_body_vars, 'guest_name');
+    const nextTplLang = b.templateLanguage != null ? String(b.templateLanguage).trim() || 'en' : ev.template_language;
+    const nextDailyCap =
+      b.dailyCap === null || b.dailyCap === ''
+        ? null
+        : b.dailyCap !== undefined
+          ? Math.max(1, Number(b.dailyCap))
+          : ev.daily_cap;
+    const nextRateMs =
+      b.sendRateMs !== undefined ? Math.max(50, Math.min(10000, Number(b.sendRateMs))) : ev.send_rate_ms;
+    const nextConcurrency =
+      b.sendConcurrency !== undefined ? Math.max(1, Math.min(8, Number(b.sendConcurrency))) : (ev.send_concurrency || 2);
+    const nextQrOnYes = b.qrOnYes !== undefined ? (b.qrOnYes ? 1 : 0) : ev.qr_on_yes;
+    const nextPractice = b.practiceMode !== undefined ? (b.practiceMode ? 1 : 0) : ev.practice_mode;
+    const nextYesPhrases = Array.isArray(b.yesPhrases) ? JSON.stringify(b.yesPhrases) : ev.yes_phrases_json;
+    const nextNoPhrases = Array.isArray(b.noPhrases) ? JSON.stringify(b.noPhrases) : ev.no_phrases_json;
+    const nextSheetId = b.sheetId != null ? String(b.sheetId).trim() : ev.sheet_id;
+    const nextSheetTab = b.sheetTab != null ? String(b.sheetTab).trim() : ev.sheet_tab;
+    const nextSheetAuto = b.sheetAutoSync !== undefined ? (b.sheetAutoSync ? 1 : 0) : ev.sheet_auto_sync;
+    const nextAppsScriptUrl = b.appsScriptUrl != null ? String(b.appsScriptUrl).trim() : (ev.apps_script_url ?? '');
+
+    db.prepare(
+      `UPDATE events
+       SET name = ?, event_date = ?, start_time = ?, end_time = ?,
+           venue_name = ?, venue_address = ?, status = ?, staff_pin = ?,
+           pass_prefix = ?, invite_image_url = ?, pass_layout_json = ?,
+           template_invite = ?, template_invite_body_vars = ?,
+           template_pass = ?, template_pass_body_vars = ?,
+           template_reminder = ?, template_reminder_body_vars = ?,
+           template_reminder_2 = ?, template_reminder_2_body_vars = ?,
+           template_reminder_3 = ?, template_reminder_3_body_vars = ?,
+           template_checkin = ?, template_checkin_body_vars = ?, send_on_checkin = ?,
+           template_thankyou = ?, template_thankyou_body_vars = ?,
+           template_language = ?,
+           daily_cap = ?, send_rate_ms = ?, send_concurrency = ?, qr_on_yes = ?, practice_mode = ?,
+           yes_phrases_json = ?, no_phrases_json = ?,
+           sheet_id = ?, sheet_tab = ?, sheet_auto_sync = ?, apps_script_url = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      nextName,
+      nextDate,
+      nextStart,
+      nextEnd,
+      nextVenue,
+      nextAddr,
+      nextStatus,
+      nextPin,
+      nextPrefix,
+      nextInviteImgUrl,
+      nextLayout,
+      nextTplInvite,
+      nextTplInviteBodyVars,
+      nextTplPass,
+      nextTplPassBodyVars,
+      nextTplReminder,
+      nextTplReminderBodyVars,
+      nextTplReminder2,
+      nextTplReminder2BodyVars,
+      nextTplReminder3,
+      nextTplReminder3BodyVars,
+      nextTplCheckin,
+      nextTplCheckinBodyVars,
+      nextSendOnCheckin,
+      nextTplThankyou,
+      nextTplThankyouBodyVars,
+      nextTplLang,
+      nextDailyCap,
+      nextRateMs,
+      nextConcurrency,
+      nextQrOnYes,
+      nextPractice,
+      nextYesPhrases,
+      nextNoPhrases,
+      nextSheetId,
+      nextSheetTab,
+      nextSheetAuto,
+      nextAppsScriptUrl,
+      nowUtcIso(),
+      id,
+    );
+
+    const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow;
+    logActivity(db, id, req.organiser!.email, 'event_updated', `Updated settings for "${updated.name}".`);
+    res.json({ event: serializeEvent(updated) });
+  });
+
+  app.post('/api/organiser/events/:id/duplicate', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const newName = `${ev.name} (Copy)`;
+    const slug = makeUniqueEventSlug(db, newName);
+    const now = nowUtcIso();
+    const info = db
+      .prepare(
+        `INSERT INTO events
+         (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix,
+          invite_image_url, invite_image_blob, invite_image_mime, pass_artwork_blob, pass_artwork_mime, pass_layout_json,
+          template_invite, template_invite_body_vars, template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
+          template_reminder_2, template_reminder_2_body_vars, template_reminder_3, template_reminder_3_body_vars,
+          template_checkin, template_checkin_body_vars, send_on_checkin, template_thankyou, template_thankyou_body_vars,
+          template_language, daily_cap, send_rate_ms, send_concurrency, qr_on_yes,
+          practice_mode, bridge_token, yes_phrases_json, no_phrases_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        slug,
+        newName,
+        ev.event_date,
+        ev.start_time,
+        ev.end_time,
+        ev.venue_name,
+        ev.venue_address,
+        DEFAULT_SCANNER_PIN,
+        ev.pass_prefix,
+        ev.invite_image_url,
+        ev.invite_image_blob,
+        ev.invite_image_mime,
+        ev.pass_artwork_blob,
+        ev.pass_artwork_mime,
+        ev.pass_layout_json,
+        ev.template_invite,
+        normalizeBodyVars(ev.template_invite_body_vars, 'none'),
+        ev.template_pass,
+        normalizeBodyVars(ev.template_pass_body_vars, 'guest_name'),
+        ev.template_reminder,
+        normalizeBodyVars(ev.template_reminder_body_vars, 'guest_name'),
+        ev.template_reminder_2 ?? '',
+        normalizeBodyVars(ev.template_reminder_2_body_vars, 'guest_name'),
+        ev.template_reminder_3 ?? '',
+        normalizeBodyVars(ev.template_reminder_3_body_vars, 'guest_name'),
+        ev.template_checkin ?? '',
+        normalizeBodyVars(ev.template_checkin_body_vars, 'guest_name'),
+        ev.send_on_checkin ?? 0,
+        ev.template_thankyou ?? '',
+        normalizeBodyVars(ev.template_thankyou_body_vars, 'guest_name'),
+        ev.template_language,
+        ev.daily_cap,
+        ev.send_rate_ms,
+        ev.send_concurrency || 2,
+        ev.qr_on_yes,
+        ev.practice_mode,
+        generateBridgeToken(),
+        ev.yes_phrases_json,
+        ev.no_phrases_json,
+        now,
+        now,
+      );
+
+    const created = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(info.lastInsertRowid)) as EventRow;
+    logActivity(db, created.id, req.organiser!.email, 'event_duplicated', `Duplicated "${ev.name}" into "${created.name}".`);
+    res.status(201).json({ event: serializeEvent(created) });
+  });
+
+  // Artwork & Invite Image Upload + Preview
+  app.post(
+    '/api/organiser/events/:id/artwork',
+    requireOrganiser,
+    upload.single('file'),
+    (req: OrganiserRequest, res: Response) => {
+      const id = Number(req.params.id);
+      const ev = db.prepare('SELECT id FROM events WHERE id = ?').get(id) as { id: number } | undefined;
+      if (!ev) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!req.file?.buffer) {
+        res.status(400).json({ error: 'No image file received.' });
+        return;
+      }
+      const mime = isValidImageBuffer(req.file.buffer);
+      if (!mime) {
+        res.status(400).json({ error: 'Artwork must be a valid PNG or JPEG image.' });
+        return;
+      }
+      db.prepare('UPDATE events SET pass_artwork_blob = ?, pass_artwork_mime = ?, updated_at = ? WHERE id = ?').run(
+        req.file.buffer,
+        mime,
+        nowUtcIso(),
+        id,
+      );
+      logActivity(db, id, req.organiser!.email, 'artwork_uploaded', 'Uploaded new pass artwork.');
+      res.json({ ok: true });
+    },
+  );
+
+  app.post(
+    '/api/organiser/events/:id/invite-image',
+    requireOrganiser,
+    upload.single('file'),
+    (req: OrganiserRequest, res: Response) => {
+      const id = Number(req.params.id);
+      const ev = db.prepare('SELECT id FROM events WHERE id = ?').get(id) as { id: number } | undefined;
+      if (!ev) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!req.file?.buffer) {
+        res.status(400).json({ error: 'No image file received.' });
+        return;
+      }
+      const mime = isValidImageBuffer(req.file.buffer);
+      if (!mime) {
+        res.status(400).json({ error: 'Invitation image must be a valid PNG or JPEG image.' });
+        return;
+      }
+      db.prepare('UPDATE events SET invite_image_blob = ?, invite_image_mime = ?, updated_at = ? WHERE id = ?').run(
+        req.file.buffer,
+        mime,
+        nowUtcIso(),
+        id,
+      );
+      logActivity(db, id, req.organiser!.email, 'invite_image_uploaded', 'Uploaded invitation header picture.');
+      res.json({ ok: true });
+    },
+  );
+
+  app.get('/api/organiser/events/:id/artwork.png', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).send('Not found');
+      return;
+    }
+    if (ev.pass_artwork_blob && ev.pass_artwork_blob.length > 0) {
+      res.setHeader('Content-Type', ev.pass_artwork_mime || 'image/png');
+      res.send(ev.pass_artwork_blob);
+      return;
+    }
+    const def = renderDefaultPassArtwork(ev.name, ev.venue_name, ev.event_date);
+    res.setHeader('Content-Type', 'image/png');
+    res.send(def);
+  });
+
+  app.post('/api/organiser/events/:id/preview-pass', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const sampleName = cleanGuestName(req.body?.sampleName || 'Dr. Ananya Deshmukh');
+    const layout = (req.body?.layout as PassLayout) || parseEventPassLayout(ev.pass_layout_json);
+    const samplePassId = `${sanitizePassPrefix(ev.pass_prefix)}0798ksb`;
+
+    const png = await renderPassPngBuffer({
+      eventId: ev.id,
+      eventName: ev.name,
+      venueName: ev.venue_name,
+      eventDateLabel: ev.event_date,
+      passId: samplePassId,
+      guestName: sampleName,
+      artworkBuffer: ev.pass_artwork_blob,
+      layout,
+    });
+
+    res.setHeader('Content-Type', 'image/png');
+    res.send(png);
+  });
+
+  function computeEventGuestCounts(eventId: number) {
+    const cutoff15m = new Date(Date.now() - 15 * 60_000).toISOString();
+    const cutoff60m = new Date(Date.now() - 60 * 60_000).toISOString();
+    const row = db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN invite_status IN ('sent', 'delivered', 'read', 'practice') THEN 1 ELSE 0 END) AS inviteSent,
+           SUM(CASE WHEN invite_status IN ('delivered', 'read') THEN 1 ELSE 0 END) AS inviteDelivered,
+           SUM(CASE WHEN invite_status = 'failed' THEN 1 ELSE 0 END) AS inviteFailed,
+           SUM(CASE WHEN invite_status IN ('not_invited', 'failed') THEN 1 ELSE 0 END) AS inviteUnreceived,
+           SUM(CASE WHEN rsvp = 'yes' THEN 1 ELSE 0 END) AS saidYes,
+           SUM(CASE WHEN rsvp = 'no' THEN 1 ELSE 0 END) AS saidNo,
+           SUM(CASE WHEN rsvp = '' OR rsvp IS NULL THEN 1 ELSE 0 END) AS noAnswer,
+           SUM(CASE WHEN pass_status IN ('sent', 'delivered', 'read', 'practice') THEN 1 ELSE 0 END) AS qrSent,
+           SUM(CASE WHEN pass_status IN ('delivered', 'read') THEN 1 ELSE 0 END) AS qrDelivered,
+           SUM(CASE WHEN pass_status = 'failed' THEN 1 ELSE 0 END) AS qrFailed,
+           SUM(CASE WHEN rsvp = 'yes' AND pass_status IN ('not_sent', 'failed', 'retry_wait', 'claiming') THEN 1 ELSE 0 END) AS qrUnreceived,
+           SUM(CASE WHEN reminder_1_at IS NOT NULL OR (reminder_count >= 1) OR reminder_status IN ('sent', 'delivered', 'read', 'practice') THEN 1 ELSE 0 END) AS reminder1Sent,
+           SUM(CASE WHEN reminder_2_at IS NOT NULL OR reminder_count >= 2 THEN 1 ELSE 0 END) AS reminder2Sent,
+           SUM(CASE WHEN reminder_3_at IS NOT NULL OR reminder_count >= 3 THEN 1 ELSE 0 END) AS reminder3Sent,
+           SUM(CASE WHEN invite_status IN ('sent', 'delivered', 'read', 'practice') AND reminder_1_at IS NULL THEN 1 ELSE 0 END) AS reminder1Unreceived,
+           SUM(CASE WHEN invite_status IN ('sent', 'delivered', 'read', 'practice') AND reminder_2_at IS NULL THEN 1 ELSE 0 END) AS reminder2Unreceived,
+           SUM(CASE WHEN invite_status IN ('sent', 'delivered', 'read', 'practice') AND reminder_3_at IS NULL THEN 1 ELSE 0 END) AS reminder3Unreceived,
+           SUM(CASE WHEN checked_in_at IS NOT NULL THEN 1 ELSE 0 END) AS checkedIn,
+           SUM(CASE WHEN checkin_msg_status IN ('sent', 'delivered', 'read', 'practice') THEN 1 ELSE 0 END) AS checkinMsgSent,
+           SUM(CASE WHEN thankyou_status IN ('sent', 'delivered', 'read', 'practice') THEN 1 ELSE 0 END) AS thankyouSent,
+           SUM(CASE WHEN checked_in_at IS NOT NULL AND checked_in_at >= ? THEN 1 ELSE 0 END) AS checkedInLast15m,
+           SUM(CASE WHEN checked_in_at IS NOT NULL AND checked_in_at >= ? THEN 1 ELSE 0 END) AS checkedInLast60m
+         FROM guests
+         WHERE event_id = ?`,
+      )
+      .get(cutoff15m, cutoff60m, eventId) as Record<string, number | null>;
+
+    return {
+      total: row.total ?? 0,
+      inviteSent: row.inviteSent ?? 0,
+      inviteDelivered: row.inviteDelivered ?? 0,
+      inviteFailed: row.inviteFailed ?? 0,
+      inviteUnreceived: row.inviteUnreceived ?? 0,
+      saidYes: row.saidYes ?? 0,
+      saidNo: row.saidNo ?? 0,
+      noAnswer: row.noAnswer ?? 0,
+      qrSent: row.qrSent ?? 0,
+      qrDelivered: row.qrDelivered ?? 0,
+      qrFailed: row.qrFailed ?? 0,
+      qrUnreceived: row.qrUnreceived ?? 0,
+      reminder1Sent: row.reminder1Sent ?? 0,
+      reminder2Sent: row.reminder2Sent ?? 0,
+      reminder3Sent: row.reminder3Sent ?? 0,
+      reminder1Unreceived: row.reminder1Unreceived ?? 0,
+      reminder2Unreceived: row.reminder2Unreceived ?? 0,
+      reminder3Unreceived: row.reminder3Unreceived ?? 0,
+      checkedIn: row.checkedIn ?? 0,
+      checkinMsgSent: row.checkinMsgSent ?? 0,
+      thankyouSent: row.thankyouSent ?? 0,
+      checkedInLast15m: row.checkedInLast15m ?? 0,
+      checkedInLast60m: row.checkedInLast60m ?? 0,
+    };
+  }
+
+  // Guests list, SQL-aggregated counts, pagination (20,000+ ready), needs attention, batches
+  app.get('/api/organiser/events/:id/guests', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const search = String(req.query.search ?? '').trim();
+    const filter = String(req.query.filter ?? 'all').trim();
+    const page = Math.max(1, Number.parseInt(String(req.query.page ?? '1'), 10) || 1);
+    const pageSize = Math.max(10, Math.min(200, Number.parseInt(String(req.query.pageSize ?? '50'), 10) || 50));
+
+    const whereParts: string[] = ['event_id = ?'];
+    const whereParams: unknown[] = [id];
+
+    if (filter === 'not_invited') whereParts.push("invite_status = 'not_invited'");
+    else if (filter === 'invite_unreceived') whereParts.push("invite_status IN ('not_invited', 'failed')");
+    else if (filter === 'invited') whereParts.push("invite_status IN ('sent', 'delivered', 'read', 'practice')");
+    else if (filter === 'yes') whereParts.push("rsvp = 'yes'");
+    else if (filter === 'no') whereParts.push("rsvp = 'no'");
+    else if (filter === 'no_answer') whereParts.push("(rsvp = '' OR rsvp IS NULL)");
+    else if (filter === 'qr_sent') whereParts.push("pass_status IN ('sent', 'delivered', 'read', 'practice')");
+    else if (filter === 'qr_failed') whereParts.push("pass_status = 'failed'");
+    else if (filter === 'qr_unreceived') whereParts.push("rsvp = 'yes' AND pass_status IN ('not_sent', 'failed', 'retry_wait', 'claiming')");
+    else if (filter === 'checked_in') whereParts.push('checked_in_at IS NOT NULL');
+    else if (filter === 'not_checked_in') whereParts.push('checked_in_at IS NULL');
+    else if (filter === 'reminder_sent') whereParts.push("(reminder_count >= 1 OR reminder_status IN ('sent', 'delivered', 'read', 'practice'))");
+    else if (filter === 'reminder_unreceived') whereParts.push("invite_status IN ('sent', 'delivered', 'read', 'practice') AND reminder_1_at IS NULL");
+    else if (filter === 'thankyou_sent') whereParts.push("thankyou_status IN ('sent', 'delivered', 'read', 'practice')");
+
+    if (search) {
+      const digits = search.replace(/\D/g, '');
+      if (digits) {
+        whereParts.push('(LOWER(name) LIKE LOWER(?) OR LOWER(pass_id) LIKE LOWER(?) OR phone LIKE ?)');
+        whereParams.push(`%${search}%`, `%${search}%`, `%${digits}%`);
+      } else {
+        whereParts.push('(LOWER(name) LIKE LOWER(?) OR LOWER(pass_id) LIKE LOWER(?))');
+        whereParams.push(`%${search}%`, `%${search}%`);
+      }
+    }
+
+    const whereSql = whereParts.join(' AND ');
+    const totalFiltered = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM guests WHERE ${whereSql}`).get(...whereParams) as { cnt: number }
+    ).cnt;
+    const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const offset = (safePage - 1) * pageSize;
+
+    const pagedGuests = db
+      .prepare(`SELECT * FROM guests WHERE ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`)
+      .all(...whereParams, pageSize, offset) as GuestRow[];
+
+    const counts = computeEventGuestCounts(id);
+
+    const failedInvitesRows = db
+      .prepare("SELECT * FROM guests WHERE event_id = ? AND invite_status = 'failed' ORDER BY id DESC LIMIT 50")
+      .all(id) as GuestRow[];
+    const failedPassesRows = db
+      .prepare("SELECT * FROM guests WHERE event_id = ? AND pass_status = 'failed' ORDER BY id DESC LIMIT 50")
+      .all(id) as GuestRow[];
+    const failedRemindersRows = db
+      .prepare("SELECT * FROM guests WHERE event_id = ? AND reminder_status = 'failed' ORDER BY id DESC LIMIT 50")
+      .all(id) as GuestRow[];
+
+    const metaGuestIdSet = new Set<number>();
+    for (const g of pagedGuests) metaGuestIdSet.add(g.id);
+    for (const g of failedInvitesRows) metaGuestIdSet.add(g.id);
+    for (const g of failedPassesRows) metaGuestIdSet.add(g.id);
+    for (const g of failedRemindersRows) metaGuestIdSet.add(g.id);
+    const deliveryMetaMap = buildGuestDeliveryMetaMap(db, id, Array.from(metaGuestIdSet));
+
+    const rejected = db
+      .prepare('SELECT id, raw_name, raw_phone, reason, created_at FROM rejected_imports WHERE event_id = ? AND resolved = 0 ORDER BY id DESC LIMIT 200')
+      .all(id) as Array<{ id: number; raw_name: string; raw_phone: string; reason: string; created_at: string }>;
+
+    const activeBatches = db
+      .prepare('SELECT * FROM send_batches WHERE event_id = ? ORDER BY id DESC LIMIT 5')
+      .all(id) as Array<{
+      id: number;
+      kind: string;
+      status: string;
+      total_count: number;
+      processed_count: number;
+      sent_count: number;
+      failed_count: number;
+      deferred_count: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    const sentToday = getTodaySendCount(db, id);
+    const remainingDailyCap = ev.daily_cap != null ? Math.max(0, ev.daily_cap - sentToday) : null;
+
+    res.json({
+      counts,
+      pagination: {
+        page: safePage,
+        pageSize,
+        totalFiltered,
+        totalPages,
+      },
+      sentToday,
+      remainingDailyCap,
+      guests: pagedGuests.map((g) => serializeGuest(g, deliveryMetaMap.get(g.id))),
+      needsAttention: {
+        failedInvites: failedInvitesRows.map((g) => serializeGuest(g, deliveryMetaMap.get(g.id))),
+        failedPasses: failedPassesRows.map((g) => serializeGuest(g, deliveryMetaMap.get(g.id))),
+        failedReminders: failedRemindersRows.map((g) => serializeGuest(g, deliveryMetaMap.get(g.id))),
+        rejectedNumbers: rejected.map((r) => ({
+          id: r.id,
+          rawName: r.raw_name,
+          rawPhone: r.raw_phone,
+          reason: r.reason,
+          createdIst: formatIst(r.created_at),
+        })),
+      },
+      batches: activeBatches.map((b) => ({
+        id: b.id,
+        kind: b.kind,
+        status: b.status,
+        totalCount: b.total_count,
+        processedCount: b.processed_count,
+        sentCount: b.sent_count,
+        failedCount: b.failed_count,
+        deferredCount: b.deferred_count,
+        createdIst: formatIst(b.created_at),
+      })),
+    });
+  });
+
+  // Live Funnel & Arrival Analytics endpoint (designed for 20,000+ scale)
+  app.get('/api/organiser/events/:id/analytics', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT id FROM events WHERE id = ?').get(id) as { id: number } | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const counts = computeEventGuestCounts(id);
+    const hourlyCheckins = db
+      .prepare(
+        `SELECT strftime('%H:00', datetime(checked_in_at, '+330 minutes')) AS hourIst, COUNT(*) AS count
+         FROM guests
+         WHERE event_id = ? AND checked_in_at IS NOT NULL
+         GROUP BY hourIst
+         ORDER BY hourIst ASC`,
+      )
+      .all(id) as Array<{ hourIst: string; count: number }>;
+
+    const gateBreakdown = db
+      .prepare(
+        `SELECT COALESCE(NULLIF(checked_in_by, ''), 'Staff') AS staffName, COUNT(*) AS count
+         FROM guests
+         WHERE event_id = ? AND checked_in_at IS NOT NULL
+         GROUP BY staffName
+         ORDER BY count DESC
+         LIMIT 20`,
+      )
+      .all(id) as Array<{ staffName: string; count: number }>;
+
+    const recentRows = db
+      .prepare(
+        `SELECT id, name, pass_id, checked_in_at, checked_in_by
+         FROM guests
+         WHERE event_id = ? AND checked_in_at IS NOT NULL
+         ORDER BY checked_in_at DESC
+         LIMIT 12`,
+      )
+      .all(id) as Array<{
+      id: number;
+      name: string;
+      pass_id: string;
+      checked_in_at: string;
+      checked_in_by: string | null;
+    }>;
+
+    const runningBatches = (
+      db.prepare("SELECT COUNT(*) AS cnt FROM send_batches WHERE event_id = ? AND status = 'running'").get(id) as {
+        cnt: number;
+      }
+    ).cnt;
+
+    res.json({
+      counts,
+      hourlyCheckins,
+      gateBreakdown,
+      recentCheckins: recentRows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        passId: r.pass_id,
+        checkedInIst: formatIst(r.checked_in_at),
+        checkedInBy: r.checked_in_by || 'Staff',
+      })),
+      batchActivity: {
+        runningBatches,
+        sentToday: getTodaySendCount(db, id),
+      },
+    });
+  });
+
+  // Google Apps Script 4-Flow Bridge Generator & Token Rotation
+  app.get('/api/organiser/events/:id/bridge-script', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+    const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+    const code = generateAppsScriptCode(ev, baseUrl);
+    res.json({
+      code,
+      syncUrl: `${baseUrl}/api/bridge/${encodeURIComponent(ev.slug)}/sync`,
+      bridgeToken: ev.bridge_token,
+      sheetTab: 'qr_invite',
+    });
+  });
+
+  app.post('/api/organiser/events/:id/bridge/rotate-token', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+    const nextToken = generateBridgeToken();
+    db.prepare('UPDATE events SET bridge_token = ?, updated_at = ? WHERE id = ?').run(nextToken, nowUtcIso(), id);
+    logActivity(db, id, req.organiser!.email, 'bridge_token_rotated', 'Rotated Google Apps Script bridge secret token.');
+    const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow;
+    res.json({ ok: true, bridgeToken: nextToken, event: serializeEvent(updated) });
+  });
+
+  app.post('/api/organiser/events/:id/rejected/:rejectedId/dismiss', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const rejectedId = Number(req.params.rejectedId);
+    db.prepare('UPDATE rejected_imports SET resolved = 1 WHERE id = ? AND event_id = ?').run(rejectedId, id);
+    res.json({ ok: true });
+  });
+
+  // Add single guest
+  app.post('/api/organiser/events/:id/guests', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const name = cleanGuestName(req.body?.name ?? '');
+    const rawPhone = String(req.body?.phone ?? '');
+    const remarks = String(req.body?.remarks ?? '').trim();
+
+    if (!name) {
+      res.status(400).json({ error: 'Guest name is required.' });
+      return;
+    }
+
+    const cleaned = cleanPhoneNumber(rawPhone);
+    if (!cleaned.ok) {
+      res.status(400).json({ error: cleaned.reason });
+      return;
+    }
+
+    const dup = db
+      .prepare('SELECT id FROM guests WHERE event_id = ? AND phone = ? AND LOWER(name) = LOWER(?)')
+      .get(id, cleaned.phone, name);
+    if (dup) {
+      res.status(409).json({ error: `"${name}" (${cleaned.phone}) is already on this guest list.` });
+      return;
+    }
+
+    const { passId, attempt } = generateUniquePassIdForEvent(
+      db,
+      secrets.passIdSecret,
+      id,
+      ev.pass_prefix,
+      name,
+      cleaned.phone,
+    );
+    const now = nowUtcIso();
+
+    const info = db
+      .prepare(
+        `INSERT INTO guests
+         (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, needs_sheet_sync, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(id, name, cleaned.phone, cleaned.last10, passId, attempt, remarks, now, now);
+
+    const created = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(info.lastInsertRowid)) as GuestRow;
+    logActivity(db, id, req.organiser!.email, 'guest_added', `Added guest "${name}" (${cleaned.phone}).`);
+    res.status(201).json({ guest: serializeGuest(created) });
+  });
+
+  // Preview bulk import (pasted text, CSV, or Excel)
+  app.post(
+    '/api/organiser/events/:id/guests/preview-import',
+    requireOrganiser,
+    upload.single('file'),
+    async (req: OrganiserRequest, res: Response) => {
+      const id = Number(req.params.id);
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+      if (!ev) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+
+      const rawPairs: Array<{ rawName: string; rawPhone: string; remarks: string; rowNum: number }> = [];
+
+      if (req.file?.buffer) {
+        const ext = (req.file.originalname.split('.').pop() || '').toLowerCase();
+        if (ext === 'xlsx' || ext === 'xls') {
+          const workbook = new ExcelJS.Workbook();
+          await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
+          const sheet = workbook.worksheets[0];
+          if (!sheet) {
+            res.status(400).json({ error: 'The uploaded Excel file has no worksheets.' });
+            return;
+          }
+          const rows: string[][] = [];
+          sheet.eachRow((row) => {
+            const vals = (row.values as unknown[]).slice(1).map((v) => {
+              if (v && typeof v === 'object' && 'text' in (v as Record<string, unknown>)) {
+                return String((v as Record<string, unknown>).text ?? '');
+              }
+              return String(v ?? '');
+            });
+            rows.push(vals);
+          });
+          if (rows.length > 0) {
+            const header = rows[0].map((h) => h.trim().toLowerCase());
+            let nameIdx = header.findIndex((h) => h.includes('name'));
+            let phoneIdx = header.findIndex((h) => h.includes('phone') || h.includes('mobile') || h.includes('whatsapp'));
+            const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
+            let startRow = 1;
+            if (nameIdx === -1 || phoneIdx === -1) {
+              nameIdx = 0;
+              phoneIdx = 1;
+              startRow = 0;
+            }
+            for (let i = startRow; i < rows.length; i++) {
+              const r = rows[i];
+              if (!r || r.every((c) => !c.trim())) continue;
+              rawPairs.push({
+                rawName: r[nameIdx] ?? '',
+                rawPhone: r[phoneIdx] ?? '',
+                remarks: remarksIdx !== -1 ? r[remarksIdx] ?? '' : '',
+                rowNum: i + 1,
+              });
+            }
+          }
+        } else {
+          // CSV
+          const text = req.file.buffer.toString('utf8');
+          const parsed = Papa.parse<string[]>(text, { skipEmptyLines: true });
+          const rows = parsed.data;
+          if (rows.length > 0) {
+            const header = rows[0].map((h) => String(h ?? '').trim().toLowerCase());
+            let nameIdx = header.findIndex((h) => h.includes('name'));
+            let phoneIdx = header.findIndex((h) => h.includes('phone') || h.includes('mobile') || h.includes('whatsapp'));
+            const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
+            let startRow = 1;
+            if (nameIdx === -1 || phoneIdx === -1) {
+              nameIdx = 0;
+              phoneIdx = 1;
+              startRow = 0;
+            }
+            for (let i = startRow; i < rows.length; i++) {
+              const r = rows[i];
+              if (!r || r.every((c) => !String(c ?? '').trim())) continue;
+              rawPairs.push({
+                rawName: String(r[nameIdx] ?? ''),
+                rawPhone: String(r[phoneIdx] ?? ''),
+                remarks: remarksIdx !== -1 ? String(r[remarksIdx] ?? '') : '',
+                rowNum: i + 1,
+              });
+            }
+          }
+        }
+      } else {
+        const pastedText = String(req.body?.text ?? '');
+        const lines = pastedText.split(/\r?\n/);
+        lines.forEach((line, idx) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          // Support Tab, Comma, or trailing phone separator
+          let parts = trimmed.split('\t');
+          if (parts.length < 2) {
+            parts = trimmed.split(',');
+          }
+          if (parts.length >= 2) {
+            rawPairs.push({
+              rawName: parts[0] ?? '',
+              rawPhone: parts[1] ?? '',
+              remarks: parts.slice(2).join(', '),
+              rowNum: idx + 1,
+            });
+          } else {
+            const match = trimmed.match(/^(.*?)[\s,;:-]+(\+?\d[\d\s\-()]{6,})$/);
+            if (match) {
+              rawPairs.push({ rawName: match[1], rawPhone: match[2], remarks: '', rowNum: idx + 1 });
+            } else {
+              rawPairs.push({ rawName: trimmed, rawPhone: '', remarks: '', rowNum: idx + 1 });
+            }
+          }
+        });
+      }
+
+      const existingRows = db.prepare('SELECT name, phone FROM guests WHERE event_id = ?').all(id) as Array<{
+        name: string;
+        phone: string;
+      }>;
+      const seenKeys = new Set(existingRows.map((g) => `${g.name.trim().toLowerCase()}|${g.phone}`));
+
+      const newRows: Array<{ rowNum: number; name: string; phone: string; remarks: string }> = [];
+      const duplicateRows: Array<{ rowNum: number; name: string; phone: string; reason: string }> = [];
+      const invalidRows: Array<{ rowNum: number; rawName: string; rawPhone: string; reason: string }> = [];
+
+      for (const item of rawPairs) {
+        const name = cleanGuestName(item.rawName);
+        if (!name) {
+          invalidRows.push({
+            rowNum: item.rowNum,
+            rawName: item.rawName,
+            rawPhone: item.rawPhone,
+            reason: 'Missing guest name',
+          });
+          continue;
+        }
+        const cleaned = cleanPhoneNumber(item.rawPhone);
+        if (!cleaned.ok) {
+          invalidRows.push({
+            rowNum: item.rowNum,
+            rawName: name,
+            rawPhone: item.rawPhone,
+            reason: cleaned.reason || 'Invalid phone number',
+          });
+          continue;
+        }
+        const key = `${name.toLowerCase()}|${cleaned.phone}`;
+        if (seenKeys.has(key)) {
+          duplicateRows.push({
+            rowNum: item.rowNum,
+            name,
+            phone: cleaned.phone,
+            reason: 'Duplicate name and phone already in event',
+          });
+          continue;
+        }
+        seenKeys.add(key);
+        newRows.push({
+          rowNum: item.rowNum,
+          name,
+          phone: cleaned.phone,
+          remarks: item.remarks.trim(),
+        });
+      }
+
+      res.json({ newRows, duplicateRows, invalidRows });
+    },
+  );
+
+  app.post('/api/organiser/events/:id/guests/commit-import', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    const invalidRows = Array.isArray(req.body?.invalidRows) ? req.body.invalidRows : [];
+    const now = nowUtcIso();
+    let added = 0;
+
+    const tx = db.transaction(() => {
+      for (const row of rows) {
+        const name = cleanGuestName(row?.name ?? '');
+        const cleaned = cleanPhoneNumber(row?.phone ?? '');
+        if (!name || !cleaned.ok) continue;
+
+        const dup = db
+          .prepare('SELECT id FROM guests WHERE event_id = ? AND phone = ? AND LOWER(name) = LOWER(?)')
+          .get(id, cleaned.phone, name);
+        if (dup) continue;
+
+        const { passId, attempt } = generateUniquePassIdForEvent(
+          db,
+          secrets.passIdSecret,
+          id,
+          ev.pass_prefix,
+          name,
+          cleaned.phone,
+        );
+        db.prepare(
+          `INSERT INTO guests
+           (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, needs_sheet_sync, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        ).run(id, name, cleaned.phone, cleaned.last10, passId, attempt, String(row?.remarks ?? '').trim(), now, now);
+        added++;
+      }
+
+      for (const inv of invalidRows) {
+        db.prepare(
+          'INSERT INTO rejected_imports (event_id, raw_name, raw_phone, reason, created_at) VALUES (?, ?, ?, ?, ?)',
+        ).run(
+          id,
+          String(inv?.rawName ?? '(blank)').slice(0, 120),
+          String(inv?.rawPhone ?? '(blank)').slice(0, 40),
+          String(inv?.reason ?? 'Invalid row').slice(0, 200),
+          now,
+        );
+      }
+    });
+
+    tx();
+    logActivity(
+      db,
+      id,
+      req.organiser!.email,
+      'guests_imported',
+      `Imported ${added} guest(s); ${invalidRows.length} rejected row(s) recorded.`,
+    );
+    res.json({ added, rejectedRecorded: invalidRows.length });
+  });
+
+  // Edit guest (recomputes Pass ID if name or phone changes; optional immediate re-send)
+  app.patch('/api/organiser/events/:id/guests/:guestId', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const guestId = Number(req.params.guestId);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+    const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND event_id = ?').get(guestId, eventId) as
+      | GuestRow
+      | undefined;
+
+    if (!ev || !guest) {
+      res.status(404).json({ error: 'Guest not found.' });
+      return;
+    }
+
+    const nextName = req.body?.name != null ? cleanGuestName(req.body.name) : guest.name;
+    const rawPhone = req.body?.phone != null ? String(req.body.phone) : guest.phone;
+    const nextRemarks = req.body?.remarks != null ? String(req.body.remarks).trim() : guest.remarks;
+    const sendNewPassNow = Boolean(req.body?.sendNewPassNow);
+
+    if (!nextName) {
+      res.status(400).json({ error: 'Guest name cannot be blank.' });
+      return;
+    }
+
+    const cleaned = cleanPhoneNumber(rawPhone);
+    if (!cleaned.ok) {
+      res.status(400).json({ error: cleaned.reason });
+      return;
+    }
+
+    const dup = db
+      .prepare('SELECT id FROM guests WHERE event_id = ? AND phone = ? AND LOWER(name) = LOWER(?) AND id != ?')
+      .get(eventId, cleaned.phone, nextName, guestId);
+    if (dup) {
+      res.status(409).json({ error: 'Another guest with this exact name and phone already exists in this event.' });
+      return;
+    }
+
+    const identityChanged = nextName.toLowerCase() !== guest.name.toLowerCase() || cleaned.phone !== guest.phone;
+    let nextPassId = guest.pass_id;
+    let nextAttempt = guest.pass_attempt;
+
+    if (identityChanged || nextName !== guest.name) {
+      const alloc = generateUniquePassIdForEvent(
+        db,
+        secrets.passIdSecret,
+        eventId,
+        ev.pass_prefix,
+        nextName,
+        cleaned.phone,
+        guestId,
+      );
+      nextPassId = alloc.passId;
+      nextAttempt = alloc.attempt;
+    }
+
+    const now = nowUtcIso();
+    db.prepare(
+      `UPDATE guests
+       SET name = ?, phone = ?, phone_last10 = ?, pass_id = ?, pass_attempt = ?, remarks = ?, needs_sheet_sync = 1, updated_at = ?
+       WHERE id = ?`,
+    ).run(nextName, cleaned.phone, cleaned.last10, nextPassId, nextAttempt, nextRemarks, now, guestId);
+
+    logActivity(
+      db,
+      eventId,
+      req.organiser!.email,
+      'guest_edited',
+      identityChanged
+        ? `Edited "${guest.name}" -> "${nextName}" (${cleaned.phone}); Pass ID updated to ${nextPassId}.`
+        : `Updated details for "${nextName}".`,
+    );
+
+    let passResendResult: { ok: boolean; error?: string } | null = null;
+    if (sendNewPassNow) {
+      const updatedGuest = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+      const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+      passResendResult = await sendPassToGuest(db, ev, updatedGuest, baseUrl, { isAutomaticYes: false });
+    }
+
+    const finalGuest = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+    res.json({
+      guest: serializeGuest(finalGuest),
+      passIdChanged: nextPassId !== guest.pass_id,
+      passResendResult,
+    });
+  });
+
+  app.delete('/api/organiser/events/:id/guests/:guestId', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const guestId = Number(req.params.guestId);
+    const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND event_id = ?').get(guestId, eventId) as
+      | GuestRow
+      | undefined;
+    if (!guest) {
+      res.status(404).json({ error: 'Guest not found.' });
+      return;
+    }
+
+    db.transaction(() => {
+      rememberDeletedGuest(db, eventId, guest);
+      db.prepare('DELETE FROM guests WHERE id = ? AND event_id = ?').run(guestId, eventId);
+    })();
+    logActivity(
+      db,
+      eventId,
+      req.organiser!.email,
+      'guest_deleted',
+      `Deleted guest "${guest.name}" (${guest.phone}, Pass ID ${guest.pass_id}).`,
+    );
+    res.json({ ok: true });
+  });
+
+  app.post('/api/organiser/events/:id/guests/:guestId/undo-checkin', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const guestId = Number(req.params.guestId);
+    const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND event_id = ?').get(guestId, eventId) as
+      | GuestRow
+      | undefined;
+    if (!guest) {
+      res.status(404).json({ error: 'Guest not found.' });
+      return;
+    }
+
+    db.prepare(
+      'UPDATE guests SET checked_in_at = NULL, checked_in_by = NULL, needs_sheet_sync = 1, updated_at = ? WHERE id = ?',
+    ).run(nowUtcIso(), guestId);
+    logActivity(
+      db,
+      eventId,
+      req.organiser!.email,
+      'checkin_undone',
+      `Undid check-in for "${guest.name}" (was checked in by ${guest.checked_in_by || 'staff'}).`,
+    );
+    const updated = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+    res.json({ guest: serializeGuest(updated) });
+  });
+
+  // Manual single guest send (invite / pass / reminder_1..3 / checkin_msg / thankyou)
+  app.post('/api/organiser/events/:id/guests/:guestId/send', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const guestId = Number(req.params.guestId);
+    const kind = String(req.body?.kind ?? '');
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+    const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND event_id = ?').get(guestId, eventId) as
+      | GuestRow
+      | undefined;
+
+    if (!ev || !guest) {
+      res.status(404).json({ error: 'Guest or event not found.' });
+      return;
+    }
+
+    const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+    let result: { ok: boolean; error?: string };
+    if (kind === 'invite') {
+      result = await sendInviteToGuest(db, ev, guest, baseUrl);
+    } else if (kind === 'pass') {
+      result = await sendPassToGuest(db, ev, guest, baseUrl, { isAutomaticYes: false });
+    } else if (kind === 'reminder' || kind === 'reminder_1') {
+      result = await sendReminderToGuest(db, ev, guest, baseUrl, 1);
+    } else if (kind === 'reminder_2') {
+      result = await sendReminderToGuest(db, ev, guest, baseUrl, 2);
+    } else if (kind === 'reminder_3') {
+      result = await sendReminderToGuest(db, ev, guest, baseUrl, 3);
+    } else if (kind === 'checkin_msg') {
+      result = await sendCheckinMessageToGuest(db, ev, guest, baseUrl);
+    } else if (kind === 'thankyou') {
+      result = await sendThankyouToGuest(db, ev, guest, baseUrl);
+    } else {
+      res.status(400).json({ error: 'Invalid send kind.' });
+      return;
+    }
+
+    logActivity(
+      db,
+      eventId,
+      req.organiser!.email,
+      `manual_send_${kind}`,
+      `Manual ${kind} for "${guest.name}": ${result.ok ? 'succeeded' : result.error}`,
+    );
+    const updated = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+    res.json({
+      ok: result.ok,
+      error: result.error,
+      guest: serializeGuest(updated, getSingleGuestDeliveryMeta(db, guestId)),
+    });
+  });
+
+  // Manual "Mark as Yes and send QR" on guest row (uses shared RSVP -> Pass code path)
+  app.post(
+    '/api/organiser/events/:id/guests/:guestId/mark-yes-send-qr',
+    requireOrganiser,
+    async (req: OrganiserRequest, res: Response) => {
+      const eventId = Number(req.params.id);
+      const guestId = Number(req.params.guestId);
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+      const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND event_id = ?').get(guestId, eventId) as
+        | GuestRow
+        | undefined;
+
+      if (!ev || !guest) {
+        res.status(404).json({ error: 'Guest or event not found.' });
+        return;
+      }
+
+      const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+      const outcome = await applyGuestRsvpDecision(db, ev, guest, 'yes', baseUrl, {
+        actor: req.organiser!.email,
+        sourceLabel: 'Manual "Mark as Yes & send QR"',
+        ignoreQrOnYesSetting: true,
+      });
+
+      const updated = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+      res.json({
+        ok: outcome.passOk || !outcome.passClaimed,
+        outcome,
+        guest: serializeGuest(updated, getSingleGuestDeliveryMeta(db, guestId)),
+      });
+    },
+  );
+
+  // Webhook Status Panel (never exposes raw webhook token)
+  app.get('/api/organiser/events/:id/webhook-status', requireOrganiser, (_req: OrganiserRequest, res: Response) => {
+    const { startIso, endIso } = getIstDayUtcBounds();
+    const totalCalls = (db.prepare('SELECT COUNT(*) AS cnt FROM webhook_events').get() as { cnt: number }).cnt;
+    const countToday = (
+      db
+        .prepare('SELECT COUNT(*) AS cnt FROM webhook_events WHERE created_at >= ? AND created_at < ?')
+        .get(startIso, endIso) as { cnt: number }
+    ).cnt;
+    const latest = db
+      .prepare('SELECT created_at FROM webhook_events ORDER BY id DESC LIMIT 1')
+      .get() as { created_at: string } | undefined;
+
+    const rows = db
+      .prepare(
+        `SELECT id, created_at, sender_last4, reply_text, matched_guest, action_taken, note, status
+         FROM webhook_events
+         ORDER BY id DESC
+         LIMIT 20`,
+      )
+      .all() as Array<{
+      id: number;
+      created_at: string;
+      sender_last4: string;
+      reply_text: string;
+      matched_guest: string;
+      action_taken: string;
+      note: string;
+      status: string;
+    }>;
+
+    res.json({
+      lastCallIst: latest?.created_at ? formatIst(latest.created_at) : '',
+      countToday,
+      totalCalls,
+      calls: rows.map((r) => ({
+        id: r.id,
+        createdIst: formatIst(r.created_at),
+        senderLast4: r.sender_last4 || '—',
+        replyText: r.reply_text || '—',
+        matchedGuest: r.matched_guest || 'no match',
+        actionTaken: r.action_taken || r.note || r.status,
+        status: r.status,
+      })),
+    });
+  });
+
+  // Organiser "Simulate a reply" tool (uses the exact same RSVP -> Pass handler as webhook)
+  app.post('/api/organiser/events/:id/simulate-reply', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const guestId = Number(req.body?.guestId ?? 0);
+    const intent = req.body?.intent === 'no' ? 'no' : req.body?.intent === 'yes' ? 'yes' : null;
+
+    if (!intent || !guestId) {
+      res.status(400).json({ error: 'Please select a guest and Yes or No.' });
+      return;
+    }
+
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+    const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND event_id = ?').get(guestId, eventId) as
+      | GuestRow
+      | undefined;
+
+    if (!ev || !guest) {
+      res.status(404).json({ error: 'Guest or event not found.' });
+      return;
+    }
+
+    const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+    const outcome = await applyGuestRsvpDecision(db, ev, guest, intent, baseUrl, {
+      actor: req.organiser!.email,
+      sourceLabel: 'Simulate reply',
+      ignoreQrOnYesSetting: true,
+    });
+
+    const updated = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+    res.json({
+      ok: intent === 'no' || outcome.passOk || !outcome.passClaimed,
+      outcome,
+      guest: serializeGuest(updated, getSingleGuestDeliveryMeta(db, guestId)),
+    });
+  });
+
+  // Organiser "Send a test call to my own webhook" tool
+  app.post(
+    '/api/organiser/events/:id/test-webhook-call',
+    requireOrganiser,
+    async (req: OrganiserRequest, res: Response) => {
+      const eventId = Number(req.params.id);
+      const guestId = Number(req.body?.guestId ?? 0);
+      const intent = req.body?.intent === 'no' ? 'no' : req.body?.intent === 'yes' ? 'yes' : null;
+
+      if (!intent || !guestId) {
+        res.status(400).json({ error: 'Please select a guest and Yes or No.' });
+        return;
+      }
+
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+      const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND event_id = ?').get(guestId, eventId) as
+        | GuestRow
+        | undefined;
+
+      if (!ev || !guest) {
+        res.status(404).json({ error: 'Guest or event not found.' });
+        return;
+      }
+
+      let phrase = intent === 'yes' ? 'Yes' : 'No';
+      try {
+        const list = JSON.parse(intent === 'yes' ? ev.yes_phrases_json : ev.no_phrases_json) as string[];
+        if (Array.isArray(list) && list[0]) phrase = String(list[0]);
+      } catch {
+        // default phrase
+      }
+
+      const samplePayload = {
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            id: `sim_${Date.now()}`,
+            changes: [
+              {
+                field: 'messages',
+                value: {
+                  messaging_product: 'whatsapp',
+                  contacts: [{ wa_id: guest.phone, profile: { name: guest.name } }],
+                  messages: [
+                    {
+                      id: `wamid.sim_${crypto.randomUUID()}`,
+                      from: guest.phone,
+                      timestamp: String(Math.floor(Date.now() / 1000)),
+                      type: 'button',
+                      button: {
+                        text: phrase,
+                        payload: phrase,
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+      const expectedHash = computeWebhookEventHash(samplePayload);
+      const localPort = secrets.localPort ?? Number(process.env['PORT'] || 3000);
+      const loopbackUrl = `http://127.0.0.1:${localPort}/webhook/tubelight/${secrets.webhookToken}`;
+
+      try {
+        const postRes = await fetch(loopbackUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(samplePayload),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!postRes.ok) {
+          res.status(502).json({ error: `Own webhook returned HTTP ${postRes.status}.` });
+          return;
+        }
+      } catch (err) {
+        const rawErr = err instanceof Error ? err.message : 'Unable to call own webhook';
+        const safeErr = rawErr.split(secrets.webhookToken).join('[redacted]');
+        res.status(502).json({ error: safeErr });
+        return;
+      }
+
+      // Wait briefly for setImmediate(processWebhookEvent) to finish so UI gets fresh status
+      let whRow:
+        | { status: string; note: string; action_taken: string }
+        | undefined;
+      for (let i = 0; i < 25; i++) {
+        whRow = db
+          .prepare('SELECT status, note, action_taken FROM webhook_events WHERE event_hash = ?')
+          .get(expectedHash) as { status: string; note: string; action_taken: string } | undefined;
+        if (whRow && whRow.status !== 'received') break;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+
+      const updated = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+      const statusWarning =
+        ev.status !== 'live'
+          ? ` (Note: event status is "${ev.status}", so real webhooks ignore it until set to "live".)`
+          : '';
+
+      res.json({
+        ok: true,
+        message: `${whRow?.action_taken || whRow?.note || 'Webhook test call processed.'}${statusWarning}`,
+        guest: serializeGuest(updated, getSingleGuestDeliveryMeta(db, guestId)),
+      });
+    },
+  );
+
+  // Send a test template to a test phone number
+  app.post('/api/organiser/events/:id/test-template', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const kind = String(req.body?.kind ?? '');
+    const cleaned = cleanPhoneNumber(String(req.body?.phone ?? ''));
+    const sampleName = cleanGuestName(req.body?.sampleName || 'Dr. Ananya Deshmukh');
+
+    if (!cleaned.ok) {
+      res.status(400).json({ error: cleaned.reason });
+      return;
+    }
+
+    const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+    let templateName = ev.template_invite;
+    let bodyVarsMode = normalizeBodyVars(ev.template_invite_body_vars, 'none');
+    let headerUrl: string | undefined = buildEventInviteImageUrl(baseUrl, ev);
+
+    const anyGuest = db.prepare('SELECT * FROM guests WHERE event_id = ? LIMIT 1').get(eventId) as GuestRow | undefined;
+    const samplePassUrl = anyGuest
+      ? buildGuestPassImageUrl(baseUrl, anyGuest.pass_id)
+      : `${baseUrl}/api/public/events/${encodeURIComponent(ev.slug)}/invite-image.png`;
+
+    if (kind === 'pass') {
+      templateName = ev.template_pass;
+      bodyVarsMode = normalizeBodyVars(ev.template_pass_body_vars, 'guest_name');
+      headerUrl = samplePassUrl;
+    } else if (kind === 'reminder' || kind === 'reminder_1') {
+      templateName = ev.template_reminder;
+      bodyVarsMode = normalizeBodyVars(ev.template_reminder_body_vars, 'guest_name');
+      headerUrl = samplePassUrl;
+    } else if (kind === 'reminder_2') {
+      templateName = (ev.template_reminder_2 || '').trim() || ev.template_reminder;
+      bodyVarsMode = normalizeBodyVars(
+        (ev.template_reminder_2 || '').trim() ? ev.template_reminder_2_body_vars : ev.template_reminder_body_vars,
+        'guest_name',
+      );
+      headerUrl = samplePassUrl;
+    } else if (kind === 'reminder_3') {
+      templateName = (ev.template_reminder_3 || '').trim() || ev.template_reminder;
+      bodyVarsMode = normalizeBodyVars(
+        (ev.template_reminder_3 || '').trim() ? ev.template_reminder_3_body_vars : ev.template_reminder_body_vars,
+        'guest_name',
+      );
+      headerUrl = samplePassUrl;
+    } else if (kind === 'checkin_msg') {
+      templateName = (ev.template_checkin || '').trim();
+      bodyVarsMode = normalizeBodyVars(ev.template_checkin_body_vars, 'guest_name');
+      headerUrl = buildEventInviteImageUrl(baseUrl, ev);
+    } else if (kind === 'thankyou') {
+      templateName = (ev.template_thankyou || '').trim();
+      bodyVarsMode = normalizeBodyVars(ev.template_thankyou_body_vars, 'guest_name');
+      headerUrl = buildEventInviteImageUrl(baseUrl, ev);
+    }
+
+    if (!templateName) {
+      res.status(400).json({ error: `Template name for "${kind}" is empty. Set it in Settings first.` });
+      return;
+    }
+
+    const sendRes = await sendWhatsAppTemplate(db, {
+      toPhone: cleaned.phone,
+      guestName: sampleName,
+      templateName,
+      language: ev.template_language,
+      headerImageUrl: headerUrl,
+      practiceMode: ev.practice_mode === 1,
+      bodyVarsMode,
+    });
+
+    const now = nowUtcIso();
+    db.prepare(
+      `INSERT INTO message_logs
+       (event_id, guest_id, guest_name, phone, kind, template_name, provider_message_id, status, error_code, error_detail, raw_response, created_at, updated_at)
+       VALUES (?, NULL, ?, ?, 'test', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      eventId,
+      sampleName,
+      cleaned.phone,
+      templateName,
+      sendRes.providerMessageId ?? '',
+      sendRes.ok ? (sendRes.practice ? 'practice' : 'sent') : 'failed',
+      sendRes.errorCode ?? '',
+      sendRes.friendlyError ?? '',
+      sendRes.rawSnippet,
+      now,
+      now,
+    );
+
+    logActivity(
+      db,
+      eventId,
+      req.organiser!.email,
+      'template_test_sent',
+      `Test ${kind} template (${templateName}) to ${cleaned.phone}: ${sendRes.ok ? 'accepted' : sendRes.friendlyError}`,
+    );
+
+    res.json({
+      ok: sendRes.ok,
+      practice: sendRes.practice,
+      errorCode: sendRes.errorCode ?? '',
+      rawSnippet: sendRes.rawSnippet,
+      message: sendRes.ok
+        ? sendRes.practice
+          ? `Practice mode: recorded test ${kind} send to ${cleaned.phone}.`
+          : `Test ${kind} accepted by Tubelight for ${cleaned.phone}. Check Delivery report for WhatsApp delivery status.`
+        : sendRes.friendlyError || 'Test send failed.',
+    });
+  });
+
+  // Bulk Invite, Reminder 1/2/3, Check-in & Thank-you Batches
+  app.post('/api/organiser/events/:id/batches', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const running = db
+      .prepare("SELECT id FROM send_batches WHERE event_id = ? AND status = 'running'")
+      .get(eventId) as { id: number } | undefined;
+    if (running) {
+      res.status(409).json({ error: 'A background send is already running for this event. Stop it before starting another.' });
+      return;
+    }
+
+    const rawKind = String(req.body?.kind ?? 'invite');
+    const allowedKinds = new Set(['invite', 'pass', 'reminder', 'reminder_1', 'reminder_2', 'reminder_3', 'checkin_msg', 'thankyou']);
+    const kind = allowedKinds.has(rawKind) ? rawKind : 'invite';
+    const scope = req.body?.scope === 'selected' ? 'selected' : 'pending';
+    const audience = String(req.body?.audience ?? '');
+    const selectedIds = Array.isArray(req.body?.guestIds) ? req.body.guestIds.map(Number).filter(Boolean) : [];
+
+    if (kind === 'checkin_msg' && !(ev.template_checkin || '').trim()) {
+      res.status(400).json({ error: 'Check-in welcome template name is empty. Configure it in Settings first.' });
+      return;
+    }
+    if (kind === 'thankyou' && !(ev.template_thankyou || '').trim()) {
+      res.status(400).json({ error: 'Thank-you template name is empty. Configure it in Settings first.' });
+      return;
+    }
+
+    let guestIds: number[] = [];
+    if (scope === 'selected' && selectedIds.length > 0) {
+      guestIds = selectedIds;
+    } else if (kind === 'invite') {
+      const rows = db
+        .prepare("SELECT id FROM guests WHERE event_id = ? AND invite_status IN ('not_invited', 'failed') ORDER BY id ASC")
+        .all(eventId) as Array<{ id: number }>;
+      guestIds = rows.map((r) => r.id);
+    } else if (kind === 'pass') {
+      const rows = db
+        .prepare(
+          "SELECT id FROM guests WHERE event_id = ? AND rsvp = 'yes' AND pass_status IN ('not_sent', 'failed', 'retry_wait', 'claiming') ORDER BY id ASC",
+        )
+        .all(eventId) as Array<{ id: number }>;
+      guestIds = rows.map((r) => r.id);
+    } else if (kind === 'checkin_msg') {
+      const rows = db
+        .prepare(
+          "SELECT id FROM guests WHERE event_id = ? AND checked_in_at IS NOT NULL AND checkin_msg_status IN ('not_sent', 'failed') ORDER BY id ASC",
+        )
+        .all(eventId) as Array<{ id: number }>;
+      guestIds = rows.map((r) => r.id);
+    } else if (kind === 'thankyou') {
+      const whereAudience =
+        audience === 'all_invited'
+          ? "invite_status IN ('sent', 'delivered', 'read', 'practice')"
+          : audience === 'yes_only'
+            ? "rsvp = 'yes'"
+            : 'checked_in_at IS NOT NULL';
+      const rows = db
+        .prepare(
+          `SELECT id FROM guests WHERE event_id = ? AND ${whereAudience} AND thankyou_status IN ('not_sent', 'failed') ORDER BY id ASC`,
+        )
+        .all(eventId) as Array<{ id: number }>;
+      guestIds = rows.map((r) => r.id);
+    } else {
+      // Reminder waves 1, 2, 3 — strictly sends ONLY to eligible guests who have NOT received that wave yet
+      const baseInvited =
+        audience === 'yes_only'
+          ? "rsvp = 'yes'"
+          : audience === 'not_checked_in'
+            ? "invite_status IN ('sent', 'delivered', 'read', 'practice') AND checked_in_at IS NULL"
+            : "invite_status IN ('sent', 'delivered', 'read', 'practice')";
+      const waveFilter =
+        kind === 'reminder_2'
+          ? ' AND reminder_2_at IS NULL'
+          : kind === 'reminder_3'
+            ? ' AND reminder_3_at IS NULL'
+            : ' AND reminder_1_at IS NULL';
+      const rows = db
+        .prepare(`SELECT id FROM guests WHERE event_id = ? AND ${baseInvited}${waveFilter} ORDER BY id ASC`)
+        .all(eventId) as Array<{ id: number }>;
+      guestIds = rows.map((r) => r.id);
+    }
+
+    if (guestIds.length === 0) {
+      res.status(400).json({ error: 'All eligible guests have already received this message.' });
+      return;
+    }
+
+    // Clear any older paused/stopped batch of the same kind so UI shows this active catch-up batch cleanly
+    db.prepare(
+      "UPDATE send_batches SET status = 'stopped', updated_at = ? WHERE event_id = ? AND kind = ? AND status = 'paused_cap'",
+    ).run(nowUtcIso(), eventId, kind);
+
+    const now = nowUtcIso();
+    const info = db
+      .prepare(
+        `INSERT INTO send_batches
+         (event_id, kind, status, guest_ids_json, total_count, started_by, created_at, updated_at)
+         VALUES (?, ?, 'running', ?, ?, ?, ?, ?)`,
+      )
+      .run(eventId, kind, JSON.stringify(guestIds), guestIds.length, req.organiser!.email, now, now);
+
+    logActivity(
+      db,
+      eventId,
+      req.organiser!.email,
+      `batch_${kind}_started`,
+      `Started bulk ${kind} send for ${guestIds.length} guest(s)${ev.practice_mode ? ' (Practice mode)' : ''}.`,
+    );
+
+    res.status(201).json({ batchId: Number(info.lastInsertRowid), totalCount: guestIds.length });
+  });
+
+  app.post('/api/organiser/events/:id/batches/:batchId/stop', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const batchId = Number(req.params.batchId);
+    db.prepare("UPDATE send_batches SET status = 'stopped', updated_at = ? WHERE id = ? AND event_id = ?").run(
+      nowUtcIso(),
+      batchId,
+      eventId,
+    );
+    logActivity(db, eventId, req.organiser!.email, 'batch_stopped', `Stopped send batch #${batchId}.`);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/organiser/events/:id/batches/:batchId/resume', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const batchId = Number(req.params.batchId);
+    db.prepare("UPDATE send_batches SET status = 'running', deferred_count = 0, updated_at = ? WHERE id = ? AND event_id = ?").run(
+      nowUtcIso(),
+      batchId,
+      eventId,
+    );
+    logActivity(db, eventId, req.organiser!.email, 'batch_resumed', `Resumed send batch #${batchId}.`);
+    res.json({ ok: true });
+  });
+
+  // Delivery report & CSV export
+  app.get('/api/organiser/events/:id/delivery-report', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const kind = String(req.query.kind ?? 'all');
+    const status = String(req.query.status ?? 'all');
+
+    let sql = 'SELECT * FROM message_logs WHERE event_id = ?';
+    const params: unknown[] = [eventId];
+    if (kind === 'reminder') {
+      sql += " AND kind IN ('reminder', 'reminder_1', 'reminder_2', 'reminder_3')";
+    } else if (kind !== 'all') {
+      sql += ' AND kind = ?';
+      params.push(kind);
+    }
+    if (status !== 'all') {
+      sql += ' AND status = ?';
+      params.push(status);
+    }
+    sql += ' ORDER BY id DESC LIMIT 1000';
+
+    const rows = db.prepare(sql).all(...params) as Array<{
+      id: number;
+      guest_name: string;
+      phone: string;
+      kind: string;
+      template_name: string;
+      provider_message_id: string;
+      status: string;
+      error_code: string;
+      error_detail: string;
+      raw_response: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    res.json({
+      logs: rows.map((r) => ({
+        id: r.id,
+        guestName: r.guest_name,
+        phone: r.phone,
+        kind: r.kind,
+        templateName: r.template_name,
+        providerMessageId: r.provider_message_id,
+        status: r.status,
+        errorCode: r.error_code,
+        errorDetail: r.error_detail,
+        rawResponse: r.raw_response,
+        createdIst: formatIst(r.created_at),
+        updatedIst: formatIst(r.updated_at),
+      })),
+    });
+  });
+
+  app.get('/api/organiser/events/:id/delivery-report.csv', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const rows = db.prepare('SELECT * FROM message_logs WHERE event_id = ? ORDER BY id DESC').all(eventId) as Array<{
+      guest_name: string;
+      phone: string;
+      kind: string;
+      template_name: string;
+      provider_message_id: string;
+      status: string;
+      error_code: string;
+      error_detail: string;
+      created_at: string;
+    }>;
+
+    const header = ['Time (IST)', 'Guest Name', 'Phone', 'Type', 'Template', 'Status', 'Error Code', 'Error Detail', 'Message ID'];
+    const lines = [header.join(',')];
+    for (const r of rows) {
+      lines.push(
+        [
+          formatIst(r.created_at),
+          r.guest_name,
+          r.phone,
+          r.kind,
+          r.template_name,
+          r.status,
+          r.error_code,
+          r.error_detail,
+          r.provider_message_id,
+        ]
+          .map(csvEscape)
+          .join(','),
+      );
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="delivery-report-event-${eventId}.csv"`);
+    res.send(lines.join('\n'));
+  });
+
+  // Guest list CSV and Excel exports
+  app.get('/api/organiser/events/:id/export.csv', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const guests = db.prepare('SELECT * FROM guests WHERE event_id = ? ORDER BY id ASC').all(eventId) as GuestRow[];
+
+    const header = [
+      'Name',
+      'Phone',
+      'Pass ID',
+      'Invite Status',
+      'Invite Time (IST)',
+      'RSVP',
+      'RSVP Time (IST)',
+      'QR Pass Status',
+      'QR Pass Time (IST)',
+      'Reminder Status',
+      'Reminder Time (IST)',
+      'Checked In Time (IST)',
+      'Checked In By',
+      'Remarks',
+      'Last Error',
+    ];
+    const lines = [header.join(',')];
+    for (const g of guests) {
+      lines.push(
+        [
+          g.name,
+          g.phone,
+          g.pass_id,
+          g.invite_status,
+          formatIst(g.invite_at),
+          g.rsvp,
+          formatIst(g.rsvp_at),
+          g.pass_status,
+          formatIst(g.pass_at),
+          g.reminder_status,
+          formatIst(g.reminder_at),
+          formatIst(g.checked_in_at),
+          g.checked_in_by ?? '',
+          g.remarks,
+          g.last_error,
+        ]
+          .map(csvEscape)
+          .join(','),
+      );
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="guests-event-${eventId}.csv"`);
+    res.send(lines.join('\n'));
+  });
+
+  app.get('/api/organiser/events/:id/export.xlsx', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const guests = db.prepare('SELECT * FROM guests WHERE event_id = ? ORDER BY id ASC').all(eventId) as GuestRow[];
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Guest List');
+
+    sheet.addRow([
+      'Name',
+      'Phone',
+      'Pass ID',
+      'Invite Status',
+      'Invite Time (IST)',
+      'RSVP',
+      'RSVP Time (IST)',
+      'QR Pass Status',
+      'QR Pass Time (IST)',
+      'Reminder Status',
+      'Reminder Time (IST)',
+      'Checked In Time (IST)',
+      'Checked In By',
+      'Remarks',
+      'Last Error',
+    ]);
+
+    for (const g of guests) {
+      sheet.addRow([
+        g.name,
+        g.phone,
+        g.pass_id,
+        g.invite_status,
+        formatIst(g.invite_at),
+        g.rsvp,
+        formatIst(g.rsvp_at),
+        g.pass_status,
+        formatIst(g.pass_at),
+        g.reminder_status,
+        formatIst(g.reminder_at),
+        formatIst(g.checked_in_at),
+        g.checked_in_by ?? '',
+        g.remarks,
+        g.last_error,
+      ]);
+    }
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="guests-event-${eventId}.xlsx"`);
+    res.send(Buffer.from(buffer));
+  });
+
+  // Activity Log
+  app.get('/api/organiser/events/:id/activity', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const rows = db
+      .prepare('SELECT * FROM activity_logs WHERE event_id = ? OR event_id IS NULL ORDER BY id DESC LIMIT 200')
+      .all(eventId) as Array<{
+      id: number;
+      event_id: number | null;
+      actor: string;
+      action: string;
+      details: string;
+      created_at: string;
+    }>;
+
+    res.json({
+      logs: rows.map((r) => ({
+        id: r.id,
+        eventId: r.event_id,
+        actor: r.actor,
+        action: r.action,
+        details: r.details,
+        createdIst: formatIst(r.created_at),
+      })),
+    });
+  });
+
+  // Google Sheets Sync (Import & Mirror Out)
+  app.post('/api/organiser/events/:id/sheets/sync', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const googleAccessToken = String(req.headers['x-google-access-token'] ?? '').trim();
+    if (!googleAccessToken) {
+      res.status(401).json({
+        error: 'Google Sheets permission token missing. Please click "Connect Google Sheets" to authorize.',
+      });
+      return;
+    }
+
+    setInMemorySheetsToken(eventId, googleAccessToken);
+
+    try {
+      const outcome = await syncGoogleSheetForEvent(
+        db,
+        ev,
+        googleAccessToken,
+        secrets.passIdSecret,
+        req.organiser!.email,
+      );
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Sheets sync failed.';
+      db.prepare('UPDATE events SET sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
+        msg.slice(0, 300),
+        nowUtcIso(),
+        eventId,
+      );
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // Organiser Backup Snapshot & Idempotent Restore (for free-tier Firestore sync)
+  app.get('/api/organiser/backup-snapshot', requireOrganiser, (_req: OrganiserRequest, res: Response) => {
+    const events = db.prepare('SELECT * FROM events ORDER BY created_at DESC').all() as EventRow[];
+    const stmtGuests = db.prepare('SELECT * FROM guests WHERE event_id = ? ORDER BY id ASC');
+    const snapshot = events.map((ev) => ({
+      event: serializeEvent(ev),
+      guests: (stmtGuests.all(ev.id) as GuestRow[]).map((g) => serializeGuest(g)),
+    }));
+    res.json({ events: snapshot });
+  });
+
+  app.post('/api/organiser/restore-backup', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const items = Array.isArray(req.body?.events) ? req.body.events : [];
+    if (items.length === 0) {
+      res.json({ ok: true, restoredEvents: 0, restoredGuests: 0 });
+      return;
+    }
+
+    let restoredEvents = 0;
+    let restoredGuests = 0;
+    const now = nowUtcIso();
+
+    const tx = db.transaction(() => {
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const payload = (item.payload && typeof item.payload === 'object' ? item.payload : item) as Record<
+          string,
+          unknown
+        >;
+        const rawSlug = String(item.slug ?? payload.slug ?? '')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 80);
+        const name = String(item.name ?? payload.name ?? '').trim();
+        if (!rawSlug || !name) continue;
+
+        let evRow = db.prepare('SELECT id, pass_prefix FROM events WHERE slug = ?').get(rawSlug) as
+          | { id: number; pass_prefix: string }
+          | undefined;
+
+        if (!evRow) {
+          const defaults = getDefaultEventPayload(name);
+          const status =
+            payload.status === 'live' || payload.status === 'closed' || payload.status === 'draft'
+              ? payload.status
+              : 'draft';
+          const staffPin =
+            typeof payload.staffPin === 'string' && /^\d{6}$/.test(payload.staffPin)
+              ? payload.staffPin
+              : defaults.staff_pin;
+          const passPrefix = sanitizePassPrefix(typeof payload.passPrefix === 'string' ? payload.passPrefix : 'SSO');
+          const passLayoutJson =
+            payload.passLayout && typeof payload.passLayout === 'object'
+              ? JSON.stringify(payload.passLayout)
+              : defaults.pass_layout_json;
+          const yesPhrasesJson = Array.isArray(payload.yesPhrases)
+            ? JSON.stringify(payload.yesPhrases.map(String))
+            : defaults.yes_phrases_json;
+          const noPhrasesJson = Array.isArray(payload.noPhrases)
+            ? JSON.stringify(payload.noPhrases.map(String))
+            : defaults.no_phrases_json;
+
+          const info = db
+            .prepare(
+              `INSERT INTO events
+               (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix,
+                invite_image_url, pass_layout_json,
+                template_invite, template_invite_body_vars, template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
+                template_language,
+                daily_cap, send_rate_ms, qr_on_yes, practice_mode, yes_phrases_json, no_phrases_json,
+                sheet_id, sheet_tab, sheet_auto_sync, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              rawSlug,
+              name,
+              String(payload.eventDate ?? defaults.event_date),
+              String(payload.startTime ?? defaults.start_time),
+              String(payload.endTime ?? defaults.end_time),
+              String(payload.venueName ?? defaults.venue_name),
+              String(payload.venueAddress ?? defaults.venue_address),
+              status,
+              staffPin,
+              passPrefix,
+              String(payload.inviteImageUrl ?? ''),
+              passLayoutJson,
+              String(payload.templateInvite ?? ''),
+              normalizeBodyVars(payload.templateInviteBodyVars, 'none'),
+              String(payload.templatePass ?? ''),
+              normalizeBodyVars(payload.templatePassBodyVars, 'guest_name'),
+              String(payload.templateReminder ?? ''),
+              normalizeBodyVars(payload.templateReminderBodyVars, 'guest_name'),
+              String(payload.templateLanguage ?? 'en') || 'en',
+              payload.dailyCap != null && Number.isFinite(Number(payload.dailyCap))
+                ? Math.max(1, Number(payload.dailyCap))
+                : null,
+              payload.sendRateMs != null && Number.isFinite(Number(payload.sendRateMs))
+                ? Math.max(200, Math.min(10000, Number(payload.sendRateMs)))
+                : 1000,
+              payload.qrOnYes === false ? 0 : 1,
+              payload.practiceMode === true ? 1 : 0,
+              yesPhrasesJson,
+              noPhrasesJson,
+              String(payload.sheetId ?? ''),
+              String(payload.sheetTab ?? ''),
+              payload.sheetAutoSync === true ? 1 : 0,
+              String(payload.createdAt ?? now),
+              String(payload.updatedAt ?? now),
+            );
+          evRow = { id: Number(info.lastInsertRowid), pass_prefix: passPrefix };
+          restoredEvents++;
+        }
+
+        const guestList = Array.isArray(item.guests) ? item.guests : [];
+        const checkGuestStmt = db.prepare('SELECT id FROM guests WHERE event_id = ? AND pass_id = ?');
+        const insertGuestStmt = db.prepare(
+          `INSERT INTO guests
+           (event_id, name, phone, phone_last10, pass_id, pass_attempt, rsvp, rsvp_at,
+            invite_status, invite_at, pass_status, pass_at, reminder_status, reminder_at,
+            checked_in_at, checked_in_by, remarks, last_error, last_result, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+
+        for (const rawG of guestList) {
+          if (!rawG || typeof rawG !== 'object') continue;
+          const g = rawG as Record<string, unknown>;
+          const gName = cleanGuestName(String(g.name ?? ''));
+          const gPhone = String(g.phone ?? '').replace(/\D/g, '');
+          if (!gName || !gPhone) continue;
+
+          let passId = String(g.passId ?? '').trim();
+          let attempt = 0;
+          if (!/^[A-Z]{2,4}\d{4}[a-z]{3}$/.test(passId)) {
+            const alloc = generateUniquePassIdForEvent(
+              db,
+              secrets.passIdSecret,
+              evRow.id,
+              evRow.pass_prefix,
+              gName,
+              gPhone,
+            );
+            passId = alloc.passId;
+            attempt = alloc.attempt;
+          } else if (checkGuestStmt.get(evRow.id, passId)) {
+            continue;
+          }
+
+          const rsvp = g.rsvp === 'yes' || g.rsvp === 'no' ? g.rsvp : '';
+          insertGuestStmt.run(
+            evRow.id,
+            gName,
+            gPhone,
+            gPhone.slice(-10),
+            passId,
+            attempt,
+            rsvp,
+            typeof g.rsvpAt === 'string' && g.rsvpAt ? g.rsvpAt : null,
+            String(g.inviteStatus ?? 'not_invited'),
+            typeof g.inviteAt === 'string' && g.inviteAt ? g.inviteAt : null,
+            String(g.passStatus ?? 'not_sent'),
+            typeof g.passAt === 'string' && g.passAt ? g.passAt : null,
+            String(g.reminderStatus ?? 'not_sent'),
+            typeof g.reminderAt === 'string' && g.reminderAt ? g.reminderAt : null,
+            typeof g.checkedInAt === 'string' && g.checkedInAt ? g.checkedInAt : null,
+            typeof g.checkedInBy === 'string' && g.checkedInBy ? g.checkedInBy : null,
+            String(g.remarks ?? ''),
+            String(g.lastError ?? ''),
+            String(g.lastResult ?? ''),
+            String(g.createdAt ?? now),
+            String(g.updatedAt ?? now),
+          );
+          restoredGuests++;
+        }
+      }
+    });
+
+    tx();
+    if (restoredEvents > 0 || restoredGuests > 0) {
+      logActivity(
+        db,
+        null,
+        req.organiser!.email,
+        'backup_restored',
+        `Restored ${restoredEvents} event(s) and ${restoredGuests} guest(s) from Firestore backup.`,
+      );
+    }
+
+    res.json({ ok: true, restoredEvents, restoredGuests });
+  });
+}

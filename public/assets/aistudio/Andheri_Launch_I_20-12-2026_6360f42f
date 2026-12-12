@@ -1,0 +1,21 @@
+Andheri Launch – Workbook Index,,,
+Click a sheet name to open it.,,,
+,,,
+#,Sheet,Group,What it contains
+1,PRO Visit Summary,Summary,"Guests approached by PROs and invitation outcome (Yes / Maybe / No), by PRO, with count not in the Guest List"
+2,Lead Funnel Summary,Summary,"Unique-lead funnel from the Guest List across PRO, Telecaller, Marketing (WhatsApp) and QR stages"
+3,Automation Flow,Guests & Invitations,"Step-by-step process flow: PRO confirmation, QR and RSVP, telecaller follow-up and event-day check-in"
+4,Main Event QR,Guests & Invitations,"Main QR guest list with PRO outcome, pass ID and event-day check-in tracking"
+5,Guest List,Guests & Invitations,"Master guest list with PRO, telecaller and WhatsApp invitation tracking, duplicate checks and Main Event QR status"
+6,Event QR,Guests & Invitations,"Small QR working sheet (guest, phone, pass ID, check-in); the full list is in Main Event QR"
+7,Message Template,Guests & Invitations,Invitation message templates
+8,Claw Dump,Guests & Invitations,"Telecaller call responses (doctor name, phone, status) checked against the Guest List and Event QR"
+9,Activity Sheet,Task Tracking,"Launch checklist by category with POC, dates, Finalisation / Execution status and overdue flags"
+10,POC View,Task Tracking,Live task list filtered by POC name (select a name in B2; default All)
+11,Event Responsibilities,Task Tracking,"Task-level responsibilities with POC, Commencement / Completion status and remarks"
+12,Pending Work,Task Tracking,"Pending launch-preparation items with category, status and timeline"
+13,Task Allocation,Task Tracking,Meeting notes and task allocation by POC
+14,Notes,Reference,"Working notes (PRO meet, call follow-ups, standees)"
+15,Sheet13,Reference,Original event-lead and role notes (source for Event Responsibilities)
+16,Light Pole Sunboards,Reference,Reference images for light pole sunboards
+17,Other Images,Reference,Other reference images

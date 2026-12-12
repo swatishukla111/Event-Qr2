@@ -1,0 +1,4166 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  BarChart3,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  FileSpreadsheet,
+  Pencil,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Trash2,
+  Upload,
+  Usb,
+} from 'lucide-react';
+import { apiFetch, auth, authorizeGoogleSheets, getCachedSheetsAccessToken } from '../lib/firebase.ts';
+import { backupSnapshotToFirestore } from '../lib/firestoreBackup.ts';
+import type {
+  EventItem,
+  GuestCounts,
+  GuestItem,
+  OrganiserInfo,
+  PaginationInfo,
+  RejectedImportItem,
+  SendBatchItem,
+  SendKind,
+  TemplateBodyVars,
+  WebhookStatusSummary,
+} from '../types.ts';
+import { AnalyticsDashboard } from './AnalyticsDashboard.tsx';
+import { FirstRunSetup } from './FirstRunSetup.tsx';
+import { HowToGuide } from './HowToGuide.tsx';
+import { PassLayoutEditor } from './PassLayoutEditor.tsx';
+import { SsoLogo } from './SsoLogo.tsx';
+
+type NavTab = 'flow' | 'analytics' | 'delivery' | 'activity' | 'settings' | 'guide';
+type FlowSection = 'guests' | 'messaging' | 'door_sheets' | 'webhook';
+
+interface OrganiserDashboardProps {
+  organiser: OrganiserInfo;
+  events: EventItem[];
+  onReloadOrganiser: () => Promise<void>;
+}
+
+interface PreviewImportResult {
+  newRows: Array<{ rowNum: number; name: string; phone: string; remarks: string }>;
+  duplicateRows: Array<{ rowNum: number; name: string; phone: string; reason: string }>;
+  invalidRows: Array<{ rowNum: number; rawName: string; rawPhone: string; reason: string }>;
+}
+
+interface DeliveryLogItem {
+  id: number;
+  guestName: string;
+  phone: string;
+  kind: string;
+  templateName: string;
+  providerMessageId: string;
+  status: string;
+  errorCode: string;
+  errorDetail: string;
+  rawResponse?: string;
+  createdIst: string;
+  updatedIst: string;
+}
+
+interface ActivityItem {
+  id: number;
+  actor: string;
+  action: string;
+  details: string;
+  createdIst: string;
+}
+
+function formatBodyVarsLabel(mode: TemplateBodyVars | undefined, fallback: TemplateBodyVars): string {
+  const m = mode ?? fallback;
+  return m === 'none' ? 'None' : 'Guest name ({{1}})';
+}
+
+function StatusLabel({ status, kind }: { status: string; kind?: 'rsvp' | 'delivery' | 'checkin' }) {
+  const s = status.toLowerCase();
+  if (kind === 'rsvp') {
+    if (s === 'yes') return <span className="text-xs font-semibold text-[#297a31] bg-[#edf9ee] px-2.5 py-1 rounded-md">Yes</span>;
+    if (s === 'no') return <span className="text-xs font-semibold text-[#ce0035] bg-[#fdeef1] px-2.5 py-1 rounded-md">No</span>;
+    return <span className="text-xs text-[#656c78]">No answer</span>;
+  }
+  if (s === 'delivered' || s === 'read') {
+    return <span className="text-xs font-semibold text-[#297a31] bg-[#edf9ee] px-2.5 py-1 rounded-md capitalize">{s}</span>;
+  }
+  if (s === 'sent') {
+    return (
+      <span
+        title="Accepted by Tubelight; waiting for WhatsApp delivery report"
+        className="text-xs font-semibold text-[#4e0e96] bg-[#f4efff] px-2.5 py-1 rounded-md inline-block"
+      >
+        Accepted by Tubelight
+      </span>
+    );
+  }
+  if (s === 'practice') {
+    return <span className="text-xs font-semibold text-[#0d6fa8] bg-[#eaf5fb] px-2.5 py-1 rounded-md">Practice</span>;
+  }
+  if (s === 'retry_wait' || s === 'claiming' || s === 'queued') {
+    return <span className="text-xs font-semibold text-[#d24a00] bg-[#fff2ea] px-2.5 py-1 rounded-md">Waiting / Retrying</span>;
+  }
+  if (s === 'failed') {
+    return <span className="text-xs font-semibold text-[#ce0035] bg-[#fdeef1] px-2.5 py-1 rounded-md">Failed</span>;
+  }
+  return <span className="text-xs text-[#656c78]">Waiting</span>;
+}
+
+export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
+  organiser,
+  events,
+  onReloadOrganiser,
+}) => {
+  const [navTab, setNavTab] = useState<NavTab>('flow');
+  const [flowSection, setFlowSection] = useState<FlowSection>('guests');
+  const [needsAttentionOpen, setNeedsAttentionOpen] = useState(false);
+  const [showSetupWizard, setShowSetupWizard] = useState(false);
+  const [selectedEventId, setSelectedEventId] = useState<number>(events[0]?.id ?? 0);
+
+  useEffect(() => {
+    if (events.length > 0 && !events.some((e) => e.id === selectedEventId)) {
+      setSelectedEventId(events[0].id);
+    }
+  }, [events, selectedEventId]);
+
+  const currentEvent = events.find((e) => e.id === selectedEventId) ?? null;
+
+  // Guests & live dashboard state (server-side pagination for 20,000+ scale)
+  const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [filter, setFilter] = useState('all');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [pagination, setPagination] = useState<PaginationInfo>({
+    page: 1,
+    pageSize: 50,
+    totalFiltered: 0,
+    totalPages: 1,
+  });
+  const [guests, setGuests] = useState<GuestItem[]>([]);
+  const [counts, setCounts] = useState<GuestCounts>({
+    total: 0,
+    inviteSent: 0,
+    inviteDelivered: 0,
+    inviteFailed: 0,
+    inviteUnreceived: 0,
+    saidYes: 0,
+    saidNo: 0,
+    noAnswer: 0,
+    qrSent: 0,
+    qrDelivered: 0,
+    qrFailed: 0,
+    qrUnreceived: 0,
+    reminder1Sent: 0,
+    reminder2Sent: 0,
+    reminder3Sent: 0,
+    reminder1Unreceived: 0,
+    reminder2Unreceived: 0,
+    reminder3Unreceived: 0,
+    checkedIn: 0,
+    checkinMsgSent: 0,
+    thankyouSent: 0,
+    checkedInLast15m: 0,
+    checkedInLast60m: 0,
+  });
+  const [sentToday, setSentToday] = useState(0);
+  const [remainingDailyCap, setRemainingDailyCap] = useState<number | null>(null);
+  const [needsAttention, setNeedsAttention] = useState<{
+    failedInvites: GuestItem[];
+    failedPasses: GuestItem[];
+    failedReminders?: GuestItem[];
+    rejectedNumbers: RejectedImportItem[];
+  }>({ failedInvites: [], failedPasses: [], failedReminders: [], rejectedNumbers: [] });
+  const [batches, setBatches] = useState<SendBatchItem[]>([]);
+  const [selectedGuestIds, setSelectedGuestIds] = useState<Set<number>>(new Set());
+  const [loadingGuests, setLoadingGuests] = useState(false);
+
+  // Quick single guest add
+  const [addName, setAddName] = useState('');
+  const [addPhone, setAddPhone] = useState('');
+  const [addRemarks, setAddRemarks] = useState('');
+  const [addError, setAddError] = useState('');
+  const [addingGuest, setAddingGuest] = useState(false);
+
+  // Bulk import modal
+  const [importOpen, setImportOpen] = useState(false);
+  const [importMode, setImportMode] = useState<'paste' | 'file'>('paste');
+  const [pasteText, setPasteText] = useState('');
+  const [importPreview, setImportPreview] = useState<PreviewImportResult | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState('');
+
+  // Edit / Delete / Bulk Confirm Modals
+  const [editingGuest, setEditingGuest] = useState<GuestItem | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editRemarks, setEditRemarks] = useState('');
+  const [editSendNewPass, setEditSendNewPass] = useState(true);
+  const [editError, setEditError] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const [deletingGuest, setDeletingGuest] = useState<GuestItem | null>(null);
+  const [deleteTypedConfirm, setDeleteTypedConfirm] = useState('');
+  const [deletingBusy, setDeletingBusy] = useState(false);
+
+  const [reminderWave, setReminderWave] = useState<'reminder_1' | 'reminder_2' | 'reminder_3'>('reminder_1');
+  const [reminderAudience, setReminderAudience] = useState<'all_invited' | 'yes_only' | 'not_checked_in'>('all_invited');
+  const [thankyouAudience, setThankyouAudience] = useState<'checked_in' | 'yes_only' | 'all_invited'>('checked_in');
+  const [bulkConfirm, setBulkConfirm] = useState<{
+    kind: 'invite' | 'pass' | 'reminder' | 'reminder_1' | 'reminder_2' | 'reminder_3' | 'checkin_msg' | 'thankyou';
+    scope: 'pending' | 'selected';
+    audience?: string;
+    recipientCount: number;
+    guestIds?: number[];
+  } | null>(null);
+
+  // Test template phones
+  const [testPhones, setTestPhones] = useState({
+    invite: '',
+    pass: '',
+    reminder: '',
+    reminder_2: '',
+    reminder_3: '',
+    checkin_msg: '',
+    thankyou: '',
+  });
+  const [testFeedback, setTestFeedback] = useState<{ kind: string; ok: boolean; text: string } | null>(null);
+
+  // Apps Script 4-Flow Bridge Modal
+  const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
+  const [bridgeLoading, setBridgeLoading] = useState(false);
+  const [bridgeData, setBridgeData] = useState<{
+    code: string;
+    syncUrl: string;
+    bridgeToken: string;
+    sheetTab: string;
+  } | null>(null);
+
+  // Webhook Status & Simulate Reply Tool
+  const [webhookStatus, setWebhookStatus] = useState<WebhookStatusSummary>({
+    lastCallIst: '',
+    countToday: 0,
+    totalCalls: 0,
+    calls: [],
+  });
+  const [simGuestId, setSimGuestId] = useState<number>(0);
+  const [simIntent, setSimIntent] = useState<'yes' | 'no'>('yes');
+  const [simBusy, setSimBusy] = useState(false);
+  const [simFeedback, setSimFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [passConfirmAction, setPassConfirmAction] = useState<{
+    guest: GuestItem;
+    mode: 'simulate_reply' | 'test_webhook' | 'mark_yes_send_qr' | 'resend_qr';
+    intent?: 'yes' | 'no';
+  } | null>(null);
+
+  // Delivery report & Activity log
+  const [deliveryLogs, setDeliveryLogs] = useState<DeliveryLogItem[]>([]);
+  const [deliveryKindFilter, setDeliveryKindFilter] = useState('all');
+  const [deliveryStatusFilter, setDeliveryStatusFilter] = useState('all');
+  const [activityLogs, setActivityLogs] = useState<ActivityItem[]>([]);
+
+  // Settings form
+  const [settingsForm, setSettingsForm] = useState<Partial<EventItem>>({});
+  const [yesPhrasesText, setYesPhrasesText] = useState('');
+  const [noPhrasesText, setNoPhrasesText] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsMsg, setSettingsMsg] = useState('');
+
+  // Tubelight settings
+  const [tlUser, setTlUser] = useState(organiser.tubelightUsername || '');
+  const [tlPass, setTlPass] = useState('');
+  const [tlTestMsg, setTlTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copiedKey, setCopiedKey] = useState('');
+  const [bannerError, setBannerError] = useState('');
+  const [bannerNotice, setBannerNotice] = useState('');
+
+  // Sheets sync state
+  const [sheetsTokenReady, setSheetsTokenReady] = useState(Boolean(getCachedSheetsAccessToken()));
+  const [sheetsBusy, setSheetsBusy] = useState(false);
+  const [sheetsStatusMsg, setSheetsStatusMsg] = useState('');
+
+  // New event modal & Tubelight template list
+  const [newEventOpen, setNewEventOpen] = useState(false);
+  const [newEventName, setNewEventName] = useState('SSO Hospital Event');
+  const [creatingEvent, setCreatingEvent] = useState(false);
+  const [tlTemplates, setTlTemplates] = useState<
+    Array<{
+      name: string;
+      language: string;
+      status: string;
+      category: string;
+      bodyParamCount: number | null;
+      headerFormat?: string;
+    }>
+  >([]);
+  const [tlTemplatesLoading, setTlTemplatesLoading] = useState(false);
+  const [tlTemplatesError, setTlTemplatesError] = useState('');
+  const [tlTemplatesNotice, setTlTemplatesNotice] = useState('');
+
+  useEffect(() => {
+    if (currentEvent) {
+      setSettingsForm(currentEvent);
+      setYesPhrasesText((currentEvent.yesPhrases ?? []).join('\n'));
+      setNoPhrasesText((currentEvent.noPhrases ?? []).join('\n'));
+    }
+  }, [currentEvent]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setDebouncedSearch(search);
+      setPage(1);
+    }, 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
+
+  const loadGuests = useCallback(async () => {
+    if (!currentEvent) return;
+    setLoadingGuests(true);
+    try {
+      const qs = new URLSearchParams({
+        search: debouncedSearch,
+        filter,
+        page: String(page),
+        pageSize: String(pageSize),
+      }).toString();
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests?${qs}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Unable to load guest list.');
+      setGuests(data.guests);
+      setCounts(data.counts);
+      if (data.pagination) setPagination(data.pagination);
+      setSentToday(data.sentToday);
+      setRemainingDailyCap(data.remainingDailyCap);
+      setNeedsAttention(data.needsAttention);
+      setBatches(data.batches);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Unable to load guests.');
+    } finally {
+      setLoadingGuests(false);
+    }
+  }, [currentEvent, debouncedSearch, filter, page, pageSize]);
+
+  const loadWebhookStatus = useCallback(async () => {
+    if (!currentEvent) return;
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/webhook-status`);
+      if (res.ok) {
+        const data = (await res.json()) as WebhookStatusSummary;
+        setWebhookStatus(data);
+      }
+    } catch {
+      // ignore transient poll error
+    }
+  }, [currentEvent]);
+
+  useEffect(() => {
+    if (guests.length > 0 && (!simGuestId || !guests.some((g) => g.id === simGuestId))) {
+      setSimGuestId(guests[0].id);
+    }
+  }, [guests, simGuestId]);
+
+  useEffect(() => {
+    if (currentEvent && !showSetupWizard && navTab === 'flow') {
+      void loadGuests();
+      void loadWebhookStatus();
+    }
+  }, [currentEvent, showSetupWizard, navTab, loadGuests, loadWebhookStatus]);
+
+  // Poll when a batch is running or a pass is awaiting delivery confirmation
+  useEffect(() => {
+    const hasRunning = batches.some((b) => b.status === 'running');
+    const hasPendingPass = guests.some((g) => ['sent', 'claiming', 'retry_wait'].includes(g.passStatus));
+    if ((!hasRunning && !hasPendingPass) || !currentEvent) return;
+    const intervalMs = hasRunning ? 4000 : 12000;
+    const t = window.setInterval(() => {
+      void loadGuests();
+      void loadWebhookStatus();
+    }, intervalMs);
+    return () => window.clearInterval(t);
+  }, [batches, guests, currentEvent, loadGuests, loadWebhookStatus]);
+
+  // Debounced incremental backup to free-tier Firestore when events or guests change
+  useEffect(() => {
+    if (events.length === 0 || !auth.currentUser?.emailVerified) return;
+    const timer = window.setTimeout(() => {
+      if (!auth.currentUser?.emailVerified) return;
+      void backupSnapshotToFirestore(auth.currentUser).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes('quota exceeded')) {
+          setBannerError(
+            'Daily Firestore free-tier backup quota reached. Your data stays on the server and backups will resume tomorrow.',
+          );
+        } else {
+          console.warn('Firestore backup skipped:', err);
+        }
+      });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [events, guests, counts]);
+
+  const loadDeliveryReport = useCallback(async () => {
+    if (!currentEvent) return;
+    const qs = new URLSearchParams({ kind: deliveryKindFilter, status: deliveryStatusFilter }).toString();
+    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/delivery-report?${qs}`);
+    if (res.ok) {
+      const data = await res.json();
+      setDeliveryLogs(data.logs ?? []);
+    }
+  }, [currentEvent, deliveryKindFilter, deliveryStatusFilter]);
+
+  const loadActivityLog = useCallback(async () => {
+    if (!currentEvent) return;
+    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/activity`);
+    if (res.ok) {
+      const data = await res.json();
+      setActivityLogs(data.logs ?? []);
+    }
+  }, [currentEvent]);
+
+  useEffect(() => {
+    if (navTab === 'delivery') void loadDeliveryReport();
+    if (navTab === 'activity') void loadActivityLog();
+  }, [navTab, loadDeliveryReport, loadActivityLog]);
+
+  const handleCopy = async (text: string, key: string) => {
+    await navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(''), 2000);
+  };
+
+  const handleCreateNewEvent = () => {
+    setNewEventName('SSO Hospital Event');
+    setNewEventOpen(true);
+  };
+
+  const handleConfirmCreateNewEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newEventName.trim()) return;
+    setCreatingEvent(true);
+    try {
+      const res = await apiFetch('/api/organiser/events', {
+        method: 'POST',
+        body: JSON.stringify({ name: newEventName.trim() }),
+      });
+      const data = await res.json();
+      if (res.ok && data.event) {
+        setNewEventOpen(false);
+        await onReloadOrganiser();
+        setSelectedEventId(data.event.id);
+        setNavTab('settings');
+      }
+    } finally {
+      setCreatingEvent(false);
+    }
+  };
+
+  const handleDuplicateEvent = async () => {
+    if (!currentEvent) return;
+    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/duplicate`, { method: 'POST' });
+    const data = await res.json();
+    if (res.ok && data.event) {
+      await onReloadOrganiser();
+      setSelectedEventId(data.event.id);
+      setBannerNotice(`Duplicated settings into "${data.event.name}".`);
+    }
+  };
+
+  const handleAddSingleGuest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentEvent) return;
+    setAddingGuest(true);
+    setAddError('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests`, {
+        method: 'POST',
+        body: JSON.stringify({ name: addName, phone: addPhone, remarks: addRemarks }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not add guest.');
+      setAddName('');
+      setAddPhone('');
+      setAddRemarks('');
+      await loadGuests();
+    } catch (err) {
+      setAddError(err instanceof Error ? err.message : 'Unable to add guest.');
+    } finally {
+      setAddingGuest(false);
+    }
+  };
+
+  const handlePreviewPaste = async () => {
+    if (!currentEvent) return;
+    setImportBusy(true);
+    setImportError('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/preview-import`, {
+        method: 'POST',
+        body: JSON.stringify({ text: pasteText }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Preview failed.');
+      setImportPreview(data);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Preview failed.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handlePreviewFile = async (file: File | undefined) => {
+    if (!file || !currentEvent) return;
+    setImportBusy(true);
+    setImportError('');
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/preview-import`, {
+        method: 'POST',
+        body: form,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'File preview failed.');
+      setImportPreview(data);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'File preview failed.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handleCommitImport = async () => {
+    if (!currentEvent || !importPreview) return;
+    setImportBusy(true);
+    setImportError('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/commit-import`, {
+        method: 'POST',
+        body: JSON.stringify({
+          rows: importPreview.newRows,
+          invalidRows: importPreview.invalidRows,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Import failed.');
+      setImportOpen(false);
+      setImportPreview(null);
+      setPasteText('');
+      setBannerNotice(`Added ${data.added} guest(s) to the list.`);
+      await loadGuests();
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Commit failed.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handleSaveGuestEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentEvent || !editingGuest) return;
+    setSavingEdit(true);
+    setEditError('');
+    const passWasSent = ['sent', 'delivered', 'read', 'practice'].includes(editingGuest.passStatus);
+    const identityChanged =
+      editName.trim().toLowerCase() !== editingGuest.name.trim().toLowerCase() ||
+      editPhone.replace(/\D/g, '') !== editingGuest.phone;
+
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/${editingGuest.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editName,
+          phone: editPhone,
+          remarks: editRemarks,
+          sendNewPassNow: passWasSent && identityChanged && editSendNewPass,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update guest.');
+      setEditingGuest(null);
+      await loadGuests();
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Update failed.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleConfirmDeleteGuest = async () => {
+    if (!currentEvent || !deletingGuest || deleteTypedConfirm.trim().toUpperCase() !== 'DELETE') return;
+    setDeletingBusy(true);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/${deletingGuest.id}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        setDeletingGuest(null);
+        setDeleteTypedConfirm('');
+        await loadGuests();
+      }
+    } finally {
+      setDeletingBusy(false);
+    }
+  };
+
+  const handleUndoCheckIn = async (guest: GuestItem) => {
+    if (!currentEvent) return;
+    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/${guest.id}/undo-checkin`, {
+      method: 'POST',
+    });
+    if (res.ok) {
+      setBannerNotice(`Undid door check-in for ${guest.name}.`);
+      await loadGuests();
+    }
+  };
+
+  const handleSingleSend = async (guest: GuestItem, kind: SendKind) => {
+    if (!currentEvent) return;
+    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/${guest.id}/send`, {
+      method: 'POST',
+      body: JSON.stringify({ kind }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      setBannerError(data.error || `Failed to send ${kind} to ${guest.name}.`);
+    } else {
+      setBannerNotice(`Sent ${kind.replace('_', ' ')} to ${guest.name}.`);
+    }
+    await loadGuests();
+  };
+
+  const handleOpenBridgeScript = async () => {
+    if (!currentEvent) return;
+    setBridgeModalOpen(true);
+    setBridgeLoading(true);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/bridge-script`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to generate Apps Script code.');
+      setBridgeData(data);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Could not load Apps Script bridge.');
+      setBridgeModalOpen(false);
+    } finally {
+      setBridgeLoading(false);
+    }
+  };
+
+  const handleRotateBridgeToken = async () => {
+    if (!currentEvent) return;
+    setBridgeLoading(true);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/bridge/rotate-token`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        await onReloadOrganiser();
+        const scriptRes = await apiFetch(`/api/organiser/events/${currentEvent.id}/bridge-script`);
+        if (scriptRes.ok) setBridgeData(await scriptRes.json());
+        setBannerNotice('Bridge secret token rotated. Update the BRIDGE_TOKEN Script Property in Apps Script.');
+      }
+    } finally {
+      setBridgeLoading(false);
+    }
+  };
+
+  const handleSimulateReplyDirect = async (guest: GuestItem, intent: 'yes' | 'no') => {
+    if (!currentEvent) return;
+    setSimBusy(true);
+    setSimFeedback(null);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/simulate-reply`, {
+        method: 'POST',
+        body: JSON.stringify({ guestId: guest.id, intent }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Simulation failed.');
+      const text = data.outcome?.actionSummary || 'Simulated reply processed.';
+      setSimFeedback({ ok: Boolean(data.ok), text });
+      if (!data.ok) setBannerError(text);
+      else setBannerNotice(text);
+      await loadGuests();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Simulation failed.';
+      setSimFeedback({ ok: false, text: msg });
+      setBannerError(msg);
+    } finally {
+      setSimBusy(false);
+    }
+  };
+
+  const handleTestOwnWebhook = async (guest: GuestItem, intent: 'yes' | 'no') => {
+    if (!currentEvent) return;
+    setSimBusy(true);
+    setSimFeedback(null);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/test-webhook-call`, {
+        method: 'POST',
+        body: JSON.stringify({ guestId: guest.id, intent }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Webhook test call failed.');
+      setSimFeedback({ ok: Boolean(data.ok), text: data.message });
+      setBannerNotice(data.message);
+      await loadGuests();
+      await loadWebhookStatus();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Webhook test call failed.';
+      setSimFeedback({ ok: false, text: msg });
+      setBannerError(msg);
+    } finally {
+      setSimBusy(false);
+    }
+  };
+
+  const handleConfirmPassAction = async () => {
+    if (!currentEvent || !passConfirmAction) return;
+    const action = passConfirmAction;
+    setPassConfirmAction(null);
+    if (action.mode === 'simulate_reply') {
+      await handleSimulateReplyDirect(action.guest, action.intent ?? 'yes');
+    } else if (action.mode === 'test_webhook') {
+      await handleTestOwnWebhook(action.guest, action.intent ?? 'yes');
+    } else if (action.mode === 'mark_yes_send_qr') {
+      setSimBusy(true);
+      try {
+        const res = await apiFetch(
+          `/api/organiser/events/${currentEvent.id}/guests/${action.guest.id}/mark-yes-send-qr`,
+          { method: 'POST' },
+        );
+        const data = await res.json();
+        const msg = data.outcome?.actionSummary || data.error || 'Done.';
+        if (!res.ok || !data.ok) setBannerError(msg);
+        else setBannerNotice(msg);
+        await loadGuests();
+      } finally {
+        setSimBusy(false);
+      }
+    } else if (action.mode === 'resend_qr') {
+      await handleSingleSend(action.guest, 'pass');
+    }
+  };
+
+  const handleStartBatch = async () => {
+    if (!currentEvent || !bulkConfirm) return;
+    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/batches`, {
+      method: 'POST',
+      body: JSON.stringify({
+        kind: bulkConfirm.kind,
+        scope: bulkConfirm.scope,
+        audience: bulkConfirm.audience,
+        guestIds: bulkConfirm.guestIds,
+      }),
+    });
+    const data = await res.json();
+    setBulkConfirm(null);
+    if (!res.ok) {
+      setBannerError(data.error || 'Could not start bulk send.');
+    } else {
+      setBannerNotice(`Started background send for ${data.totalCount} guest(s).`);
+      await loadGuests();
+    }
+  };
+
+  const handleBatchControl = async (batchId: number, action: 'stop' | 'resume') => {
+    if (!currentEvent) return;
+    await apiFetch(`/api/organiser/events/${currentEvent.id}/batches/${batchId}/${action}`, { method: 'POST' });
+    await loadGuests();
+  };
+
+  const handleSendTestTemplate = async (kind: 'invite' | 'pass' | 'reminder' | 'reminder_2' | 'reminder_3' | 'checkin_msg' | 'thankyou') => {
+    if (!currentEvent) return;
+    setTestFeedback(null);
+    const phone = testPhones[kind] || testPhones.reminder || testPhones.invite;
+    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/test-template`, {
+      method: 'POST',
+      body: JSON.stringify({ kind, phone, sampleName: 'Dr. Ananya Deshmukh' }),
+    });
+    const data = await res.json();
+    setTestFeedback({ kind, ok: Boolean(data.ok), text: data.message || data.error || 'Done' });
+  };
+
+  const handlePatchEventField = async (patch: Record<string, unknown>) => {
+    if (!currentEvent) return;
+    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    if (res.ok) {
+      await onReloadOrganiser();
+    }
+  };
+
+  const handleDownloadExport = async (path: string, filename: string) => {
+    const res = await apiFetch(path);
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleConnectAndSyncSheets = async (promptAuthIfMissing: boolean) => {
+    if (!currentEvent) return;
+    setSheetsBusy(true);
+    setSheetsStatusMsg('');
+    try {
+      let token = getCachedSheetsAccessToken();
+      if (!token && promptAuthIfMissing) {
+        token = await authorizeGoogleSheets();
+        setSheetsTokenReady(true);
+      }
+      if (!token) {
+        setSheetsStatusMsg('Click "Connect Google Sheets" to grant spreadsheet access.');
+        return;
+      }
+      const nextSheetId = String(settingsForm.sheetId ?? '').trim();
+      const nextSheetTab = String(settingsForm.sheetTab ?? '').trim();
+      if (nextSheetId !== currentEvent.sheetId || nextSheetTab !== currentEvent.sheetTab) {
+        await apiFetch(`/api/organiser/events/${currentEvent.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ sheetId: nextSheetId, sheetTab: nextSheetTab }),
+        });
+      }
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/sync`, {
+        method: 'POST',
+        headers: { 'X-Google-Access-Token': token },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Google Sheets sync failed.');
+      setSheetsStatusMsg(
+        `Synced tab "${data.tab}": ${data.imported} imported, ${data.mirrored} updated, ${data.appendedToSheet ?? 0} appended, ${data.removedUntouched ?? 0} untouched removed.`,
+      );
+      await onReloadOrganiser();
+      await loadGuests();
+    } catch (err) {
+      setSheetsStatusMsg(err instanceof Error ? err.message : 'Google Sheets sync failed.');
+    } finally {
+      setSheetsBusy(false);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentEvent) return;
+    setSavingSettings(true);
+    setSettingsMsg('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          ...settingsForm,
+          yesPhrases: yesPhrasesText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+          noPhrases: noPhrasesText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not save event settings.');
+      await onReloadOrganiser();
+      setSettingsMsg('Event settings saved.');
+    } catch (err) {
+      setSettingsMsg(err instanceof Error ? err.message : 'Save failed.');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  if (showSetupWizard || !currentEvent) {
+    return (
+      <div className="min-h-screen bg-[#f6f7f9]">
+        <header className="bg-white border-b border-[#e0e4ea] px-6 py-3 flex items-center justify-between gap-8">
+          <SsoLogo />
+        </header>
+        <FirstRunSetup
+          organiser={organiser}
+          events={events}
+          onRefresh={onReloadOrganiser}
+          onFinishSetup={(evId) => {
+            setSelectedEventId(evId);
+            setShowSetupWizard(false);
+            setNavTab('flow');
+          }}
+        />
+      </div>
+    );
+  }
+
+  const scannerUrl = `${window.location.origin}/scan/${currentEvent.slug}`;
+  const usbKioskUrl = `${window.location.origin}/scan/${currentEvent.slug}?mode=usb`;
+  const activeInviteBatch = batches.find((b) => b.kind === 'invite' && b.status !== 'completed' && b.status !== 'stopped');
+  const activePassBatch = batches.find((b) => b.kind === 'pass' && b.status !== 'completed' && b.status !== 'stopped');
+  const activeReminderBatch = batches.find(
+    (b) => (b.kind === 'reminder' || b.kind.startsWith('reminder_')) && b.status !== 'completed' && b.status !== 'stopped',
+  );
+  const activeThankyouBatch = batches.find((b) => b.kind === 'thankyou' && b.status !== 'completed' && b.status !== 'stopped');
+  const pausedCapBatches = batches.filter((b) => b.status === 'paused_cap');
+
+  const pendingInviteCount = counts.inviteUnreceived ?? Math.max(0, counts.total - counts.inviteSent);
+  const qrUnreceivedCount = counts.qrUnreceived ?? Math.max(0, counts.saidYes - counts.qrSent);
+  const waveUnreceivedBase =
+    reminderWave === 'reminder_2'
+      ? (counts.reminder2Unreceived ?? Math.max(0, counts.inviteSent - counts.reminder2Sent))
+      : reminderWave === 'reminder_3'
+        ? (counts.reminder3Unreceived ?? Math.max(0, counts.inviteSent - counts.reminder3Sent))
+        : (counts.reminder1Unreceived ?? Math.max(0, counts.inviteSent - counts.reminder1Sent));
+  const eligibleReminderCount =
+    reminderAudience === 'yes_only'
+      ? Math.min(counts.saidYes, waveUnreceivedBase)
+      : reminderAudience === 'not_checked_in'
+        ? Math.min(Math.max(0, counts.inviteSent - counts.checkedIn), waveUnreceivedBase)
+        : waveUnreceivedBase;
+  const eligibleCheckinMsgCount = Math.max(0, counts.checkedIn - counts.checkinMsgSent);
+  const eligibleThankyouCount =
+    thankyouAudience === 'all_invited'
+      ? Math.max(0, counts.inviteSent - counts.thankyouSent)
+      : thankyouAudience === 'yes_only'
+        ? Math.max(0, counts.saidYes - counts.thankyouSent)
+        : Math.max(0, counts.checkedIn - counts.thankyouSent);
+  const totalNeedsAttention =
+    needsAttention.failedInvites.length +
+    needsAttention.failedPasses.length +
+    (needsAttention.failedReminders?.length ?? 0) +
+    needsAttention.rejectedNumbers.length;
+
+  return (
+    <div className="min-h-screen bg-[#f6f7f9]">
+      {/* Strict 3-Zone Top Bar */}
+      <header className="bg-white border-b border-[#e0e4ea] sticky top-0 z-30">
+        <div className="max-w-[1200px] mx-auto px-4 sm:px-6 h-[68px] flex items-center justify-between gap-6">
+          <button
+            type="button"
+            onClick={() => setNavTab('flow')}
+            className="text-left cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <SsoLogo compact />
+          </button>
+
+          <nav className="hidden md:flex items-center gap-5 text-[15px] font-ui font-medium text-[#4a3a68]">
+            {(
+              [
+                ['flow', 'Event flow'],
+                ['analytics', 'Dashboard'],
+                ['delivery', 'Delivery report'],
+                ['activity', 'Activity log'],
+                ['settings', 'Settings'],
+                ['guide', 'How to run an event'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setNavTab(id)}
+                className={`py-2 border-b-2 whitespace-nowrap shrink-0 cursor-pointer sso-transition inline-flex items-center gap-1.5 ${
+                  navTab === id
+                    ? 'border-[#4e0e96] text-[#2e2145] font-semibold'
+                    : 'border-transparent hover:text-[#2e2145]'
+                }`}
+              >
+                {id === 'analytics' && <BarChart3 className="w-4 h-4 text-[#4e0e96]" />}
+                <span>{label}</span>
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <select
+              aria-label="Select event"
+              value={currentEvent.id}
+              onChange={(e) => setSelectedEventId(Number(e.target.value))}
+              className="max-w-[190px] px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white text-[#2e2145] truncate"
+            >
+              {events.map((ev) => (
+                <option key={ev.id} value={ev.id}>
+                  {ev.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* Mobile Secondary Nav */}
+        <div className="md:hidden px-4 pb-2 flex gap-2 overflow-x-auto border-t border-[#e0e4ea]/60 pt-2">
+          {(
+            [
+              ['flow', 'Event flow'],
+              ['analytics', 'Dashboard'],
+              ['delivery', 'Delivery'],
+              ['activity', 'Activity'],
+              ['settings', 'Settings'],
+              ['guide', 'Guide'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setNavTab(id)}
+              className={`px-3 py-1.5 rounded-full text-xs font-ui whitespace-nowrap shrink-0 ${
+                navTab === id ? 'bg-[#4e0e96] text-white' : 'bg-[#f4efff] text-[#4e0e96]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {/* Main Content */}
+      {navTab === 'guide' && <HowToGuide currentEventSlug={currentEvent.slug} staffPin={currentEvent.staffPin} />}
+
+      {navTab === 'analytics' && (
+        <AnalyticsDashboard
+          event={currentEvent}
+          refreshSignal={counts.checkedIn + counts.inviteSent + counts.saidYes + counts.thankyouSent}
+        />
+      )}
+
+      {navTab === 'flow' && (
+        <main className="max-w-[1280px] mx-auto px-4 sm:px-6 py-3 flex flex-col gap-2.5 lg:h-[calc(100vh-68px)] lg:overflow-hidden">
+          {organiser.appUrlWarning?.unsafe && (
+            <div className="px-4 py-2 rounded-xl bg-[#fff2ea] border border-[#d24a00]/40 text-[#9c3600] text-xs flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-[#d24a00] shrink-0" />
+                <p className="truncate">
+                  <strong>Public APP_URL needed:</strong> WhatsApp needs a public URL for pass PNGs ({organiser.appUrlWarning.resolvedAppUrl || 'empty'}).
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Compact Single-Row Event Bar + Live Mini-KPIs */}
+          <div className="sso-panel px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#656c78]">
+                <span className="font-label text-[#4e0e96] uppercase">{currentEvent.status}</span>
+                <span>·</span>
+                <span className="font-mono-num">{currentEvent.eventDate}</span>
+                <span>·</span>
+                <span className="truncate max-w-[200px]">{currentEvent.venueName}</span>
+                {currentEvent.practiceMode && (
+                  <span className="text-[#0d6fa8] font-semibold">· Practice mode</span>
+                )}
+              </div>
+              <h1 className="text-lg sm:text-xl text-[#2e2145] leading-tight truncate">{currentEvent.name}</h1>
+            </div>
+
+            {/* 5 Live KPI Chips */}
+            <div className="flex flex-wrap items-center gap-2">
+              {[
+                { label: 'Guests', val: counts.total, tone: 'text-[#2e2145]', bg: 'bg-[#f6f7f9]' },
+                { label: 'Invited', val: counts.inviteSent, tone: 'text-[#4e0e96]', bg: 'bg-[#f4efff]' },
+                { label: 'Yes', val: counts.saidYes, tone: 'text-[#297a31]', bg: 'bg-[#edf9ee]' },
+                { label: 'QR sent', val: counts.qrSent, tone: 'text-[#0d6fa8]', bg: 'bg-[#eaf5fb]' },
+                { label: 'Checked in', val: counts.checkedIn, tone: 'text-[#d24a00]', bg: 'bg-[#fff2ea]' },
+              ].map((kpi) => (
+                <div key={kpi.label} className={`px-3 py-1 rounded-xl ${kpi.bg} flex items-baseline gap-1.5`}>
+                  <span className="text-[11px] text-[#656c78]">{kpi.label}</span>
+                  <span className={`font-mono-num text-base font-semibold ${kpi.tone}`}>{kpi.val}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {totalNeedsAttention > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setNeedsAttentionOpen(true)}
+                  className="px-3 py-1.5 rounded-full bg-[#fdeef1] hover:bg-[#fbdce2] text-[#ce0035] text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Attention ({totalNeedsAttention})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleCreateNewEvent()}
+                className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#2e2145] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3 h-3" />
+                <span>New</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDuplicateEvent()}
+                className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#2e2145] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Copy className="w-3 h-3" />
+                <span>Duplicate</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadGuests()}
+                className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#4e0e96] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Alerts / Notices (Dismissible, compact) */}
+          {(bannerError || bannerNotice) && (
+            <div className="flex flex-wrap gap-2 shrink-0">
+              {bannerError && (
+                <div className="flex-1 px-4 py-2 rounded-xl bg-[#fdeef1] text-[#ce0035] text-xs flex items-center justify-between gap-3">
+                  <span>{bannerError}</span>
+                  <button type="button" onClick={() => setBannerError('')} className="font-label cursor-pointer">
+                    Dismiss
+                  </button>
+                </div>
+              )}
+              {bannerNotice && (
+                <div className="flex-1 px-4 py-2 rounded-xl bg-[#edf9ee] text-[#297a31] text-xs flex items-center justify-between gap-3">
+                  <span>{bannerNotice}</span>
+                  <button type="button" onClick={() => setBannerNotice('')} className="font-label cursor-pointer">
+                    Dismiss
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Focused Sub-View Bar (No Scrolling Between Sections) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['guests', `Guests (${counts.total})`],
+                  ['messaging', `Send WhatsApp & Unreceived`],
+                  ['door_sheets', `Door Scanner, USB Kiosk & qr_invite`],
+                  ['webhook', `Webhook & Simulate Reply`],
+                ] as const
+              ).map(([secId, label]) => {
+                const showAlertBadge =
+                  secId === 'messaging' &&
+                  (pausedCapBatches.length > 0 || pendingInviteCount > 0 || qrUnreceivedCount > 0);
+                return (
+                  <button
+                    key={secId}
+                    type="button"
+                    onClick={() => setFlowSection(secId)}
+                    className={`px-3.5 py-2 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer sso-transition ${
+                      flowSection === secId
+                        ? 'sso-primary-gradient text-white'
+                        : 'bg-white border border-[#e0e4ea] text-[#4a3a68] hover:bg-[#f4efff]'
+                    }`}
+                  >
+                    <span>{label}</span>
+                    {showAlertBadge && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono-num ${
+                          pausedCapBatches.length > 0
+                            ? 'bg-[#d24a00] text-white'
+                            : flowSection === secId
+                              ? 'bg-white/20 text-white'
+                              : 'bg-[#f4efff] text-[#4e0e96]'
+                        }`}
+                      >
+                        {pausedCapBatches.length > 0 ? 'Limit Paused' : pendingInviteCount + qrUnreceivedCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {pausedCapBatches.length > 0 && flowSection !== 'messaging' && (
+              <button
+                type="button"
+                onClick={() => setFlowSection('messaging')}
+                className="px-3.5 py-1.5 rounded-full bg-[#fff2ea] border border-[#d24a00]/40 text-[#d24a00] text-xs font-label cursor-pointer"
+              >
+                Daily limit paused — Send to unreceived →
+              </button>
+            )}
+          </div>
+
+          {/* SUB-VIEW 1: GUEST LIST (Internal Scroll Table, No Outer Scroll) */}
+          {flowSection === 'guests' && (
+            <section className="sso-panel p-4 flex-1 min-h-0 flex flex-col gap-3">
+              {/* Toolbar + Quick Add */}
+              <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <form onSubmit={handleAddSingleGuest} className="flex flex-wrap items-center gap-2 flex-1 min-w-[280px]">
+                  <input
+                    type="text"
+                    required
+                    value={addName}
+                    onChange={(e) => setAddName(e.target.value)}
+                    placeholder="Add guest name (e.g. Dr. Rajesh Mehta)"
+                    className="w-48 sm:w-56 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs"
+                  />
+                  <input
+                    type="tel"
+                    required
+                    value={addPhone}
+                    onChange={(e) => setAddPhone(e.target.value)}
+                    placeholder="10-digit phone"
+                    className="w-36 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
+                  />
+                  <input
+                    type="text"
+                    value={addRemarks}
+                    onChange={(e) => setAddRemarks(e.target.value)}
+                    placeholder="Remarks"
+                    className="w-32 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs hidden xl:block"
+                  />
+                  <button
+                    type="submit"
+                    disabled={addingGuest}
+                    className="bg-[#4e0e96] hover:bg-[#3a0a71] text-white font-label text-[11px] px-4 py-1.5 rounded-full cursor-pointer"
+                  >
+                    {addingGuest ? 'Adding...' : '+ Add'}
+                  </button>
+                  {addError && <span className="text-xs text-[#ce0035]">{addError}</span>}
+                </form>
+
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportPreview(null);
+                      setImportError('');
+                      setImportOpen(true);
+                    }}
+                    className="sso-primary-gradient text-white font-label text-[11px] px-3.5 py-1.5 rounded-full inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Import CSV / Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleDownloadExport(
+                        `/api/organiser/events/${currentEvent.id}/export.csv`,
+                        `guests-${currentEvent.slug}.csv`,
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-full border border-[#e0e4ea] text-[11px] font-label text-[#2e2145] hover:bg-[#f4efff] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleDownloadExport(
+                        `/api/organiser/events/${currentEvent.id}/export.xlsx`,
+                        `guests-${currentEvent.slug}.xlsx`,
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-full border border-[#e0e4ea] text-[11px] font-label text-[#2e2145] hover:bg-[#f4efff] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>Excel</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Search & Filter Pills */}
+              <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search by name, phone, or Pass ID"
+                  className="w-full sm:w-60 px-3 py-1.5 rounded-xl border border-[#e0e4ea] text-xs"
+                />
+                <div className="flex flex-wrap gap-1">
+                  {[
+                    ['all', 'All'],
+                    ['invite_unreceived', `Inv unreceived (${pendingInviteCount})`],
+                    ['qr_unreceived', `QR unreceived (${qrUnreceivedCount})`],
+                    ['reminder_unreceived', 'R1 unreceived'],
+                    ['invited', 'Invited'],
+                    ['yes', 'Yes'],
+                    ['no', 'No'],
+                    ['no_answer', 'No answer'],
+                    ['qr_sent', 'QR sent'],
+                    ['qr_failed', 'QR failed'],
+                    ['checked_in', 'Checked in'],
+                    ['not_checked_in', 'Not checked in'],
+                  ].map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => {
+                        setFilter(val);
+                        setPage(1);
+                      }}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-ui cursor-pointer sso-transition ${
+                        filter === val
+                          ? 'bg-[#4e0e96] text-white'
+                          : val.endsWith('_unreceived')
+                            ? 'bg-[#fff2ea] text-[#d24a00] hover:bg-[#ffe5d4]'
+                            : 'bg-[#f4efff] text-[#4a3a68] hover:bg-[#e7dcfb]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {selectedGuestIds.size > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#f4efff] border border-[#cdb4f4] shrink-0">
+                  <span className="text-xs font-medium text-[#2e2145]">
+                    {selectedGuestIds.size} guest(s) selected
+                  </span>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: 'invite',
+                          scope: 'selected',
+                          recipientCount: selectedGuestIds.size,
+                          guestIds: Array.from(selectedGuestIds),
+                        })
+                      }
+                      className="px-3 py-1 rounded-full bg-[#4e0e96] text-white font-label text-[11px] cursor-pointer"
+                    >
+                      Send invite to selected
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: 'pass',
+                          scope: 'selected',
+                          recipientCount: selectedGuestIds.size,
+                          guestIds: Array.from(selectedGuestIds),
+                        })
+                      }
+                      className="px-3 py-1 rounded-full bg-[#0d6fa8] text-white font-label text-[11px] cursor-pointer"
+                    >
+                      Send QR to selected
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedGuestIds(new Set())}
+                      className="px-3 py-1 rounded-full bg-white text-[#4a3a68] font-label text-[11px] cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Internally Scrolling Guest Table */}
+              <div className="flex-1 min-h-0 overflow-auto border border-[#e0e4ea] rounded-2xl bg-white">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead className="bg-[#f6f7f9] text-[#4a3a68] border-b border-[#e0e4ea] sticky top-0 z-10">
+                    <tr>
+                      <th className="p-2.5 w-9">
+                        <input
+                          type="checkbox"
+                          aria-label="Select all visible guests"
+                          checked={guests.length > 0 && guests.every((g) => selectedGuestIds.has(g.id))}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSelectedGuestIds(new Set(guests.map((g) => g.id)));
+                            } else {
+                              setSelectedGuestIds(new Set());
+                            }
+                          }}
+                        />
+                      </th>
+                      <th className="p-2.5 font-label text-[11px]">Name</th>
+                      <th className="p-2.5 font-label text-[11px]">Phone</th>
+                      <th className="p-2.5 font-label text-[11px]">Invite</th>
+                      <th className="p-2.5 font-label text-[11px]">RSVP</th>
+                      <th className="p-2.5 font-label text-[11px]">QR pass</th>
+                      <th className="p-2.5 font-label text-[11px]">Pass ID</th>
+                      <th className="p-2.5 font-label text-[11px]">Reminder</th>
+                      <th className="p-2.5 font-label text-[11px]">Checked in</th>
+                      <th className="p-2.5 font-label text-[11px] text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#e0e4ea] bg-white">
+                    {loadingGuests && guests.length === 0 && (
+                      <tr>
+                        <td colSpan={10} className="p-8 text-center text-[#656c78]">
+                          Loading guest list...
+                        </td>
+                      </tr>
+                    )}
+                    {!loadingGuests && guests.length === 0 && (
+                      <tr>
+                        <td colSpan={10} className="p-8 text-center text-[#656c78]">
+                          No guests match this view yet. Add a guest above or import a list.
+                        </td>
+                      </tr>
+                    )}
+                    {guests.map((g) => (
+                      <tr key={g.id} className="hover:bg-[#f6f7f9]/60">
+                        <td className="p-2.5">
+                          <input
+                            type="checkbox"
+                            checked={selectedGuestIds.has(g.id)}
+                            onChange={(e) => {
+                              const next = new Set(selectedGuestIds);
+                              if (e.target.checked) next.add(g.id);
+                              else next.delete(g.id);
+                              setSelectedGuestIds(next);
+                            }}
+                          />
+                        </td>
+                        <td className="p-2.5">
+                          <p className="font-semibold text-[#2e2145]">{g.name}</p>
+                          {g.remarks && <p className="text-xs text-[#656c78]">{g.remarks}</p>}
+                          {g.latestDelivery?.status === 'failed' ? (
+                            <p className="text-xs text-[#ce0035] mt-0.5 max-w-[260px]">
+                              <span className="font-semibold">
+                                Failed ({g.latestDelivery.kind}
+                                {g.latestDelivery.errorCode ? ` · ${g.latestDelivery.errorCode}` : ''}):
+                              </span>{' '}
+                              {g.latestDelivery.errorDetail || g.lastError || 'Rejected by WhatsApp'}
+                            </p>
+                          ) : g.lastError ? (
+                            <p className="text-xs text-[#ce0035] mt-0.5 max-w-[260px]">{g.lastError}</p>
+                          ) : g.latestDelivery?.status === 'delivered' || g.latestDelivery?.status === 'read' ? (
+                            <p className="text-[11px] text-[#297a31] mt-0.5">
+                              DLR ({g.latestDelivery.kind}): {g.latestDelivery.status} · {g.latestDelivery.updatedIst}
+                            </p>
+                          ) : g.latestDelivery?.status === 'sent' ? (
+                            <p className="text-[11px] text-[#4e0e96] mt-0.5">
+                              Accepted ({g.latestDelivery.kind}) · awaiting DLR
+                            </p>
+                          ) : null}
+                        </td>
+                        <td className="p-2.5 font-mono-num text-xs text-[#4a3a68]">{g.phone}</td>
+                        <td className="p-2.5">
+                          <StatusLabel status={g.inviteStatus} />
+                          {g.inviteIst && <p className="text-[11px] font-mono-num text-[#656c78] mt-0.5">{g.inviteIst}</p>}
+                          {g.inviteStatus === 'failed' && g.inviteError && (
+                            <p className="text-[11px] text-[#ce0035] mt-0.5 max-w-[180px]">{g.inviteError}</p>
+                          )}
+                        </td>
+                        <td className="p-2.5">
+                          <StatusLabel status={g.rsvp} kind="rsvp" />
+                          {g.rsvpIst && <p className="text-[11px] font-mono-num text-[#656c78] mt-0.5">{g.rsvpIst}</p>}
+                        </td>
+                        <td className="p-2.5">
+                          <StatusLabel status={g.passStatus} />
+                          {g.passIst && <p className="text-[11px] font-mono-num text-[#656c78] mt-0.5">{g.passIst}</p>}
+                          {g.passStatus === 'failed' && g.passError && (
+                            <p className="text-[11px] text-[#ce0035] mt-0.5 max-w-[180px]">{g.passError}</p>
+                          )}
+                        </td>
+                        <td className="p-2.5 font-mono-num text-xs text-[#4e0e96]">{g.passId}</td>
+                        <td className="p-2.5">
+                          <StatusLabel status={g.reminderStatus} />
+                          {g.reminderCount > 0 && (
+                            <p className="text-[11px] font-mono-num text-[#4e0e96] mt-0.5">{g.reminderCount}x sent</p>
+                          )}
+                          {g.reminderIst && <p className="text-[11px] font-mono-num text-[#656c78] mt-0.5">{g.reminderIst}</p>}
+                          {g.reminderStatus === 'failed' && g.reminderError && (
+                            <p className="text-[11px] text-[#ce0035] mt-0.5 max-w-[180px]">{g.reminderError}</p>
+                          )}
+                        </td>
+                        <td className="p-2.5">
+                          {g.checkedInAt ? (
+                            <div>
+                              <span className="text-xs font-semibold text-[#297a31] bg-[#edf9ee] px-2 py-0.5 rounded-md">
+                                Checked in
+                              </span>
+                              <p className="text-[11px] font-mono-num text-[#656c78] mt-0.5">{g.checkedInIst}</p>
+                              <p className="text-[11px] text-[#656c78]">{g.checkedInBy}</p>
+                            </div>
+                          ) : (
+                            <span className="text-xs text-[#656c78]">Not yet</span>
+                          )}
+                        </td>
+                        <td className="p-2.5 text-right">
+                          <div className="inline-flex flex-wrap items-center gap-1 justify-end max-w-[270px]">
+                            <button
+                              type="button"
+                              onClick={() => setPassConfirmAction({ guest: g, mode: 'mark_yes_send_qr' })}
+                              className="px-2 py-1 rounded-full bg-[#edf9ee] hover:bg-[#dbf3dd] text-[#297a31] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                            >
+                              Mark Yes + QR
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPassConfirmAction({ guest: g, mode: 'resend_qr' })}
+                              className="px-2 py-1 rounded-full bg-[#eaf5fb] hover:bg-[#d7ecf7] text-[#0d6fa8] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                            >
+                              Send QR
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextWave: SendKind =
+                                  g.reminderCount === 0
+                                    ? 'reminder_1'
+                                    : g.reminderCount === 1
+                                      ? 'reminder_2'
+                                      : 'reminder_3';
+                                void handleSingleSend(g, nextWave);
+                              }}
+                              title={`Send Reminder ${Math.min(3, (g.reminderCount || 0) + 1)}`}
+                              className="px-2 py-1 rounded-full bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                            >
+                              R{Math.min(3, (g.reminderCount || 0) + 1)}
+                            </button>
+                            {currentEvent.templateThankyou && (
+                              <button
+                                type="button"
+                                onClick={() => void handleSingleSend(g, 'thankyou')}
+                                title="Send Thank-you message"
+                                className="px-2 py-1 rounded-full bg-[#edf9ee] hover:bg-[#dbf3dd] text-[#297a31] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                              >
+                                Thanks
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              title="Send invite"
+                              onClick={() => void handleSingleSend(g, 'invite')}
+                              className="p-1 rounded-lg hover:bg-[#f4efff] text-[#4e0e96] cursor-pointer"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                            </button>
+                            <a
+                              href={`/pass/${encodeURIComponent(g.passId)}.png?v=${Date.now()}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="View pass PNG"
+                              className="p-1 rounded-lg hover:bg-[#f6f7f9] text-[#4a3a68]"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                            <button
+                              type="button"
+                              title="Edit guest"
+                              onClick={() => {
+                                setEditingGuest(g);
+                                setEditName(g.name);
+                                setEditPhone(g.phone);
+                                setEditRemarks(g.remarks);
+                                setEditSendNewPass(true);
+                                setEditError('');
+                              }}
+                              className="p-1 rounded-lg hover:bg-[#f6f7f9] text-[#4a3a68] cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            {g.checkedInAt && (
+                              <button
+                                type="button"
+                                title="Undo check-in"
+                                onClick={() => void handleUndoCheckIn(g)}
+                                className="p-1 rounded-lg hover:bg-[#fff2ea] text-[#d24a00] cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              title="Delete guest"
+                              onClick={() => {
+                                setDeletingGuest(g);
+                                setDeleteTypedConfirm('');
+                              }}
+                              className="p-1 rounded-lg hover:bg-[#fdeef1] text-[#ce0035] cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Pinned Pagination Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#4a3a68] shrink-0">
+                <p className="font-mono-num">
+                  Showing {pagination.totalFiltered === 0 ? 0 : (pagination.page - 1) * pagination.pageSize + 1}–
+                  {Math.min(pagination.page * pagination.pageSize, pagination.totalFiltered)} of{' '}
+                  {pagination.totalFiltered.toLocaleString()} guest(s)
+                </p>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="Rows per page"
+                    value={pageSize}
+                    onChange={(e) => {
+                      setPageSize(Number(e.target.value));
+                      setPage(1);
+                    }}
+                    className="px-2 py-1 rounded-lg border border-[#e0e4ea] bg-white text-xs"
+                  >
+                    <option value={50}>50 / page</option>
+                    <option value={100}>100 / page</option>
+                    <option value={200}>200 / page</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={pagination.page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="px-3 py-1 rounded-full border border-[#e0e4ea] bg-white disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Prev</span>
+                  </button>
+                  <span className="font-mono-num px-1">
+                    {pagination.page} / {pagination.totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={pagination.page >= pagination.totalPages}
+                    onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+                    className="px-3 py-1 rounded-full border border-[#e0e4ea] bg-white disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <span>Next</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* SUB-VIEW 2: SEND WHATSAPP & UNRECEIVED DAILY-LIMIT RECOVERY */}
+          {flowSection === 'messaging' && (
+            <div className="flex-1 min-h-0 flex flex-col gap-3">
+              {/* Daily Limit / Unreceived Recovery Strip */}
+              <div
+                className={`sso-panel px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0 ${
+                  pausedCapBatches.length > 0 ? 'border-[#d24a00]/50 bg-[#fff2ea]/70' : 'bg-[#f4efff]/50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[#2e2145]">
+                    {pausedCapBatches.length > 0
+                      ? 'Tubelight daily limit / quota reached — batch paused automatically'
+                      : 'Send only to guests who have not received yet (daily-limit safe)'}
+                  </p>
+                  <p className="text-[11px] text-[#4a3a68]">
+                    Sent today: <span className="font-mono-num font-semibold">{sentToday}</span>
+                    {currentEvent.dailyCap != null ? ` / ${currentEvent.dailyCap} (${remainingDailyCap} left)` : ''}. Re-running only targets not-sent &amp; failed recipients—already-sent guests are never duplicated.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={pendingInviteCount === 0}
+                    onClick={() =>
+                      setBulkConfirm({
+                        kind: 'invite',
+                        scope: 'pending',
+                        recipientCount: pendingInviteCount,
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer disabled:opacity-40"
+                  >
+                    Unreceived Invites ({pendingInviteCount})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={qrUnreceivedCount === 0}
+                    onClick={() =>
+                      setBulkConfirm({
+                        kind: 'pass',
+                        scope: 'pending',
+                        recipientCount: qrUnreceivedCount,
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-full bg-[#0d6fa8] text-white text-[11px] font-label cursor-pointer disabled:opacity-40"
+                  >
+                    Unreceived QR for Yes ({qrUnreceivedCount})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={(counts.reminder1Unreceived ?? 0) === 0}
+                    onClick={() =>
+                      setBulkConfirm({
+                        kind: 'reminder_1',
+                        scope: 'pending',
+                        audience: 'all_invited',
+                        recipientCount: counts.reminder1Unreceived ?? 0,
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer disabled:opacity-40"
+                  >
+                    Unreceived R1 ({counts.reminder1Unreceived ?? 0})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={(counts.reminder2Unreceived ?? 0) === 0}
+                    onClick={() =>
+                      setBulkConfirm({
+                        kind: 'reminder_2',
+                        scope: 'pending',
+                        audience: 'all_invited',
+                        recipientCount: counts.reminder2Unreceived ?? 0,
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer disabled:opacity-40"
+                  >
+                    Unreceived R2 ({counts.reminder2Unreceived ?? 0})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={(counts.reminder3Unreceived ?? 0) === 0}
+                    onClick={() =>
+                      setBulkConfirm({
+                        kind: 'reminder_3',
+                        scope: 'pending',
+                        audience: 'all_invited',
+                        recipientCount: counts.reminder3Unreceived ?? 0,
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer disabled:opacity-40"
+                  >
+                    Unreceived R3 ({counts.reminder3Unreceived ?? 0})
+                  </button>
+                </div>
+              </div>
+
+              {testFeedback && (
+                <div
+                  className={`px-4 py-2 rounded-xl text-xs flex items-center justify-between gap-3 shrink-0 ${
+                    testFeedback.ok ? 'bg-[#edf9ee] text-[#297a31]' : 'bg-[#fdeef1] text-[#ce0035]'
+                  }`}
+                >
+                  <span>{testFeedback.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeliveryStatusFilter(testFeedback.ok ? 'all' : 'failed');
+                      setNavTab('delivery');
+                    }}
+                    className="font-label underline cursor-pointer shrink-0"
+                  >
+                    Delivery report
+                  </button>
+                </div>
+              )}
+
+              {/* Compact 5-Stage Cards Grid */}
+              <div className="flex-1 min-h-0 overflow-y-auto pr-0.5 space-y-3">
+                {/* Steps 2, 3, 4 */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                  {/* Step 2: Send the invite */}
+                  <section className="sso-panel p-4 flex flex-col justify-between gap-3">
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-label text-[11px] text-[#4e0e96]">Step 2 · Invite</span>
+                        <span className="text-[11px] font-mono-num text-[#656c78]">
+                          Unreceived: {pendingInviteCount}
+                        </span>
+                      </div>
+                      <h2 className="text-lg text-[#2e2145]">Send the invite</h2>
+                      <p className="text-xs text-[#4a3a68] truncate">
+                        <span className="font-mono-num">{currentEvent.templateInvite || 'Not set'}</span> ({currentEvent.templateLanguage}) · {formatBodyVarsLabel(currentEvent.templateInviteBodyVars, 'none')}
+                      </p>
+
+                      {activeInviteBatch && (
+                        <div className="p-2.5 rounded-xl bg-[#f4efff] space-y-1.5">
+                          <div className="flex justify-between text-[11px] font-medium text-[#2e2145]">
+                            <span className="capitalize">
+                              {activeInviteBatch.status === 'paused_cap' ? 'Daily limit paused' : activeInviteBatch.status.replace('_', ' ')}
+                            </span>
+                            <span className="font-mono-num">
+                              {activeInviteBatch.processedCount} / {activeInviteBatch.totalCount}
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
+                            <div
+                              className="h-full bg-[#4e0e96]"
+                              style={{
+                                width: `${Math.round((activeInviteBatch.processedCount / Math.max(1, activeInviteBatch.totalCount)) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            {activeInviteBatch.status === 'paused_cap' && (
+                              <span className="text-[11px] text-[#d24a00]">
+                                {activeInviteBatch.deferredCount} left
+                              </span>
+                            )}
+                            {activeInviteBatch.status === 'running' ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleBatchControl(activeInviteBatch.id, 'stop')}
+                                className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
+                              >
+                                Stop
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleBatchControl(activeInviteBatch.id, 'resume')}
+                                className="px-3 py-1 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer"
+                              >
+                                Resume batch
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex gap-2">
+                        <input
+                          type="tel"
+                          value={testPhones.invite}
+                          onChange={(e) => setTestPhones((p) => ({ ...p, invite: e.target.value }))}
+                          placeholder="Test 10-digit number"
+                          className="flex-1 px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleSendTestTemplate('invite')}
+                          className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                        >
+                          Test
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={pendingInviteCount === 0}
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: 'invite',
+                          scope: 'pending',
+                          recipientCount: pendingInviteCount,
+                        })
+                      }
+                      className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
+                    >
+                      Send invite to unreceived ({pendingInviteCount})
+                    </button>
+                  </section>
+
+                  {/* Step 3: QR on Yes + Catch-up Unreceived QR */}
+                  <section className="sso-panel p-4 flex flex-col justify-between gap-3">
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-label text-[11px] text-[#4e0e96]">Step 3 · QR on Yes</span>
+                        <span className="text-[11px] font-mono-num text-[#656c78]">
+                          Yes: {counts.saidYes} · QR sent: {counts.qrSent}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="text-lg text-[#2e2145]">QR Pass on Yes</h2>
+                        <button
+                          type="button"
+                          onClick={() => void handlePatchEventField({ qrOnYes: !currentEvent.qrOnYes })}
+                          className={`px-3 py-1 rounded-full text-[11px] font-label cursor-pointer ${
+                            currentEvent.qrOnYes ? 'bg-[#297a31] text-white' : 'bg-[#e0e4ea] text-[#2e2145]'
+                          }`}
+                        >
+                          Auto: {currentEvent.qrOnYes ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
+                      <p className="text-xs text-[#4a3a68] truncate">
+                        <span className="font-mono-num">{currentEvent.templatePass || 'Not set'}</span> · {formatBodyVarsLabel(currentEvent.templatePassBodyVars, 'guest_name')}
+                      </p>
+
+                      {activePassBatch && (
+                        <div className="p-2.5 rounded-xl bg-[#eaf5fb] space-y-1">
+                          <div className="flex justify-between text-[11px] text-[#2e2145]">
+                            <span>{activePassBatch.status === 'paused_cap' ? 'Daily limit paused' : activePassBatch.status}</span>
+                            <span className="font-mono-num">
+                              {activePassBatch.processedCount} / {activePassBatch.totalCount}
+                            </span>
+                          </div>
+                          <div className="flex gap-2">
+                            {activePassBatch.status === 'running' ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleBatchControl(activePassBatch.id, 'stop')}
+                                className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
+                              >
+                                Stop
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleBatchControl(activePassBatch.id, 'resume')}
+                                className="px-3 py-1 rounded-full bg-[#0d6fa8] text-white text-[11px] font-label cursor-pointer"
+                              >
+                                Resume
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex gap-2">
+                        <input
+                          type="tel"
+                          value={testPhones.pass}
+                          onChange={(e) => setTestPhones((p) => ({ ...p, pass: e.target.value }))}
+                          placeholder="Test 10-digit number"
+                          className="flex-1 px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleSendTestTemplate('pass')}
+                          className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                        >
+                          Test
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={qrUnreceivedCount === 0}
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: 'pass',
+                          scope: 'pending',
+                          recipientCount: qrUnreceivedCount,
+                        })
+                      }
+                      className="w-full px-4 py-2.5 rounded-full bg-[#0d6fa8] hover:bg-[#095683] text-white font-label text-xs cursor-pointer disabled:opacity-45"
+                    >
+                      Send QR to Yes unreceived ({qrUnreceivedCount})
+                    </button>
+                  </section>
+
+                  {/* Step 4: Reminders 1, 2, 3 */}
+                  <section className="sso-panel p-4 flex flex-col justify-between gap-3">
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-label text-[11px] text-[#4e0e96]">Step 4 · Reminders</span>
+                        <span className="text-[11px] font-mono-num text-[#656c78]">
+                          R1:{counts.reminder1Sent} R2:{counts.reminder2Sent} R3:{counts.reminder3Sent}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {([
+                          ['reminder_1', 'Wave 1'],
+                          ['reminder_2', 'Wave 2'],
+                          ['reminder_3', 'Wave 3'],
+                        ] as const).map(([w, lbl]) => (
+                          <button
+                            key={w}
+                            type="button"
+                            onClick={() => setReminderWave(w)}
+                            className={`py-1.5 rounded-xl text-[11px] font-label cursor-pointer border ${
+                              reminderWave === w
+                                ? 'bg-[#4e0e96] text-white border-[#4e0e96]'
+                                : 'bg-[#f6f7f9] text-[#4a3a68] border-[#e0e4ea]'
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      <select
+                        value={reminderAudience}
+                        onChange={(e) => setReminderAudience(e.target.value as 'all_invited' | 'yes_only' | 'not_checked_in')}
+                        className="w-full px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs bg-white"
+                      >
+                        <option value="all_invited">All invited (unreceived for wave)</option>
+                        <option value="yes_only">Confirmed Yes only (unreceived)</option>
+                        <option value="not_checked_in">Not checked in yet (unreceived)</option>
+                      </select>
+
+                      {activeReminderBatch && (
+                        <div className="p-2.5 rounded-xl bg-[#f4efff] space-y-1">
+                          <div className="flex justify-between text-[11px] text-[#2e2145]">
+                            <span>
+                              {activeReminderBatch.kind.replace('_', ' ')} ·{' '}
+                              {activeReminderBatch.status === 'paused_cap' ? 'Daily limit paused' : activeReminderBatch.status}
+                            </span>
+                            <span className="font-mono-num">
+                              {activeReminderBatch.processedCount}/{activeReminderBatch.totalCount}
+                            </span>
+                          </div>
+                          <div className="flex gap-2">
+                            {activeReminderBatch.status === 'running' ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleBatchControl(activeReminderBatch.id, 'stop')}
+                                className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
+                              >
+                                Stop
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleBatchControl(activeReminderBatch.id, 'resume')}
+                                className="px-3 py-1 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer"
+                              >
+                                Resume
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex gap-2">
+                        <input
+                          type="tel"
+                          value={testPhones.reminder}
+                          onChange={(e) => setTestPhones((p) => ({ ...p, reminder: e.target.value }))}
+                          placeholder="Test 10-digit number"
+                          className="flex-1 px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleSendTestTemplate(reminderWave === 'reminder_1' ? 'reminder' : reminderWave)}
+                          className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                        >
+                          Test
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={eligibleReminderCount === 0}
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: reminderWave,
+                          scope: 'pending',
+                          audience: reminderAudience,
+                          recipientCount: eligibleReminderCount,
+                        })
+                      }
+                      className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
+                    >
+                      Send {reminderWave.replace('_', ' ')} unreceived ({eligibleReminderCount})
+                    </button>
+                  </section>
+                </div>
+
+                {/* Steps 4B & 4C */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                  <section className="sso-panel p-4 flex flex-col justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-label text-[11px] text-[#0d6fa8]">Step 4B · Arrival</span>
+                        <h2 className="text-base text-[#2e2145]">Check-in welcome message</h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handlePatchEventField({ sendOnCheckin: !currentEvent.sendOnCheckin })}
+                        className={`px-3 py-1 rounded-full text-[11px] font-label cursor-pointer ${
+                          currentEvent.sendOnCheckin ? 'bg-[#297a31] text-white' : 'bg-[#e0e4ea] text-[#2e2145]'
+                        }`}
+                      >
+                        Auto on scan: {currentEvent.sendOnCheckin ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                    <p className="text-xs text-[#656c78]">
+                      Template: <span className="font-mono-num text-[#2e2145]">{currentEvent.templateCheckin || 'Not set in Settings'}</span> · Sent: {counts.checkinMsgSent} · Unreceived: {eligibleCheckinMsgCount}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        type="tel"
+                        value={testPhones.checkin_msg}
+                        onChange={(e) => setTestPhones((p) => ({ ...p, checkin_msg: e.target.value }))}
+                        placeholder="Test 10-digit"
+                        className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleSendTestTemplate('checkin_msg')}
+                        className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                      >
+                        Test
+                      </button>
+                      <button
+                        type="button"
+                        disabled={eligibleCheckinMsgCount === 0 || !currentEvent.templateCheckin}
+                        onClick={() =>
+                          setBulkConfirm({
+                            kind: 'checkin_msg',
+                            scope: 'pending',
+                            recipientCount: eligibleCheckinMsgCount,
+                          })
+                        }
+                        className="px-4 py-1.5 rounded-full border border-[#0d6fa8] text-[#0d6fa8] hover:bg-[#eaf5fb] font-label text-[11px] cursor-pointer disabled:opacity-45"
+                      >
+                        Send to unreceived ({eligibleCheckinMsgCount})
+                      </button>
+                    </div>
+                  </section>
+
+                  <section className="sso-panel p-4 flex flex-col justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-label text-[11px] text-[#297a31]">Step 4C · Post-event</span>
+                        <h2 className="text-base text-[#2e2145]">Thank-you message</h2>
+                      </div>
+                      <select
+                        value={thankyouAudience}
+                        onChange={(e) => setThankyouAudience(e.target.value as 'checked_in' | 'yes_only' | 'all_invited')}
+                        className="px-2.5 py-1 rounded-xl border border-[#e0e4ea] text-xs bg-white"
+                      >
+                        <option value="checked_in">Checked-in ({counts.checkedIn})</option>
+                        <option value="yes_only">Confirmed Yes ({counts.saidYes})</option>
+                        <option value="all_invited">All invited ({counts.inviteSent})</option>
+                      </select>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#656c78]">
+                      <span>
+                        Template: <span className="font-mono-num text-[#2e2145]">{currentEvent.templateThankyou || 'Not set in Settings'}</span> · Sent: {counts.thankyouSent}
+                      </span>
+                      {activeThankyouBatch && (
+                        <span className="text-[#297a31] font-mono-num">
+                          Batch: {activeThankyouBatch.processedCount}/{activeThankyouBatch.totalCount}
+                          {activeThankyouBatch.status === 'running' ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleBatchControl(activeThankyouBatch.id, 'stop')}
+                              className="ml-2 text-[#ce0035] underline cursor-pointer"
+                            >
+                              Stop
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void handleBatchControl(activeThankyouBatch.id, 'resume')}
+                              className="ml-2 text-[#4e0e96] underline cursor-pointer"
+                            >
+                              Resume
+                            </button>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        type="tel"
+                        value={testPhones.thankyou}
+                        onChange={(e) => setTestPhones((p) => ({ ...p, thankyou: e.target.value }))}
+                        placeholder="Test 10-digit"
+                        className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleSendTestTemplate('thankyou')}
+                        className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                      >
+                        Test
+                      </button>
+                      <button
+                        type="button"
+                        disabled={eligibleThankyouCount === 0 || !currentEvent.templateThankyou}
+                        onClick={() =>
+                          setBulkConfirm({
+                            kind: 'thankyou',
+                            scope: 'pending',
+                            audience: thankyouAudience,
+                            recipientCount: eligibleThankyouCount,
+                          })
+                        }
+                        className="px-4 py-1.5 rounded-full sso-primary-gradient text-white font-label text-[11px] cursor-pointer disabled:opacity-45"
+                      >
+                        Send to unreceived ({eligibleThankyouCount})
+                      </button>
+                    </div>
+                  </section>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* SUB-VIEW 3: DOOR SCANNER, USB SELF CHECK-IN KIOSK & qr_invite GOOGLE SHEETS */}
+          {flowSection === 'door_sheets' && (
+            <section className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 gap-3">
+              {/* Step 5: Door Scanner & USB Kiosk */}
+              <div className="sso-panel p-5 flex flex-col justify-between gap-4 overflow-y-auto">
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-label text-[11px] text-[#4e0e96]">Step 5 · Event day</p>
+                      <h2 className="text-xl text-[#2e2145]">Door scanner &amp; USB Self Check-in Kiosk</h2>
+                    </div>
+                    <div className="flex gap-1.5">
+                      {(['draft', 'live', 'closed'] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => void handlePatchEventField({ status: st })}
+                          className={`px-3 py-1.5 rounded-full text-[11px] font-label cursor-pointer ${
+                            currentEvent.status === st
+                              ? st === 'live'
+                                ? 'bg-[#297a31] text-white'
+                                : st === 'closed'
+                                  ? 'bg-[#ce0035] text-white'
+                                  : 'bg-[#4e0e96] text-white'
+                              : 'bg-[#f6f7f9] text-[#4a3a68]'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <p className="text-xs text-[#4a3a68]">
+                    Set event to <strong>Live</strong> for WhatsApp replies and gate check-ins. Use the <strong>USB Self Check-in Kiosk</strong> link on a desk PC/tablet with your Posiflow 2D USB barcode scanner.
+                  </p>
+
+                  <div className="p-3.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs text-[#656c78]">Staff 6-digit Event PIN (fixed for team)</p>
+                      <p className="font-mono-num text-2xl tracking-[0.2em] text-[#2e2145]">{currentEvent.staffPin}</p>
+                    </div>
+                    {currentEvent.staffPin !== '344004' && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePatchEventField({ staffPin: '344004' })}
+                        className="px-3.5 py-1.5 rounded-full bg-white border border-[#e0e4ea] text-xs font-label text-[#4e0e96] cursor-pointer"
+                      >
+                        Reset to 344004
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="p-3.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-semibold text-[#2e2145]">Standard Door Scanner (Camera / Staff)</p>
+                        <code className="text-[11px] font-mono-num text-[#656c78] block truncate">{scannerUrl}</code>
+                      </div>
+                      <div className="flex gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(scannerUrl, 'scanner')}
+                          className="px-3 py-1.5 rounded-full bg-white border border-[#e0e4ea] text-[11px] font-ui cursor-pointer inline-flex items-center gap-1"
+                        >
+                          {copiedKey === 'scanner' ? <Check className="w-3 h-3 text-[#297a31]" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedKey === 'scanner' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            window.history.pushState({}, '', `/scan/${encodeURIComponent(currentEvent.slug)}`);
+                            window.dispatchEvent(new PopStateEvent('popstate'));
+                          }}
+                          className="sso-primary-gradient text-white px-3.5 py-1.5 rounded-full text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <span>Open</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="pt-2.5 border-t border-[#e0e4ea] flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-semibold text-[#4e0e96] inline-flex items-center gap-1">
+                          <Usb className="w-3.5 h-3.5" />
+                          <span>USB Self Check-in Kiosk (Hands-free auto-scan)</span>
+                        </p>
+                        <code className="text-[11px] font-mono-num text-[#656c78] block truncate">{usbKioskUrl}</code>
+                      </div>
+                      <div className="flex gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(usbKioskUrl, 'usb_kiosk')}
+                          className="px-3 py-1.5 rounded-full bg-white border border-[#e0e4ea] text-[11px] font-ui cursor-pointer inline-flex items-center gap-1"
+                        >
+                          {copiedKey === 'usb_kiosk' ? <Check className="w-3 h-3 text-[#297a31]" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedKey === 'usb_kiosk' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            window.history.pushState({}, '', `/scan/${encodeURIComponent(currentEvent.slug)}?mode=usb`);
+                            window.dispatchEvent(new PopStateEvent('popstate'));
+                          }}
+                          className="bg-[#297a31] hover:bg-[#1f6126] text-white px-3.5 py-1.5 rounded-full text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <span>Launch Kiosk</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Google Sheets "qr_invite" + Apps Script 4-Flow Bridge */}
+              <div className="sso-panel p-5 space-y-3.5 overflow-y-auto">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="font-label text-[11px] text-[#4e0e96]">Sheet tab &ldquo;qr_invite&rdquo; + 4-flow bridge</p>
+                    <h2 className="text-xl text-[#2e2145]">Google Sheets &amp; Apps Script</h2>
+                  </div>
+                  <FileSpreadsheet className="w-5 h-5 text-[#297a31] shrink-0" />
+                </div>
+
+                <p className="text-xs text-[#4a3a68]">
+                  Syncs with tab <code className="font-mono-num text-[#4e0e96]">qr_invite</code> (Flows 1 &amp; 2). Connect Apps Script so Yes → QR pass works even with your laptop off (Flow 3) and scans tick the sheet (Flow 4).
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] text-[#4a3a68] mb-1">Google Sheet ID</label>
+                    <input
+                      type="text"
+                      value={settingsForm.sheetId ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const match = raw.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+                        setSettingsForm((f) => ({ ...f, sheetId: match ? match[1] : raw }));
+                      }}
+                      placeholder="Paste Sheet URL or ID"
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#4a3a68] mb-1">Tab name</label>
+                    <input
+                      type="text"
+                      value={settingsForm.sheetTab ?? 'qr_invite'}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, sheetTab: e.target.value }))}
+                      placeholder="qr_invite"
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await handlePatchEventField({
+                        sheetId: settingsForm.sheetId ?? '',
+                        sheetTab: settingsForm.sheetTab ?? 'qr_invite',
+                      });
+                      setSheetsStatusMsg('Saved Sheet ID and tab.');
+                    }}
+                    className="px-3.5 py-2 rounded-full border border-[#e0e4ea] text-[11px] font-label text-[#2e2145] cursor-pointer"
+                  >
+                    Save Sheet ID
+                  </button>
+
+                  {!sheetsTokenReady ? (
+                    <button
+                      type="button"
+                      disabled={sheetsBusy}
+                      onClick={() => void handleConnectAndSyncSheets(true)}
+                      className="sso-primary-gradient text-white px-4 py-2 rounded-full text-[11px] font-label cursor-pointer"
+                    >
+                      Connect Google Sheets
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={sheetsBusy}
+                      onClick={() => void handleConnectAndSyncSheets(false)}
+                      className="sso-primary-gradient text-white px-4 py-2 rounded-full text-[11px] font-label cursor-pointer"
+                    >
+                      {sheetsBusy ? 'Syncing...' : 'Import & mirror now'}
+                    </button>
+                  )}
+
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[#4a3a68] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={currentEvent.sheetAutoSync}
+                      onChange={(e) => void handlePatchEventField({ sheetAutoSync: e.target.checked })}
+                    />
+                    <span>Auto-sync 30s</span>
+                  </label>
+                </div>
+
+                <div className="pt-3 border-t border-[#e0e4ea] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-[#2e2145]">Apps Script Web App URL</p>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenBridgeScript()}
+                      className="px-3 py-1.5 rounded-full bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      <span>Open Code.gs</span>
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="url"
+                      value={settingsForm.appsScriptUrl ?? ''}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, appsScriptUrl: e.target.value }))}
+                      placeholder="https://script.google.com/macros/s/.../exec"
+                      className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await handlePatchEventField({ appsScriptUrl: settingsForm.appsScriptUrl ?? '' });
+                        setSheetsStatusMsg('Saved Apps Script Web App URL for door-scanner check-in ticks.');
+                      }}
+                      className="px-3.5 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                    >
+                      Save URL
+                    </button>
+                  </div>
+                </div>
+
+                {(sheetsStatusMsg || currentEvent.sheetLastSyncIst || currentEvent.sheetLastError) && (
+                  <div className="text-[11px] space-y-0.5 text-[#4a3a68] bg-[#f6f7f9] p-2.5 rounded-xl">
+                    {sheetsStatusMsg && <p className="text-[#2e2145] font-medium">{sheetsStatusMsg}</p>}
+                    {currentEvent.sheetLastSyncIst && <p>Last synced: {currentEvent.sheetLastSyncIst} IST</p>}
+                    {currentEvent.sheetLastError && <p className="text-[#ce0035]">{currentEvent.sheetLastError}</p>}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* SUB-VIEW 4: WEBHOOK STATUS & SIMULATE REPLY */}
+          {flowSection === 'webhook' && (
+            <section className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3">
+              {/* Webhook Status Panel */}
+              <div className="lg:col-span-7 sso-panel p-5 flex flex-col gap-3 min-h-0">
+                <div className="flex items-center justify-between gap-3 shrink-0">
+                  <div>
+                    <p className="font-label text-[11px] text-[#4e0e96]">Incoming replies</p>
+                    <h2 className="text-xl text-[#2e2145]">Webhook status</h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadWebhookStatus()}
+                    className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#4e0e96] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] flex items-center justify-between gap-2 shrink-0">
+                  <code className="text-xs font-mono-num text-[#2e2145] break-all">{organiser.webhookUrl}</code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(organiser.webhookUrl, 'flow_webhook')}
+                    className="shrink-0 px-3 py-1.5 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-xs font-ui font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedKey === 'flow_webhook' ? (
+                      <Check className="w-3.5 h-3.5 text-[#297a31]" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 text-[#4e0e96]" />
+                    )}
+                    <span>{copiedKey === 'flow_webhook' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 text-xs shrink-0">
+                  <div className="p-2.5 rounded-xl bg-[#f6f7f9]">
+                    <p className="text-[#656c78]">Last webhook call received</p>
+                    <p className="font-mono-num font-semibold text-[#2e2145] mt-0.5">
+                      {webhookStatus.lastCallIst || 'Never'}
+                    </p>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-[#f6f7f9]">
+                    <p className="text-[#656c78]">Received today</p>
+                    <p className="font-mono-num font-semibold text-[#2e2145] mt-0.5">{webhookStatus.countToday}</p>
+                  </div>
+                </div>
+
+                {webhookStatus.totalCalls === 0 ? (
+                  <div className="p-4 rounded-xl bg-[#f4efff] border border-[#cdb4f4] text-sm text-[#2e2145]">
+                    Tubelight is not sending replies to this app yet. Yes/No answers will not arrive here until this address is saved in Tubelight.
+                  </div>
+                ) : (
+                  <div className="flex-1 min-h-0 overflow-auto border border-[#e0e4ea] rounded-xl bg-white">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="bg-[#f6f7f9] text-[#4a3a68] border-b border-[#e0e4ea] sticky top-0">
+                        <tr>
+                          <th className="p-2 font-label text-[10px]">Time (IST)</th>
+                          <th className="p-2 font-label text-[10px]">Last 4</th>
+                          <th className="p-2 font-label text-[10px]">Reply text</th>
+                          <th className="p-2 font-label text-[10px]">Matched guest</th>
+                          <th className="p-2 font-label text-[10px]">Action taken</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#e0e4ea] bg-white">
+                        {webhookStatus.calls.map((c) => (
+                          <tr key={c.id}>
+                            <td className="p-2 font-mono-num text-[#656c78] whitespace-nowrap">{c.createdIst}</td>
+                            <td className="p-2 font-mono-num text-[#2e2145]">{c.senderLast4}</td>
+                            <td className="p-2 text-[#2e2145]">{c.replyText}</td>
+                            <td className="p-2 font-medium text-[#2e2145]">{c.matchedGuest}</td>
+                            <td className="p-2 text-[#4a3a68]">{c.actionTaken}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Simulate a Reply Tool (Organiser only) */}
+              <div className="lg:col-span-5 sso-panel p-5 flex flex-col justify-between gap-3 overflow-y-auto">
+                <div className="space-y-3">
+                  <div>
+                    <p className="font-label text-[11px] text-[#4e0e96]">Test Yes -&gt; QR pass chain</p>
+                    <h2 className="text-xl text-[#2e2145]">Simulate a reply</h2>
+                    <p className="text-xs text-[#4a3a68] mt-1">
+                      Calls the exact same RSVP and QR pass sender used when a guest taps Yes or No on WhatsApp.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Choose a guest</label>
+                    <select
+                      value={simGuestId}
+                      onChange={(e) => setSimGuestId(Number(e.target.value))}
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+                    >
+                      {guests.length === 0 && <option value={0}>Add a guest first</option>}
+                      {guests.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name} (ending {g.phone.slice(-4)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Reply choice</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(['yes', 'no'] as const).map((choice) => (
+                        <button
+                          key={choice}
+                          type="button"
+                          onClick={() => setSimIntent(choice)}
+                          className={`py-2 rounded-xl border text-xs font-label cursor-pointer ${
+                            simIntent === choice
+                              ? choice === 'yes'
+                                ? 'bg-[#297a31] text-white border-[#297a31]'
+                                : 'bg-[#ce0035] text-white border-[#ce0035]'
+                              : 'bg-white text-[#4a3a68] border-[#e0e4ea]'
+                          }`}
+                        >
+                          {choice === 'yes' ? 'Yes' : 'No'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={simBusy || !simGuestId}
+                      onClick={() => {
+                        const target = guests.find((g) => g.id === simGuestId);
+                        if (!target) return;
+                        if (simIntent === 'yes') {
+                          setPassConfirmAction({ guest: target, mode: 'simulate_reply', intent: 'yes' });
+                        } else {
+                          void handleSimulateReplyDirect(target, 'no');
+                        }
+                      }}
+                      className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
+                    >
+                      {simBusy ? 'Running...' : 'Simulate reply'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={simBusy || !simGuestId}
+                      onClick={() => {
+                        const target = guests.find((g) => g.id === simGuestId);
+                        if (!target) return;
+                        if (simIntent === 'yes') {
+                          setPassConfirmAction({ guest: target, mode: 'test_webhook', intent: 'yes' });
+                        } else {
+                          void handleTestOwnWebhook(target, 'no');
+                        }
+                      }}
+                      className="w-full px-4 py-2 rounded-full border border-[#4e0e96] text-[#4e0e96] hover:bg-[#f4efff] font-label text-xs cursor-pointer disabled:opacity-45"
+                    >
+                      Send a test call to my own webhook
+                    </button>
+                  </div>
+
+                  {simFeedback && (
+                    <div
+                      className={`p-3 rounded-xl text-xs ${
+                        simFeedback.ok ? 'bg-[#edf9ee] text-[#297a31]' : 'bg-[#fdeef1] text-[#ce0035]'
+                      }`}
+                    >
+                      {simFeedback.text}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+        </main>
+      )}
+
+      {/* DELIVERY REPORT TAB */}
+      {navTab === 'delivery' && (
+        <main className="max-w-[1280px] mx-auto px-4 sm:px-6 py-3 flex flex-col gap-3 lg:h-[calc(100vh-68px)] lg:overflow-hidden">
+          <div className="sso-panel px-4 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
+            <div>
+              <h1 className="text-xl text-[#2e2145]">WhatsApp Delivery Report</h1>
+              <p className="text-xs text-[#656c78]">
+                Accepted by Tubelight vs live WhatsApp Delivered / Read / Failed callbacks.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadDeliveryReport()}
+                className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-xs font-label text-[#4e0e96] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Refresh</span>
+              </button>
+              <select
+                value={deliveryKindFilter}
+                onChange={(e) => setDeliveryKindFilter(e.target.value)}
+                className="px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs bg-white"
+              >
+                <option value="all">All types</option>
+                <option value="invite">Invite</option>
+                <option value="pass">QR pass</option>
+                <option value="reminder">All Reminders (1–3)</option>
+                <option value="reminder_2">Reminder 2</option>
+                <option value="reminder_3">Reminder 3</option>
+                <option value="checkin_msg">Check-in welcome</option>
+                <option value="thankyou">Thank-you</option>
+                <option value="test">Test</option>
+              </select>
+              <select
+                value={deliveryStatusFilter}
+                onChange={(e) => setDeliveryStatusFilter(e.target.value)}
+                className="px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs bg-white"
+              >
+                <option value="all">All statuses</option>
+                <option value="sent">Sent (accepted)</option>
+                <option value="delivered">Delivered</option>
+                <option value="read">Read</option>
+                <option value="failed">Failed</option>
+                <option value="practice">Practice</option>
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleDownloadExport(
+                    `/api/organiser/events/${currentEvent.id}/delivery-report.csv`,
+                    `delivery-${currentEvent.slug}.csv`,
+                  )
+                }
+                className="sso-primary-gradient text-white px-4 py-1.5 rounded-full text-xs font-label inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 shrink-0">
+            {[
+              { label: 'Shown records', val: deliveryLogs.length, filterVal: 'all', tone: 'text-[#2e2145]' },
+              {
+                label: 'Accepted (Sent)',
+                val: deliveryLogs.filter((l) => l.status === 'sent').length,
+                filterVal: 'sent',
+                tone: 'text-[#4e0e96]',
+              },
+              {
+                label: 'Delivered / Read',
+                val: deliveryLogs.filter((l) => l.status === 'delivered' || l.status === 'read').length,
+                filterVal: 'delivered',
+                tone: 'text-[#297a31]',
+              },
+              {
+                label: 'Failed',
+                val: deliveryLogs.filter((l) => l.status === 'failed').length,
+                filterVal: 'failed',
+                tone: 'text-[#ce0035]',
+              },
+            ].map((stat) => (
+              <button
+                key={stat.label}
+                type="button"
+                onClick={() => setDeliveryStatusFilter(stat.filterVal)}
+                className="sso-card px-4 py-2.5 text-left hover:border-[#4e0e96] transition-colors cursor-pointer flex items-baseline justify-between"
+              >
+                <span className="font-label text-[11px] text-[#656c78]">{stat.label}</span>
+                <span className={`font-mono-num text-xl font-semibold ${stat.tone}`}>{stat.val}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="sso-card flex-1 min-h-0 overflow-auto">
+            <table className="w-full text-left border-collapse text-sm">
+              <thead className="bg-[#f6f7f9] border-b border-[#e0e4ea] text-[#4a3a68] sticky top-0 z-10">
+                <tr>
+                  <th className="p-2.5 font-label text-[11px]">Time (IST)</th>
+                  <th className="p-2.5 font-label text-[11px]">Guest</th>
+                  <th className="p-2.5 font-label text-[11px]">Phone</th>
+                  <th className="p-2.5 font-label text-[11px]">Type</th>
+                  <th className="p-2.5 font-label text-[11px]">Template</th>
+                  <th className="p-2.5 font-label text-[11px]">Status</th>
+                  <th className="p-2.5 font-label text-[11px]">Error / Delivery details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#e0e4ea]">
+                {deliveryLogs.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="p-8 text-center text-[#656c78]">
+                      No delivery records match these filters yet.
+                    </td>
+                  </tr>
+                )}
+                {deliveryLogs.map((log) => (
+                  <tr key={log.id} className={log.status === 'failed' ? 'bg-[#fdeef1]/35' : ''}>
+                    <td className="p-2.5 font-mono-num text-xs text-[#656c78]">
+                      <div>{log.createdIst}</div>
+                      {log.updatedIst && log.updatedIst !== log.createdIst && (
+                        <div className="text-[11px] text-[#656c78]/80">Updated {log.updatedIst}</div>
+                      )}
+                    </td>
+                    <td className="p-2.5 font-medium text-[#2e2145]">{log.guestName}</td>
+                    <td className="p-2.5 font-mono-num text-xs">{log.phone}</td>
+                    <td className="p-2.5 capitalize">{log.kind}</td>
+                    <td className="p-2.5 font-mono-num text-xs">{log.templateName}</td>
+                    <td className="p-2.5">
+                      <StatusLabel status={log.status} />
+                    </td>
+                    <td className="p-2.5 text-xs max-w-sm">
+                      {log.status === 'failed' ? (
+                        <div className="space-y-0.5 text-[#ce0035]">
+                          <p className="font-medium">
+                            {log.errorCode ? `[Error ${log.errorCode}] ` : ''}
+                            {log.errorDetail || 'Delivery failed'}
+                          </p>
+                          {log.rawResponse && log.rawResponse !== log.errorDetail && (
+                            <p className="text-[11px] font-mono-num text-[#656c78] break-words">
+                              Provider: {log.rawResponse}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="text-[#4a3a68] space-y-0.5">
+                          <p>
+                            {log.status === 'delivered' || log.status === 'read'
+                              ? `Confirmed ${log.status} by WhatsApp`
+                              : log.status === 'sent'
+                                ? 'Accepted by Tubelight (awaiting delivery report)'
+                                : log.status === 'practice'
+                                  ? 'Recorded in practice mode'
+                                  : log.status}
+                          </p>
+                          {log.rawResponse && (
+                            <p className="text-[11px] font-mono-num text-[#656c78] break-words truncate max-w-xs" title={log.rawResponse}>
+                              {log.rawResponse}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </main>
+      )}
+
+      {/* ACTIVITY LOG TAB */}
+      {navTab === 'activity' && (
+        <main className="max-w-[1000px] mx-auto px-4 sm:px-6 py-3 flex flex-col gap-3 lg:h-[calc(100vh-68px)] lg:overflow-hidden">
+          <div className="sso-panel px-5 py-3 shrink-0 flex items-center justify-between">
+            <div>
+              <p className="font-label text-[11px] text-[#4e0e96]">Audit trail</p>
+              <h1 className="text-xl text-[#2e2145]">Activity log</h1>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadActivityLog()}
+              className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-xs font-label text-[#4e0e96] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Refresh</span>
+            </button>
+          </div>
+          <div className="sso-card divide-y divide-[#e0e4ea] flex-1 min-h-0 overflow-y-auto">
+            {activityLogs.length === 0 && (
+              <p className="p-8 text-center text-[#656c78]">No activity recorded yet.</p>
+            )}
+            {activityLogs.map((item) => (
+              <div key={item.id} className="p-3.5 flex flex-wrap items-center justify-between gap-2 text-sm">
+                <div>
+                  <p className="text-[#2e2145] font-medium">{item.details}</p>
+                  <p className="text-xs text-[#656c78]">{item.actor}</p>
+                </div>
+                <span className="font-mono-num text-xs text-[#656c78]">{item.createdIst}</span>
+              </div>
+            ))}
+          </div>
+        </main>
+      )}
+
+      {/* SETTINGS TAB */}
+      {navTab === 'settings' && (
+        <main className="max-w-[1200px] mx-auto px-4 sm:px-6 py-7 space-y-8">
+          <form onSubmit={handleSaveSettings} className="sso-panel p-6 sm:p-8 space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <p className="font-label text-xs text-[#4e0e96]">Event configuration</p>
+                <h1 className="text-3xl text-[#2e2145]">{currentEvent.name}</h1>
+              </div>
+              <button
+                type="submit"
+                disabled={savingSettings}
+                className="sso-primary-gradient text-white font-label text-xs px-7 py-3.5 rounded-full cursor-pointer"
+              >
+                {savingSettings ? 'Saving...' : 'Save event settings'}
+              </button>
+            </div>
+
+            {settingsMsg && (
+              <p className="text-sm px-4 py-3 rounded-xl bg-[#edf9ee] text-[#297a31]">{settingsMsg}</p>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Event name</label>
+                <input
+                  type="text"
+                  value={settingsForm.name ?? ''}
+                  onChange={(e) => setSettingsForm((f) => ({ ...f, name: e.target.value }))}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Date</label>
+                <input
+                  type="date"
+                  value={settingsForm.eventDate ?? ''}
+                  onChange={(e) => setSettingsForm((f) => ({ ...f, eventDate: e.target.value }))}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#4a3a68] mb-1">Start (IST)</label>
+                  <input
+                    type="time"
+                    value={settingsForm.startTime ?? ''}
+                    onChange={(e) => setSettingsForm((f) => ({ ...f, startTime: e.target.value }))}
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#4a3a68] mb-1">End (IST)</label>
+                  <input
+                    type="time"
+                    value={settingsForm.endTime ?? ''}
+                    onChange={(e) => setSettingsForm((f) => ({ ...f, endTime: e.target.value }))}
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Venue name</label>
+                <input
+                  type="text"
+                  value={settingsForm.venueName ?? ''}
+                  onChange={(e) => setSettingsForm((f) => ({ ...f, venueName: e.target.value }))}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Venue address</label>
+                <input
+                  type="text"
+                  value={settingsForm.venueAddress ?? ''}
+                  onChange={(e) => setSettingsForm((f) => ({ ...f, venueAddress: e.target.value }))}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Pass ID prefix (2-4 letters)</label>
+                <input
+                  type="text"
+                  maxLength={4}
+                  value={settingsForm.passPrefix ?? 'SSO'}
+                  onChange={(e) =>
+                    setSettingsForm((f) => ({
+                      ...f,
+                      passPrefix: e.target.value.toUpperCase().replace(/[^A-Z]/g, ''),
+                    }))
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                />
+              </div>
+            </div>
+
+            <div className="pt-4 border-t border-[#e0e4ea] space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs font-label text-[#4e0e96]">WhatsApp templates (must match approved Tubelight names)</p>
+                <button
+                  type="button"
+                  disabled={tlTemplatesLoading}
+                  onClick={async () => {
+                    setTlTemplatesLoading(true);
+                    setTlTemplatesError('');
+                    setTlTemplatesNotice('');
+                    try {
+                      const res = await apiFetch('/api/organiser/settings/tubelight/templates');
+                      const data = await res.json();
+                      if (!res.ok || !data.ok) {
+                        throw new Error(data.error || 'Could not load templates from Tubelight.');
+                      }
+                      const loaded = (data.templates ?? []) as Array<{
+                        name: string;
+                        language: string;
+                        status: string;
+                        category: string;
+                        bodyParamCount: number | null;
+                        headerFormat?: string;
+                      }>;
+                      setTlTemplates(loaded);
+
+                      const detectMode = (tplName: string | undefined, lang: string | undefined): TemplateBodyVars | null => {
+                        const target = (tplName ?? '').trim().toLowerCase();
+                        if (!target) return null;
+                        const targetLang = (lang ?? 'en').trim().toLowerCase();
+                        const match =
+                          loaded.find((t) => t.name.toLowerCase() === target && t.language.toLowerCase() === targetLang) ??
+                          loaded.find((t) => t.name.toLowerCase() === target);
+                        if (!match || match.bodyParamCount === null) return null;
+                        return match.bodyParamCount === 0 ? 'none' : 'guest_name';
+                      };
+
+                      let autoDetectedCount = 0;
+                      setSettingsForm((f) => {
+                        const next = { ...f };
+                        const invMode = detectMode(f.templateInvite, f.templateLanguage);
+                        const passMode = detectMode(f.templatePass, f.templateLanguage);
+                        const remMode = detectMode(f.templateReminder, f.templateLanguage);
+                        const rem2Mode = detectMode(f.templateReminder2, f.templateLanguage);
+                        const rem3Mode = detectMode(f.templateReminder3, f.templateLanguage);
+                        const checkinMode = detectMode(f.templateCheckin, f.templateLanguage);
+                        const tyMode = detectMode(f.templateThankyou, f.templateLanguage);
+                        if (invMode !== null) {
+                          next.templateInviteBodyVars = invMode;
+                          autoDetectedCount++;
+                        }
+                        if (passMode !== null) {
+                          next.templatePassBodyVars = passMode;
+                          autoDetectedCount++;
+                        }
+                        if (remMode !== null) {
+                          next.templateReminderBodyVars = remMode;
+                          autoDetectedCount++;
+                        }
+                        if (rem2Mode !== null) {
+                          next.templateReminder2BodyVars = rem2Mode;
+                          autoDetectedCount++;
+                        }
+                        if (rem3Mode !== null) {
+                          next.templateReminder3BodyVars = rem3Mode;
+                          autoDetectedCount++;
+                        }
+                        if (checkinMode !== null) {
+                          next.templateCheckinBodyVars = checkinMode;
+                          autoDetectedCount++;
+                        }
+                        if (tyMode !== null) {
+                          next.templateThankyouBodyVars = tyMode;
+                          autoDetectedCount++;
+                        }
+                        return next;
+                      });
+
+                      if (autoDetectedCount > 0) {
+                        setTlTemplatesNotice(
+                          `Loaded ${loaded.length} template(s) and auto-set Body variables for ${autoDetectedCount} matching template(s). Click "Save event settings" to save.`,
+                        );
+                      } else {
+                        setTlTemplatesNotice(`Loaded ${loaded.length} template(s) from Tubelight.`);
+                      }
+                    } catch (err) {
+                      setTlTemplatesError(err instanceof Error ? err.message : 'Unable to fetch templates.');
+                    } finally {
+                      setTlTemplatesLoading(false);
+                    }
+                  }}
+                  className="px-4 py-2 rounded-full border border-[#4e0e96] text-[#4e0e96] hover:bg-[#f4efff] text-xs font-label cursor-pointer"
+                >
+                  {tlTemplatesLoading ? 'Loading templates...' : 'Load templates from Tubelight'}
+                </button>
+              </div>
+
+              {tlTemplatesError && (
+                <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2 rounded-xl">{tlTemplatesError}</p>
+              )}
+              {tlTemplatesNotice && (
+                <p className="text-xs text-[#297a31] bg-[#edf9ee] px-3 py-2 rounded-xl">{tlTemplatesNotice}</p>
+              )}
+
+              {tlTemplates.length > 0 && (
+                <div className="p-3.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2 max-h-64 overflow-y-auto">
+                  <p className="text-xs text-[#4a3a68]">
+                    Click a stage button to assign any template (detected body placeholders are shown next to each name):
+                  </p>
+                  <div className="divide-y divide-[#e0e4ea]">
+                    {tlTemplates.map((tpl) => {
+                      const detectedLabel =
+                        tpl.bodyParamCount === null
+                          ? 'vars unknown'
+                          : tpl.bodyParamCount === 0
+                            ? '0 body vars (None)'
+                            : tpl.bodyParamCount === 1
+                              ? '1 body var ({{1}})'
+                              : `${tpl.bodyParamCount} body vars`;
+                      const detectedVars: TemplateBodyVars | undefined =
+                        tpl.bodyParamCount === null ? undefined : tpl.bodyParamCount === 0 ? 'none' : 'guest_name';
+                      return (
+                        <div key={`${tpl.name}:${tpl.language}`} className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono-num font-semibold text-[#2e2145]">{tpl.name}</span>
+                            <span className="text-[#656c78]">({tpl.language}{tpl.status ? ` · ${tpl.status}` : ''})</span>
+                            <span
+                              className={`font-mono-num px-2 py-0.5 rounded-md text-[11px] ${
+                                tpl.bodyParamCount === 0
+                                  ? 'bg-[#edf9ee] text-[#297a31]'
+                                  : tpl.bodyParamCount != null
+                                    ? 'bg-[#f4efff] text-[#4e0e96]'
+                                    : 'bg-white text-[#656c78] border border-[#e0e4ea]'
+                              }`}
+                            >
+                              {detectedLabel}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((f) => ({
+                                  ...f,
+                                  templateInvite: tpl.name,
+                                  templateLanguage: tpl.language,
+                                  ...(detectedVars ? { templateInviteBodyVars: detectedVars } : {}),
+                                }))
+                              }
+                              className="px-2 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] cursor-pointer"
+                            >
+                              Invite
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((f) => ({
+                                  ...f,
+                                  templatePass: tpl.name,
+                                  templateLanguage: tpl.language,
+                                  ...(detectedVars ? { templatePassBodyVars: detectedVars } : {}),
+                                }))
+                              }
+                              className="px-2 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] cursor-pointer"
+                            >
+                              Pass
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((f) => ({
+                                  ...f,
+                                  templateReminder: tpl.name,
+                                  templateLanguage: tpl.language,
+                                  ...(detectedVars ? { templateReminderBodyVars: detectedVars } : {}),
+                                }))
+                              }
+                              className="px-2 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] cursor-pointer"
+                            >
+                              R1
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((f) => ({
+                                  ...f,
+                                  templateReminder2: tpl.name,
+                                  templateLanguage: tpl.language,
+                                  ...(detectedVars ? { templateReminder2BodyVars: detectedVars } : {}),
+                                }))
+                              }
+                              className="px-2 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] cursor-pointer"
+                            >
+                              R2
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((f) => ({
+                                  ...f,
+                                  templateReminder3: tpl.name,
+                                  templateLanguage: tpl.language,
+                                  ...(detectedVars ? { templateReminder3BodyVars: detectedVars } : {}),
+                                }))
+                              }
+                              className="px-2 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] cursor-pointer"
+                            >
+                              R3
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((f) => ({
+                                  ...f,
+                                  templateCheckin: tpl.name,
+                                  templateLanguage: tpl.language,
+                                  ...(detectedVars ? { templateCheckinBodyVars: detectedVars } : {}),
+                                }))
+                              }
+                              className="px-2 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#eaf5fb] text-[#0d6fa8] cursor-pointer"
+                            >
+                              Check-in
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((f) => ({
+                                  ...f,
+                                  templateThankyou: tpl.name,
+                                  templateLanguage: tpl.language,
+                                  ...(detectedVars ? { templateThankyouBodyVars: detectedVars } : {}),
+                                }))
+                              }
+                              className="px-2 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#edf9ee] text-[#297a31] cursor-pointer"
+                            >
+                              Thank-you
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Invite template name</label>
+                    <input
+                      type="text"
+                      value={settingsForm.templateInvite ?? ''}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, templateInvite: e.target.value }))}
+                      placeholder="e.g. sso_andheri_invite_ver4"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Body variables</label>
+                    <select
+                      aria-label="Invite template body variables"
+                      value={settingsForm.templateInviteBodyVars ?? 'none'}
+                      onChange={(e) =>
+                        setSettingsForm((f) => ({
+                          ...f,
+                          templateInviteBodyVars: e.target.value as TemplateBodyVars,
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+                    >
+                      <option value="none">None</option>
+                      <option value="guest_name">{'Guest name ({{1}})'}</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Pass template name</label>
+                    <input
+                      type="text"
+                      value={settingsForm.templatePass ?? ''}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, templatePass: e.target.value }))}
+                      placeholder="e.g. sso_andheri_pass_attendance_confirm_v3"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Body variables</label>
+                    <select
+                      aria-label="Pass template body variables"
+                      value={settingsForm.templatePassBodyVars ?? 'guest_name'}
+                      onChange={(e) =>
+                        setSettingsForm((f) => ({
+                          ...f,
+                          templatePassBodyVars: e.target.value as TemplateBodyVars,
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+                    >
+                      <option value="none">None</option>
+                      <option value="guest_name">{'Guest name ({{1}})'}</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Reminder 1 template</label>
+                    <input
+                      type="text"
+                      value={settingsForm.templateReminder ?? ''}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, templateReminder: e.target.value }))}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Body variables</label>
+                    <select
+                      aria-label="Reminder 1 template body variables"
+                      value={settingsForm.templateReminderBodyVars ?? 'guest_name'}
+                      onChange={(e) =>
+                        setSettingsForm((f) => ({
+                          ...f,
+                          templateReminderBodyVars: e.target.value as TemplateBodyVars,
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+                    >
+                      <option value="none">None</option>
+                      <option value="guest_name">{'Guest name ({{1}})'}</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#4a3a68] mb-1">Template language</label>
+                  <input
+                    type="text"
+                    value={settingsForm.templateLanguage ?? 'en'}
+                    onChange={(e) => setSettingsForm((f) => ({ ...f, templateLanguage: e.target.value }))}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                  />
+                </div>
+              </div>
+
+              {/* Additional Journey Templates: Reminder 2, Reminder 3, Check-in Welcome, Thank-you */}
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4 pt-3 border-t border-[#e0e4ea]">
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Reminder 2 (optional, falls back to R1)</label>
+                    <input
+                      type="text"
+                      value={settingsForm.templateReminder2 ?? ''}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, templateReminder2: e.target.value }))}
+                      placeholder="Defaults to Reminder 1"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                    />
+                  </div>
+                  <select
+                    aria-label="Reminder 2 body variables"
+                    value={settingsForm.templateReminder2BodyVars ?? 'guest_name'}
+                    onChange={(e) =>
+                      setSettingsForm((f) => ({
+                        ...f,
+                        templateReminder2BodyVars: e.target.value as TemplateBodyVars,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+                  >
+                    <option value="none">None</option>
+                    <option value="guest_name">{'Guest name ({{1}})'}</option>
+                  </select>
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Reminder 3 (optional, falls back to R1)</label>
+                    <input
+                      type="text"
+                      value={settingsForm.templateReminder3 ?? ''}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, templateReminder3: e.target.value }))}
+                      placeholder="Defaults to Reminder 1"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                    />
+                  </div>
+                  <select
+                    aria-label="Reminder 3 body variables"
+                    value={settingsForm.templateReminder3BodyVars ?? 'guest_name'}
+                    onChange={(e) =>
+                      setSettingsForm((f) => ({
+                        ...f,
+                        templateReminder3BodyVars: e.target.value as TemplateBodyVars,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+                  >
+                    <option value="none">None</option>
+                    <option value="guest_name">{'Guest name ({{1}})'}</option>
+                  </select>
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Check-in welcome template</label>
+                    <input
+                      type="text"
+                      value={settingsForm.templateCheckin ?? ''}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, templateCheckin: e.target.value }))}
+                      placeholder="e.g. sso_andheri_welcome"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                    />
+                  </div>
+                  <select
+                    aria-label="Check-in welcome body variables"
+                    value={settingsForm.templateCheckinBodyVars ?? 'guest_name'}
+                    onChange={(e) =>
+                      setSettingsForm((f) => ({
+                        ...f,
+                        templateCheckinBodyVars: e.target.value as TemplateBodyVars,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+                  >
+                    <option value="none">None</option>
+                    <option value="guest_name">{'Guest name ({{1}})'}</option>
+                  </select>
+                  <label className="inline-flex items-center gap-2 text-xs text-[#2e2145] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settingsForm.sendOnCheckin)}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, sendOnCheckin: e.target.checked }))}
+                    />
+                    <span>Auto-send when scanned</span>
+                  </label>
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Thank-you template</label>
+                    <input
+                      type="text"
+                      value={settingsForm.templateThankyou ?? ''}
+                      onChange={(e) => setSettingsForm((f) => ({ ...f, templateThankyou: e.target.value }))}
+                      placeholder="e.g. sso_andheri_thankyou"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                    />
+                  </div>
+                  <select
+                    aria-label="Thank-you body variables"
+                    value={settingsForm.templateThankyouBodyVars ?? 'guest_name'}
+                    onChange={(e) =>
+                      setSettingsForm((f) => ({
+                        ...f,
+                        templateThankyouBodyVars: e.target.value as TemplateBodyVars,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+                  >
+                    <option value="none">None</option>
+                    <option value="guest_name">{'Guest name ({{1}})'}</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Invite picture link (or upload below)</label>
+                <input
+                  type="url"
+                  value={settingsForm.inviteImageUrl ?? ''}
+                  onChange={(e) => setSettingsForm((f) => ({ ...f, inviteImageUrl: e.target.value }))}
+                  placeholder="https://..."
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Daily sending cap (optional)</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={settingsForm.dailyCap ?? ''}
+                  onChange={(e) =>
+                    setSettingsForm((f) => ({
+                      ...f,
+                      dailyCap: e.target.value ? Number(e.target.value) : null,
+                    }))
+                  }
+                  placeholder="No cap"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Send pace (ms per message, min 50)</label>
+                <input
+                  type="number"
+                  min={50}
+                  max={10000}
+                  step={50}
+                  value={settingsForm.sendRateMs ?? 500}
+                  onChange={(e) => setSettingsForm((f) => ({ ...f, sendRateMs: Number(e.target.value) }))}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Parallel workers (1–8)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={settingsForm.sendConcurrency ?? 2}
+                  onChange={(e) => setSettingsForm((f) => ({ ...f, sendConcurrency: Number(e.target.value) }))}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-6 pt-2">
+              <label className="inline-flex items-center gap-2 text-sm text-[#2e2145] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settingsForm.practiceMode)}
+                  onChange={(e) => setSettingsForm((f) => ({ ...f, practiceMode: e.target.checked }))}
+                />
+                <span>Practice mode (record sends without calling Tubelight)</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-sm text-[#4e0e96] font-medium cursor-pointer">
+                <Upload className="w-4 h-4" />
+                <span>Upload invitation header picture</span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const form = new FormData();
+                    form.append('file', file);
+                    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/invite-image`, {
+                      method: 'POST',
+                      body: form,
+                    });
+                    if (res.ok) {
+                      setSettingsMsg('Invitation header picture uploaded.');
+                      await onReloadOrganiser();
+                    }
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="pt-4 border-t border-[#e0e4ea] grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">
+                  Phrases counted as Yes (one per line)
+                </label>
+                <textarea
+                  rows={4}
+                  value={yesPhrasesText}
+                  onChange={(e) => setYesPhrasesText(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">
+                  Phrases counted as No (one per line)
+                </label>
+                <textarea
+                  rows={4}
+                  value={noPhrasesText}
+                  onChange={(e) => setNoPhrasesText(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                />
+              </div>
+            </div>
+          </form>
+
+          {/* Visual Drag-and-Resize Pass Artwork Editor */}
+          <div className="sso-panel p-6 sm:p-8 space-y-4">
+            <h2 className="text-2xl text-[#2e2145]">Pass artwork and layout</h2>
+            <PassLayoutEditor
+              event={currentEvent}
+              onLayoutSaved={() => void onReloadOrganiser()}
+              onArtworkUploaded={() => void onReloadOrganiser()}
+            />
+          </div>
+
+          {/* Tubelight Connection & Webhook + Organiser Allowlist */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="sso-panel p-6 sm:p-8 space-y-4">
+              <h2 className="text-2xl text-[#2e2145]">Tubelight connection and webhook</h2>
+              <p className="text-xs text-[#656c78]">
+                Give this HTTPS webhook address to Tubelight so Yes and No button taps arrive automatically:
+              </p>
+              <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] flex items-center justify-between gap-2">
+                <code className="text-xs font-mono-num text-[#2e2145] break-all">{organiser.webhookUrl}</code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(organiser.webhookUrl, 'settings_webhook')}
+                  className="shrink-0 px-3 py-1.5 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-xs font-ui font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedKey === 'settings_webhook' ? (
+                    <Check className="w-3.5 h-3.5 text-[#297a31]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-[#4e0e96]" />
+                  )}
+                  <span>{copiedKey === 'settings_webhook' ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <div className="space-y-3">
+                <input
+                  type="text"
+                  value={tlUser}
+                  onChange={(e) => setTlUser(e.target.value)}
+                  placeholder="Tubelight username"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+                <input
+                  type="password"
+                  value={tlPass}
+                  onChange={(e) => setTlPass(e.target.value)}
+                  placeholder={organiser.tubelightConfigured ? 'Password saved (enter to replace)' : 'Tubelight password'}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await apiFetch('/api/organiser/settings/tubelight', {
+                        method: 'POST',
+                        body: JSON.stringify({ username: tlUser, password: tlPass }),
+                      });
+                      if (res.ok) {
+                        setTlPass('');
+                        setTlTestMsg({ ok: true, text: 'Tubelight credentials saved.' });
+                        await onReloadOrganiser();
+                      }
+                    }}
+                    className="sso-primary-gradient text-white px-5 py-2.5 rounded-full text-xs font-label cursor-pointer"
+                  >
+                    Save credentials
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await apiFetch('/api/organiser/settings/tubelight/test', { method: 'POST' });
+                      const d = await res.json();
+                      setTlTestMsg({ ok: Boolean(d.ok), text: d.message });
+                    }}
+                    className="px-5 py-2.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <PlugZap className="w-4 h-4" />
+                    <span>Test connection</span>
+                  </button>
+                </div>
+                {tlTestMsg && (
+                  <p className={`text-sm px-3 py-2 rounded-xl ${tlTestMsg.ok ? 'bg-[#edf9ee] text-[#297a31]' : 'bg-[#fdeef1] text-[#ce0035]'}`}>
+                    {tlTestMsg.text}
+                  </p>
+                )}
+              </div>
+            </div>
+
+          </div>
+        </main>
+      )}
+
+      {/* IMPORT PREVIEW MODAL */}
+      {importOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="p-6 border-b border-[#e0e4ea] flex items-center justify-between">
+              <h2 className="text-2xl text-[#2e2145]">Import guests</h2>
+              <button type="button" onClick={() => setImportOpen(false)} className="text-xs font-label text-[#656c78] cursor-pointer">
+                Close
+              </button>
+            </div>
+            <div className="p-6 overflow-y-auto space-y-5">
+              {!importPreview ? (
+                <>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setImportMode('paste')}
+                      className={`px-4 py-2 rounded-full text-xs font-label cursor-pointer ${
+                        importMode === 'paste' ? 'bg-[#4e0e96] text-white' : 'bg-[#f4efff] text-[#4e0e96]'
+                      }`}
+                    >
+                      Paste lines
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setImportMode('file')}
+                      className={`px-4 py-2 rounded-full text-xs font-label cursor-pointer ${
+                        importMode === 'file' ? 'bg-[#4e0e96] text-white' : 'bg-[#f4efff] text-[#4e0e96]'
+                      }`}
+                    >
+                      Upload CSV or Excel
+                    </button>
+                  </div>
+
+                  {importMode === 'paste' ? (
+                    <div className="space-y-3">
+                      <p className="text-sm text-[#4a3a68]">
+                        Paste one guest per line (Name, Phone Number separated by comma or tab).
+                      </p>
+                      <textarea
+                        rows={7}
+                        value={pasteText}
+                        onChange={(e) => setPasteText(e.target.value)}
+                        placeholder={'Dr. Ananya Deshmukh, 9820123456\nDr. Vikram Kulkarni, +91 98209 87654'}
+                        className="w-full px-4 py-3 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                      />
+                      <button
+                        type="button"
+                        disabled={importBusy || !pasteText.trim()}
+                        onClick={() => void handlePreviewPaste()}
+                        className="sso-primary-gradient text-white px-6 py-3 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
+                      >
+                        {importBusy ? 'Checking...' : 'Preview rows'}
+                      </button>
+                    </div>
+                  ) : (
+                    <label className="block border-2 border-dashed border-[#cdb4f4] rounded-2xl p-8 text-center cursor-pointer hover:bg-[#f4efff]/40">
+                      <Upload className="w-8 h-8 text-[#4e0e96] mx-auto mb-2" />
+                      <p className="text-sm font-medium text-[#2e2145]">Choose a .csv or .xlsx file</p>
+                      <input
+                        type="file"
+                        accept=".csv,.xlsx,.xls"
+                        className="hidden"
+                        onChange={(e) => void handlePreviewFile(e.target.files?.[0])}
+                      />
+                    </label>
+                  )}
+                </>
+              ) : (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-3 gap-3 text-center">
+                    <div className="p-3 rounded-xl bg-[#edf9ee] text-[#297a31]">
+                      <p className="font-mono-num text-2xl">{importPreview.newRows.length}</p>
+                      <p className="text-xs font-label">New</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#fff2ea] text-[#d24a00]">
+                      <p className="font-mono-num text-2xl">{importPreview.duplicateRows.length}</p>
+                      <p className="text-xs font-label">Duplicates</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#fdeef1] text-[#ce0035]">
+                      <p className="font-mono-num text-2xl">{importPreview.invalidRows.length}</p>
+                      <p className="text-xs font-label">Invalid</p>
+                    </div>
+                  </div>
+
+                  {importPreview.invalidRows.length > 0 && (
+                    <div className="p-3.5 rounded-xl bg-[#fdeef1] space-y-1 max-h-40 overflow-y-auto">
+                      <p className="font-label text-xs text-[#ce0035]">Invalid rows (will be skipped and listed in Needs attention)</p>
+                      {importPreview.invalidRows.map((r) => (
+                        <p key={r.rowNum} className="text-xs text-[#2e2145]">
+                          Row {r.rowNum}: {r.rawName} ({r.rawPhone}) — {r.reason}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  {importPreview.duplicateRows.length > 0 && (
+                    <div className="p-3.5 rounded-xl bg-[#fff2ea] space-y-1 max-h-36 overflow-y-auto">
+                      <p className="font-label text-xs text-[#d24a00]">Duplicates skipped</p>
+                      {importPreview.duplicateRows.map((r) => (
+                        <p key={r.rowNum} className="text-xs text-[#2e2145]">
+                          Row {r.rowNum}: {r.name} ({r.phone})
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setImportPreview(null)}
+                      className="px-5 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      disabled={importBusy || importPreview.newRows.length === 0}
+                      onClick={() => void handleCommitImport()}
+                      className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
+                    >
+                      {importBusy ? 'Saving...' : `Save ${importPreview.newRows.length} guest(s)`}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {importError && <p className="text-sm text-[#ce0035]">{importError}</p>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT GUEST MODAL */}
+      {editingGuest && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form onSubmit={handleSaveGuestEdit} className="sso-panel max-w-md w-full p-6 space-y-4">
+            <h2 className="text-2xl text-[#2e2145]">Edit guest</h2>
+            <div>
+              <label className="block text-xs font-medium text-[#4a3a68] mb-1">Guest name</label>
+              <input
+                type="text"
+                required
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#4a3a68] mb-1">Phone</label>
+              <input
+                type="tel"
+                required
+                value={editPhone}
+                onChange={(e) => setEditPhone(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#4a3a68] mb-1">Remarks</label>
+              <input
+                type="text"
+                value={editRemarks}
+                onChange={(e) => setEditRemarks(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+              />
+            </div>
+
+            {['sent', 'delivered', 'read', 'practice'].includes(editingGuest.passStatus) &&
+              (editName.trim().toLowerCase() !== editingGuest.name.trim().toLowerCase() ||
+                editPhone.replace(/\D/g, '') !== editingGuest.phone) && (
+                <div className="p-3.5 rounded-xl bg-[#fff2ea] text-xs text-[#d24a00] space-y-2">
+                  <p className="font-semibold">
+                    Changing the name or phone updates this guest&apos;s Pass ID, so their previous QR pass will stop working.
+                  </p>
+                  <label className="inline-flex items-center gap-2 text-[#2e2145] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editSendNewPass}
+                      onChange={(e) => setEditSendNewPass(e.target.checked)}
+                    />
+                    <span>Send the new QR pass now</span>
+                  </label>
+                </div>
+              )}
+
+            {editError && <p className="text-sm text-[#ce0035]">{editError}</p>}
+
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingGuest(null)}
+                className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdit}
+                className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer"
+              >
+                {savingEdit ? 'Saving...' : 'Save changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* DELETE GUEST TYPED CONFIRMATION MODAL */}
+      {deletingGuest && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-md w-full p-6 space-y-4">
+            <h2 className="text-2xl text-[#2e2145]">Delete guest</h2>
+            <p className="text-sm text-[#4a3a68]">
+              Type <span className="font-mono-num font-semibold text-[#ce0035]">DELETE</span> to permanently remove{' '}
+              <span className="font-semibold text-[#2e2145]">{deletingGuest.name}</span>. This action is recorded in the activity log.
+            </p>
+            <input
+              type="text"
+              value={deleteTypedConfirm}
+              onChange={(e) => setDeleteTypedConfirm(e.target.value)}
+              placeholder="Type DELETE"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+            />
+            <div className="flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setDeletingGuest(null)}
+                className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingBusy || deleteTypedConfirm.trim().toUpperCase() !== 'DELETE'}
+                onClick={() => void handleConfirmDeleteGuest()}
+                className="sso-crimson-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
+              >
+                {deletingBusy ? 'Deleting...' : 'Delete guest'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* NEEDS ATTENTION MODAL */}
+      {needsAttentionOpen && totalNeedsAttention > 0 && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-4xl w-full max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="p-5 border-b border-[#e0e4ea] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-[#ce0035]" />
+                <h2 className="text-xl text-[#2e2145]">Needs attention ({totalNeedsAttention})</h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNeedsAttentionOpen(false);
+                    setDeliveryStatusFilter('failed');
+                    setNavTab('delivery');
+                  }}
+                  className="px-3.5 py-1.5 rounded-full bg-[#fdeef1] hover:bg-[#fbdce2] text-[#ce0035] text-xs font-label cursor-pointer"
+                >
+                  Open delivery report
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNeedsAttentionOpen(false)}
+                  className="px-3 py-1.5 rounded-full border border-[#e0e4ea] text-xs font-label text-[#656c78] cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-2 gap-4">
+              {needsAttention.failedInvites.length > 0 && (
+                <div className="p-4 rounded-xl bg-[#fdeef1] space-y-2">
+                  <p className="font-label text-xs text-[#ce0035]">
+                    Failed invites ({needsAttention.failedInvites.length})
+                  </p>
+                  <ul className="space-y-2 text-sm text-[#2e2145] max-h-56 overflow-y-auto">
+                    {needsAttention.failedInvites.map((g) => (
+                      <li key={g.id} className="flex items-start justify-between gap-2 bg-white p-2.5 rounded-lg">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{g.name}</p>
+                          <p className="text-xs text-[#ce0035]">{g.inviteError || g.lastError || 'Send failed'}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleSingleSend(g, 'invite')}
+                          className="text-xs font-label text-[#4e0e96] shrink-0 cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {needsAttention.failedPasses.length > 0 && (
+                <div className="p-4 rounded-xl bg-[#fdeef1] space-y-2">
+                  <p className="font-label text-xs text-[#ce0035]">
+                    QR failed ({needsAttention.failedPasses.length})
+                  </p>
+                  <ul className="space-y-2 text-sm text-[#2e2145] max-h-56 overflow-y-auto">
+                    {needsAttention.failedPasses.map((g) => (
+                      <li key={g.id} className="flex items-start justify-between gap-2 bg-white p-2.5 rounded-lg">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{g.name}</p>
+                          <p className="text-xs text-[#ce0035]">{g.passError || g.lastError || 'Pass send failed'}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setPassConfirmAction({ guest: g, mode: 'resend_qr' })}
+                          className="text-xs font-label text-[#4e0e96] shrink-0 cursor-pointer"
+                        >
+                          Re-send
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {(needsAttention.failedReminders?.length ?? 0) > 0 && (
+                <div className="p-4 rounded-xl bg-[#fdeef1] space-y-2">
+                  <p className="font-label text-xs text-[#ce0035]">
+                    Failed reminders ({needsAttention.failedReminders!.length})
+                  </p>
+                  <ul className="space-y-2 text-sm text-[#2e2145] max-h-56 overflow-y-auto">
+                    {needsAttention.failedReminders!.map((g) => (
+                      <li key={g.id} className="flex items-start justify-between gap-2 bg-white p-2.5 rounded-lg">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{g.name}</p>
+                          <p className="text-xs text-[#ce0035]">{g.reminderError || g.lastError || 'Reminder send failed'}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleSingleSend(g, 'reminder')}
+                          className="text-xs font-label text-[#4e0e96] shrink-0 cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {needsAttention.rejectedNumbers.length > 0 && (
+                <div className="p-4 rounded-xl bg-[#fff2ea] space-y-2">
+                  <p className="font-label text-xs text-[#d24a00]">
+                    Rejected phone numbers ({needsAttention.rejectedNumbers.length})
+                  </p>
+                  <ul className="space-y-2 text-sm text-[#2e2145] max-h-56 overflow-y-auto">
+                    {needsAttention.rejectedNumbers.map((r) => (
+                      <li key={r.id} className="flex items-start justify-between gap-2 bg-white p-2.5 rounded-lg">
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{r.rawName}</p>
+                          <p className="text-xs font-mono-num text-[#656c78]">{r.rawPhone}</p>
+                          <p className="text-xs text-[#d24a00]">{r.reason}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiFetch(`/api/organiser/events/${currentEvent.id}/rejected/${r.id}/dismiss`, {
+                              method: 'POST',
+                            });
+                            await loadGuests();
+                          }}
+                          className="text-xs font-label text-[#656c78] shrink-0 cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* BULK SEND CONFIRMATION MODAL */}
+      {bulkConfirm && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-md w-full p-6 space-y-4">
+            <h2 className="text-2xl text-[#2e2145]">
+              Confirm {bulkConfirm.kind === 'pass' ? 'QR pass' : bulkConfirm.kind.replace('_', ' ')} send
+            </h2>
+            <p className="text-sm text-[#4a3a68]">
+              {bulkConfirm.scope === 'pending'
+                ? 'Sending ONLY to guests who have not received this message yet: '
+                : 'Sending to selected recipients: '}
+              <span className="font-mono-num font-semibold text-[#2e2145]">{bulkConfirm.recipientCount}</span> recipient(s)
+              {currentEvent.practiceMode ? ' in Practice mode (no real messages sent).' : '.'}
+            </p>
+            <div className="flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setBulkConfirm(null)}
+                className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleStartBatch()}
+                className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer"
+              >
+                Confirm and start
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GOOGLE APPS SCRIPT 4-FLOW BRIDGE MODAL */}
+      {bridgeModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="p-5 sm:p-6 border-b border-[#e0e4ea] flex items-center justify-between gap-3">
+              <div>
+                <p className="font-label text-xs text-[#4e0e96]">Google Sheet &ldquo;qr_invite&rdquo; Bridge</p>
+                <h2 className="text-2xl text-[#2e2145]">Apps Script Code.gs (Flows 1–4)</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBridgeModalOpen(false)}
+                className="text-xs font-label text-[#656c78] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            <div className="p-5 sm:p-6 overflow-y-auto space-y-4">
+              {bridgeLoading || !bridgeData ? (
+                <p className="text-sm text-[#4a3a68]">Generating bridge script...</p>
+              ) : (
+                <>
+                  <div className="p-4 rounded-xl bg-[#f4efff] border border-[#cdb4f4] text-xs text-[#2e2145] space-y-1.5">
+                    <p className="font-semibold">Setup steps (works even with your laptop closed):</p>
+                    <ol className="list-decimal list-inside space-y-1 text-[#4a3a68]">
+                      <li>
+                        Create or rename a sheet tab to <code className="font-mono-num text-[#4e0e96] font-semibold">qr_invite</code> with headers:
+                        <div className="mt-1 flex items-center gap-2">
+                          <code className="bg-white px-2 py-1 rounded border border-[#e0e4ea] text-[11px] font-mono-num break-all">
+                            Name{'\t'}Phone Number{'\t'}Invite status (RSVP){'\t'}QR sent{'\t'}Pass ID{'\t'}Checked in{'\t'}Check-in time{'\t'}Checked in by{'\t'}Reminder Sent{'\t'}Remarks
+                          </code>
+                        </div>
+                      </li>
+                      <li>Open <strong>Extensions → Apps Script</strong>, paste the code below, and save.</li>
+                      <li>Run <strong>Project Settings → Script Properties</strong> and fill <code>SYNC_URL</code>, <code>BRIDGE_TOKEN</code>, <code>TUBELIGHT_USER</code>, <code>TUBELIGHT_PASS</code>, and <code>APP_BASE_URL</code>.</li>
+                      <li>Deploy → <strong>New deployment → Web app</strong> (Execute as <em>Me</em>, Access <em>Anyone</em>), paste that Web App URL into the dashboard box, and add a 1-minute time trigger on <code>syncWithTool</code>.</li>
+                    </ol>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-1">
+                      <p className="text-[#656c78]">SYNC_URL</p>
+                      <div className="flex items-center justify-between gap-2">
+                        <code className="font-mono-num break-all text-[#2e2145]">{bridgeData.syncUrl}</code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(bridgeData.syncUrl, 'bridge_url')}
+                          className="shrink-0 px-2.5 py-1 rounded-full bg-white border border-[#e0e4ea] text-[11px] cursor-pointer"
+                        >
+                          {copiedKey === 'bridge_url' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-1">
+                      <div className="flex items-center justify-between">
+                        <p className="text-[#656c78]">BRIDGE_TOKEN (secret)</p>
+                        <button
+                          type="button"
+                          onClick={() => void handleRotateBridgeToken()}
+                          className="text-[11px] text-[#ce0035] hover:underline cursor-pointer"
+                        >
+                          Rotate
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <code className="font-mono-num break-all text-[#2e2145]">{bridgeData.bridgeToken}</code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(bridgeData.bridgeToken, 'bridge_tok')}
+                          className="shrink-0 px-2.5 py-1 rounded-full bg-white border border-[#e0e4ea] text-[11px] cursor-pointer"
+                        >
+                          {copiedKey === 'bridge_tok' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-label text-[#4e0e96]">Code.gs</p>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(bridgeData.code, 'bridge_code')}
+                        className="sso-primary-gradient text-white px-4 py-2 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {copiedKey === 'bridge_code' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedKey === 'bridge_code' ? 'Copied Code.gs' : 'Copy Code.gs'}</span>
+                      </button>
+                    </div>
+                    <pre className="p-4 rounded-xl bg-[#150e24] text-[#e7dcfb] text-[11px] font-mono-num overflow-x-auto max-h-72">
+                      {bridgeData.code}
+                    </pre>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* NEW EVENT MODAL */}
+      {newEventOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form onSubmit={handleConfirmCreateNewEvent} className="sso-panel max-w-md w-full p-6 space-y-4">
+            <h2 className="text-2xl text-[#2e2145]">Create new event</h2>
+            <div>
+              <label className="block text-xs font-medium text-[#4a3a68] mb-1">Event name</label>
+              <input
+                type="text"
+                required
+                value={newEventName}
+                onChange={(e) => setNewEventName(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setNewEventOpen(false)}
+                className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creatingEvent}
+                className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer"
+              >
+                {creatingEvent ? 'Creating...' : 'Create event'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* CONFIRM PASS SEND MODAL */}
+      {passConfirmAction && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-md w-full p-6 space-y-4">
+            <h2 className="text-2xl text-[#2e2145]">Confirm QR pass send</h2>
+            <p className="text-sm text-[#4a3a68]">
+              This sends a real WhatsApp QR pass to{' '}
+              <span className="font-semibold text-[#2e2145]">{passConfirmAction.guest.name}</span>, number ending{' '}
+              <span className="font-mono-num font-semibold text-[#2e2145]">
+                {passConfirmAction.guest.phone.slice(-4)}
+              </span>
+              .
+            </p>
+            {currentEvent.practiceMode && (
+              <p className="text-xs text-[#0d6fa8] bg-[#eaf5fb] p-3 rounded-xl">
+                Practice mode is currently ON: this will test the whole flow locally without calling Tubelight.
+              </p>
+            )}
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setPassConfirmAction(null)}
+                className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmPassAction()}
+                className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer"
+              >
+                Confirm and send
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
