@@ -835,9 +835,11 @@ describe('SSO Events Core Guarantees', () => {
     const db = createDatabase(':memory:');
     try {
       const ev = ensureDefaultEvent(db);
-      expect(ev.sheet_tab).toBe('qr_invite');
+      // The Andheri event is connected to its default Google Sheet (tab Sheet1) out of the box
+      expect(ev.sheet_tab).toBe('Sheet1');
+      expect(ev.sheet_id).toBe('10F7e5vSKGvNKgHgP1TmmSi_8dA_WrjwOx7j0dIPDgNY');
       const code = generateAppsScriptCode(ev, 'https://events.example.org');
-      expect(code).toContain("TAB_NAME: \"qr_invite\"");
+      expect(code).toContain("TAB_NAME: \"Sheet1\"");
       expect(code).toContain("'Name', 'Phone Number', 'Invite status (RSVP)', 'QR sent'");
       expect(code).toContain("'Pass ID', 'Checked in', 'Check-in time', 'Checked in by'");
       expect(code).toContain("'Reminder Sent', 'Remarks', 'Check-in Welcome', 'Thank-you Sent', 'Invite Sent'");
