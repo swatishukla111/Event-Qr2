@@ -12,9 +12,20 @@ import {
   createStaffSession,
   getClientDeviceKey,
   recordFailedPinAttempt,
+  requireEditorRole,
+  requireOwnerRole,
   type OrganiserRequest,
   type StaffRequest,
 } from './auth.ts';
+import {
+  attachCloudBackupAdapter,
+  buildWorkspaceBackupSnapshot,
+  getCloudSyncStatus,
+  markCloudSaveFailed,
+  markCloudSaved,
+  restoreWorkspaceBackupSnapshot,
+  type CloudBackupAdapter,
+} from './cloudBackup.ts';
 import {
   DEFAULT_SCANNER_PIN,
   claimCheckinMsgForGuest,
@@ -23,6 +34,7 @@ import {
   getDefaultEventPayload,
   logActivity,
   makeUniqueEventSlug,
+  notifyCloudDirty,
   parseEventPassLayout,
   performAtomicCheckIn,
   rememberDeletedGuest,
@@ -59,9 +71,14 @@ import {
 import { generateAppsScriptCode, processBridgeSync, signCheckinNote } from './bridgeScript.ts';
 import {
   clearInMemorySheetsToken,
+  enqueueAllGuestsForSheet,
+  enqueueSheetWrite,
   extractSpreadsheetId,
+  getEventSheetStatus,
   getInMemorySheetsToken,
+  processSheetWriteQueueForEvent,
   pushUpdatesToAppsScript,
+  reconcileSheetsAfterStartup,
   scheduleImmediateSheetSync,
   setInMemorySheetsToken,
   syncGoogleSheetForEvent,
@@ -292,7 +309,7 @@ function normalizePersonalHeaderMode(
   return 'invite_image';
 }
 
-function serializeEvent(ev: EventRow) {
+function serializeEvent(ev: EventRow, db?: Database.Database) {
   let yesPhrases = DEFAULT_YES_PHRASES;
   let noPhrases = DEFAULT_NO_PHRASES;
   try {
@@ -304,6 +321,7 @@ function serializeEvent(ev: EventRow) {
   const hasUploadedPersonalInviteImage = Boolean(
     ev.personal_invite_image_blob && ev.personal_invite_image_blob.length > 0,
   );
+  const sheetStatus = db ? getEventSheetStatus(db, ev) : undefined;
   return {
     id: ev.id,
     slug: ev.slug,
@@ -351,10 +369,13 @@ function serializeEvent(ev: EventRow) {
     noPhrases,
     sheetId: ev.sheet_id,
     sheetTab: ev.sheet_tab || 'qr_invite',
+    sheetName: ev.sheet_name ?? '',
     sheetAutoSync: ev.sheet_auto_sync === 1,
     sheetLastSyncAt: ev.sheet_last_sync_at,
     sheetLastSyncIst: formatIst(ev.sheet_last_sync_at),
     sheetLastError: ev.sheet_last_error,
+    sheetPermissionLost: ev.sheet_permission_lost === 1,
+    sheetStatus,
     appsScriptUrl: ev.apps_script_url ?? '',
     bridgeToken: ev.bridge_token ?? '',
     createdAt: ev.created_at,
@@ -428,11 +449,22 @@ export function registerAppRoutes(
     webhookToken: string;
     localPort?: number;
     requireFirebaseAuth?: boolean;
+    enforceAllowlist?: boolean;
+    cloudBackupAdapter?: CloudBackupAdapter;
     verifyIdTokenOverride?: (token: string) => Promise<{ uid: string; email?: string; email_verified?: boolean }>;
   },
 ): void {
+  if (secrets.cloudBackupAdapter) {
+    attachCloudBackupAdapter(db, secrets.cloudBackupAdapter);
+  }
+
+  const missingSecrets: string[] = [];
+  if (!secrets.passIdSecret) missingSecrets.push('PASS_ID_SECRET');
+  if (!secrets.webhookToken) missingSecrets.push('WEBHOOK_TOKEN');
+
   const requireOrganiser = createOrganiserMiddleware(db, {
     requireFirebaseAuth: secrets.requireFirebaseAuth,
+    enforceAllowlist: secrets.enforceAllowlist,
     verifyIdTokenOverride: secrets.verifyIdTokenOverride,
   });
   const requireStaff = createStaffMiddleware(db);
@@ -441,6 +473,14 @@ export function registerAppRoutes(
   const webhookLimiter = createRateLimiter(3000, 60_000);
   const scannerLimiter = createRateLimiter(3000, 60_000);
   const authLimiter = createRateLimiter(60, 60_000);
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: missingSecrets.length === 0,
+      missingSecrets,
+      cloudBackupStatus: getCloudSyncStatus(db),
+    });
+  });
 
   // --------------------------------------------------------------------------
   // 1. PUBLIC PASS PNG (/pass/<PassID>.png) — Section 7
@@ -540,6 +580,12 @@ export function registerAppRoutes(
   // 2. TUBELIGHT WEBHOOK (/webhook/tubelight/:token) — Section 9.2
   // --------------------------------------------------------------------------
   app.post('/webhook/tubelight/:token', webhookLimiter, (req: Request, res: Response) => {
+    if (!secrets.webhookToken) {
+      res.status(503).json({
+        error: 'Configuration error: WEBHOOK_TOKEN is missing from server environment settings.',
+      });
+      return;
+    }
     const provided = String(req.params.token ?? '');
     if (!timingSafeMatch(provided, secrets.webhookToken)) {
       res.status(403).json({ error: 'Invalid webhook token' });
@@ -792,7 +838,7 @@ export function registerAppRoutes(
         }
       }
 
-      scheduleImmediateSheetSync(db, ev.id, secrets.passIdSecret);
+      scheduleImmediateSheetSync(db, ev.id, secrets.passIdSecret, outcome.guestId, 'scanner_checkin');
 
       res.json({
         outcome: 'welcome',
@@ -882,7 +928,7 @@ export function registerAppRoutes(
     res.json({
       email: req.organiser!.email,
       role: req.organiser!.role,
-      webhookUrl: `${baseUrl}/webhook/tubelight/${secrets.webhookToken}`,
+      webhookUrl: secrets.webhookToken ? `${baseUrl}/webhook/tubelight/${secrets.webhookToken}` : '',
       publicBaseUrl: baseUrl,
       appUrlWarning: assessAppUrlForWhatsApp(),
       tubelightConfigured: Boolean(creds.username && creds.password),
@@ -891,15 +937,17 @@ export function registerAppRoutes(
       hasEvents: eventCount > 0,
       totalGuests,
       isPristineDefault,
+      missingSecrets,
+      cloudBackupStatus: getCloudSyncStatus(db),
       secretsConfiguredInEnv: {
         tubelight: Boolean(process.env['TUBELIGHT_USERNAME'] && process.env['TUBELIGHT_PASSWORD']),
-        passIdSecret: Boolean(process.env['PASS_ID_SECRET']),
-        webhookToken: Boolean(process.env['WEBHOOK_TOKEN']),
+        passIdSecret: Boolean(secrets.passIdSecret),
+        webhookToken: Boolean(secrets.webhookToken),
       },
     });
   });
 
-  app.post('/api/organiser/settings/tubelight', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/settings/tubelight', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const username = String(req.body?.username ?? '').trim();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!username) {
@@ -911,7 +959,7 @@ export function registerAppRoutes(
     res.json({ ok: true });
   });
 
-  app.post('/api/organiser/settings/tubelight/test', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/settings/tubelight/test', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
     const result = await loginTubelight(db, true);
     logActivity(
       db,
@@ -935,13 +983,111 @@ export function registerAppRoutes(
     res.json({ ok: true, templates: result.templates });
   });
 
+  // Organiser Allowlist Management (Owner only)
+  app.get('/api/organiser/allowlist', requireOrganiser, requireOwnerRole, (_req: OrganiserRequest, res: Response) => {
+    const members = db
+      .prepare('SELECT email, role, added_by, created_at FROM allowlist ORDER BY created_at ASC')
+      .all() as Array<{ email: string; role: string; added_by: string; created_at: string }>;
+    res.json({
+      members: members.map((m) => ({
+        email: m.email,
+        role: m.role,
+        addedBy: m.added_by,
+        createdAt: m.created_at,
+        createdIst: formatIst(m.created_at),
+      })),
+    });
+  });
+
+  app.post('/api/organiser/allowlist', requireOrganiser, requireOwnerRole, (req: OrganiserRequest, res: Response) => {
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const rawRole = String(req.body?.role ?? 'organiser').trim().toLowerCase();
+    const role = rawRole === 'owner' || rawRole === 'viewer' ? rawRole : 'organiser';
+
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const now = nowUtcIso();
+    db.prepare(
+      `INSERT INTO allowlist (email, role, added_by, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(email) DO UPDATE SET role = excluded.role`,
+    ).run(email, role, req.organiser!.email, now);
+
+    logActivity(
+      db,
+      null,
+      req.organiser!.email,
+      'allowlist_added',
+      `Set allowlist access for ${email} as "${role}".`,
+    );
+    res.status(201).json({ ok: true, email, role });
+  });
+
+  app.patch('/api/organiser/allowlist/:email', requireOrganiser, requireOwnerRole, (req: OrganiserRequest, res: Response) => {
+    const email = decodeURIComponent(String(req.params.email ?? '')).trim().toLowerCase();
+    const rawRole = String(req.body?.role ?? '').trim().toLowerCase();
+    if (!email || !['owner', 'organiser', 'viewer'].includes(rawRole)) {
+      res.status(400).json({ error: 'Invalid email or role.' });
+      return;
+    }
+
+    const existing = db.prepare('SELECT email, role FROM allowlist WHERE email = ?').get(email) as
+      | { email: string; role: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Allowlist member not found.' });
+      return;
+    }
+
+    if (existing.role === 'owner' && rawRole !== 'owner') {
+      const ownerCount = (db.prepare("SELECT COUNT(*) AS cnt FROM allowlist WHERE role = 'owner'").get() as { cnt: number }).cnt;
+      if (ownerCount <= 1) {
+        res.status(400).json({ error: 'Cannot remove the last owner from the allowlist.' });
+        return;
+      }
+    }
+
+    db.prepare('UPDATE allowlist SET role = ? WHERE email = ?').run(rawRole, email);
+    logActivity(db, null, req.organiser!.email, 'allowlist_updated', `Updated role for ${email} to "${rawRole}".`);
+    res.json({ ok: true, email, role: rawRole });
+  });
+
+  app.delete('/api/organiser/allowlist/:email', requireOrganiser, requireOwnerRole, (req: OrganiserRequest, res: Response) => {
+    const email = decodeURIComponent(String(req.params.email ?? '')).trim().toLowerCase();
+    const existing = db.prepare('SELECT email, role FROM allowlist WHERE email = ?').get(email) as
+      | { email: string; role: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Allowlist member not found.' });
+      return;
+    }
+    if (email === req.organiser!.email.toLowerCase()) {
+      res.status(400).json({ error: 'You cannot remove your own account from the allowlist.' });
+      return;
+    }
+    if (existing.role === 'owner') {
+      const ownerCount = (db.prepare("SELECT COUNT(*) AS cnt FROM allowlist WHERE role = 'owner'").get() as { cnt: number }).cnt;
+      if (ownerCount <= 1) {
+        res.status(400).json({ error: 'Cannot remove the last owner from the allowlist.' });
+        return;
+      }
+    }
+
+    db.prepare('DELETE FROM allowlist WHERE email = ?').run(email);
+    logActivity(db, null, req.organiser!.email, 'allowlist_removed', `Removed ${email} from the allowlist.`);
+    res.json({ ok: true });
+  });
+
   // Events CRUD & duplication
   app.get('/api/organiser/events', requireOrganiser, (_req: OrganiserRequest, res: Response) => {
     const rows = db.prepare('SELECT * FROM events ORDER BY created_at DESC').all() as EventRow[];
-    res.json({ events: rows.map(serializeEvent) });
+    res.json({ events: rows.map((e) => serializeEvent(e, db)) });
   });
 
-  app.post('/api/organiser/events', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const defaults = getDefaultEventPayload(String(req.body?.name ?? '').trim() || 'SSO Hospital Event');
     const copyFromEventId = Number(req.body?.copyFromEventId ?? 0);
     const sourceEv = copyFromEventId > 0
@@ -1052,10 +1198,10 @@ export function registerAppRoutes(
         ? `Created event "${created.name}" reusing templates & layout from "${sourceEv.name}".`
         : `Created event "${created.name}".`,
     );
-    res.status(201).json({ event: serializeEvent(created) });
+    res.status(201).json({ event: serializeEvent(created, db) });
   });
 
-  app.patch('/api/organiser/events/:id', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.patch('/api/organiser/events/:id', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
     if (!ev) {
@@ -1136,6 +1282,7 @@ export function registerAppRoutes(
     const nextNoPhrases = Array.isArray(b.noPhrases) ? JSON.stringify(b.noPhrases) : ev.no_phrases_json;
     const nextSheetId = b.sheetId != null ? extractSpreadsheetId(String(b.sheetId).trim()) : ev.sheet_id;
     const nextSheetTab = b.sheetTab != null ? String(b.sheetTab).trim() || 'qr_invite' : ev.sheet_tab;
+    const nextSheetName = b.sheetName != null ? String(b.sheetName).trim() : ev.sheet_name;
     const nextSheetAuto = b.sheetAutoSync !== undefined ? (b.sheetAutoSync ? 1 : 0) : ev.sheet_auto_sync;
     const nextAppsScriptUrl = b.appsScriptUrl != null ? String(b.appsScriptUrl).trim() : (ev.apps_script_url ?? '');
 
@@ -1155,7 +1302,7 @@ export function registerAppRoutes(
            template_language = ?,
            daily_cap = ?, send_rate_ms = ?, send_concurrency = ?, qr_on_yes = ?, practice_mode = ?,
            yes_phrases_json = ?, no_phrases_json = ?,
-           sheet_id = ?, sheet_tab = ?, sheet_auto_sync = ?, apps_script_url = ?,
+           sheet_id = ?, sheet_tab = ?, sheet_name = ?, sheet_auto_sync = ?, apps_script_url = ?,
            updated_at = ?
        WHERE id = ?`,
     ).run(
@@ -1197,6 +1344,7 @@ export function registerAppRoutes(
       nextNoPhrases,
       nextSheetId,
       nextSheetTab,
+      nextSheetName,
       nextSheetAuto,
       nextAppsScriptUrl,
       nowUtcIso(),
@@ -1205,16 +1353,19 @@ export function registerAppRoutes(
 
     const sheetChanged = nextSheetId !== ev.sheet_id || nextSheetTab !== ev.sheet_tab;
     if (sheetChanged) {
-      db.prepare('UPDATE events SET sheet_last_sync_at = NULL WHERE id = ?').run(id);
+      db.prepare('UPDATE events SET sheet_last_sync_at = NULL, sheet_permission_lost = 0, sheet_last_error = ? WHERE id = ?').run('', id);
       db.prepare('UPDATE guests SET sheet_row_index = NULL, sheet_excluded = 0 WHERE event_id = ?').run(id);
+      if (nextSheetId || nextAppsScriptUrl) {
+        enqueueAllGuestsForSheet(db, id, 'sheet_connected');
+      }
     }
 
     const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow;
     logActivity(db, id, req.organiser!.email, 'event_updated', `Updated settings for "${updated.name}".`);
-    res.json({ event: serializeEvent(updated) });
+    res.json({ event: serializeEvent(updated, db) });
   });
 
-  app.post('/api/organiser/events/:id/duplicate', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/duplicate', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
     if (!ev) {
@@ -1289,10 +1440,10 @@ export function registerAppRoutes(
 
     const created = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(info.lastInsertRowid)) as EventRow;
     logActivity(db, created.id, req.organiser!.email, 'event_duplicated', `Duplicated "${ev.name}" into "${created.name}".`);
-    res.status(201).json({ event: serializeEvent(created) });
+    res.status(201).json({ event: serializeEvent(created, db) });
   });
 
-  app.post('/api/organiser/events/:id/copy-setup', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/copy-setup', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const targetId = Number(req.params.id);
     const sourceEventId = Number(req.body?.sourceEventId ?? 0);
     const includeArtwork = req.body?.includeArtwork !== false;
@@ -1374,10 +1525,10 @@ export function registerAppRoutes(
       'event_setup_reused',
       `Copied Tubelight templates${includeArtwork ? ' and pass design' : ''} from "${source.name}" into "${updated.name}".`,
     );
-    res.json({ ok: true, event: serializeEvent(updated) });
+    res.json({ ok: true, event: serializeEvent(updated, db) });
   });
 
-  app.delete('/api/organiser/events/:id', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.delete('/api/organiser/events/:id', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid event ID.' });
@@ -1420,6 +1571,7 @@ export function registerAppRoutes(
   app.post(
     '/api/organiser/events/:id/artwork',
     requireOrganiser,
+    requireEditorRole,
     upload.single('file'),
     (req: OrganiserRequest, res: Response) => {
       const id = Number(req.params.id);
@@ -1451,6 +1603,7 @@ export function registerAppRoutes(
   app.post(
     '/api/organiser/events/:id/invite-image',
     requireOrganiser,
+    requireEditorRole,
     upload.single('file'),
     (req: OrganiserRequest, res: Response) => {
       const id = Number(req.params.id);
@@ -1482,6 +1635,7 @@ export function registerAppRoutes(
   app.post(
     '/api/organiser/events/:id/personal-invite-image',
     requireOrganiser,
+    requireEditorRole,
     upload.single('file'),
     (req: OrganiserRequest, res: Response) => {
       const id = Number(req.params.id);
@@ -1505,11 +1659,11 @@ export function registerAppRoutes(
       ).run(req.file.buffer, mime, now, id);
       const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow;
       logActivity(db, id, req.organiser!.email, 'personal_invite_image_uploaded', 'Uploaded personalised invite header image.');
-      res.json({ ok: true, event: serializeEvent(updated) });
+      res.json({ ok: true, event: serializeEvent(updated, db) });
     },
   );
 
-  app.delete('/api/organiser/events/:id/personal-invite-image', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.delete('/api/organiser/events/:id/personal-invite-image', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
     const ev = db.prepare('SELECT id FROM events WHERE id = ?').get(id) as { id: number } | undefined;
     if (!ev) {
@@ -1521,7 +1675,7 @@ export function registerAppRoutes(
     ).run(nowUtcIso(), id);
     const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow;
     logActivity(db, id, req.organiser!.email, 'personal_invite_image_cleared', 'Removed personalised invite header image.');
-    res.json({ ok: true, event: serializeEvent(updated) });
+    res.json({ ok: true, event: serializeEvent(updated, db) });
   });
 
   app.get('/api/organiser/events/:id/artwork.png', requireOrganiser, (req: OrganiserRequest, res: Response) => {
@@ -1725,6 +1879,83 @@ export function registerAppRoutes(
     const sentToday = getTodaySendCount(db, id);
     const remainingDailyCap = ev.daily_cap != null ? Math.max(0, ev.daily_cap - sentToday) : null;
 
+    const openReplyRows = db
+      .prepare('SELECT * FROM needs_attention_replies WHERE resolved = 0 ORDER BY id DESC LIMIT 100')
+      .all() as Array<{
+      id: number;
+      phone: string;
+      phone_last10: string;
+      reply_text: string;
+      intent: string;
+      kind: string;
+      candidate_event_ids_json: string;
+      created_at: string;
+    }>;
+
+    const allEventNames = new Map<number, { id: number; name: string; slug: string }>();
+    for (const rowEv of db.prepare('SELECT id, name, slug FROM events').all() as Array<{ id: number; name: string; slug: string }>) {
+      allEventNames.set(rowEv.id, rowEv);
+    }
+
+    const relevantReplies = openReplyRows
+      .map((r) => {
+        let candidateIds: number[] = [];
+        try {
+          const parsed = JSON.parse(r.candidate_event_ids_json);
+          if (Array.isArray(parsed)) candidateIds = parsed.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+        } catch {
+          candidateIds = [];
+        }
+        const matchingEvents: Array<{
+          eventId: number;
+          eventName: string;
+          guestId: number;
+          guestName: string;
+          passId: string;
+        }> = [];
+        for (const cid of candidateIds) {
+          const evMeta = allEventNames.get(cid);
+          if (!evMeta) continue;
+          const matchedGuest = db
+            .prepare('SELECT id, name, pass_id FROM guests WHERE event_id = ? AND phone_last10 = ? ORDER BY id ASC LIMIT 1')
+            .get(cid, r.phone_last10) as { id: number; name: string; pass_id: string } | undefined;
+          matchingEvents.push({
+            eventId: cid,
+            eventName: evMeta.name,
+            guestId: matchedGuest?.id ?? 0,
+            guestName: matchedGuest?.name ?? 'Guest',
+            passId: matchedGuest?.pass_id ?? '',
+          });
+        }
+        return {
+          id: r.id,
+          phone: r.phone,
+          phoneLast10: r.phone_last10,
+          replyText: r.reply_text,
+          intent: r.intent,
+          kind: r.kind,
+          reason: r.kind,
+          candidateEventIds: candidateIds,
+          candidateEvents: candidateIds
+            .map((cid) => allEventNames.get(cid))
+            .filter((x): x is { id: number; name: string; slug: string } => Boolean(x)),
+          matchingEvents,
+          receivedAt: r.created_at,
+          receivedIst: formatIst(r.created_at),
+          createdAt: r.created_at,
+          createdIst: formatIst(r.created_at),
+        };
+      })
+      .filter((r) => r.kind === 'unmatched' || r.candidateEventIds.includes(id));
+
+    const recentBatchFailuresStmt = db.prepare(
+      `SELECT guest_name, phone, error_detail, error_code
+       FROM message_logs
+       WHERE event_id = ? AND created_at >= ? AND status = 'failed'
+       ORDER BY id DESC
+       LIMIT 15`,
+    );
+
     res.json({
       counts,
       pagination: {
@@ -1735,6 +1966,8 @@ export function registerAppRoutes(
       },
       sentToday,
       remainingDailyCap,
+      sheetStatus: getEventSheetStatus(db, ev),
+      cloudBackupStatus: getCloudSyncStatus(db),
       guests: pagedGuests.map((g) => serializeGuest(g, deliveryMetaMap.get(g.id))),
       needsAttention: {
         failedInvites: failedInvitesRows.map((g) => serializeGuest(g, deliveryMetaMap.get(g.id))),
@@ -1747,8 +1980,79 @@ export function registerAppRoutes(
           reason: r.reason,
           createdIst: formatIst(r.created_at),
         })),
+        replies: relevantReplies,
       },
-      batches: activeBatches.map((b) => ({
+      batches: activeBatches.map((b) => {
+        const failRows =
+          b.failed_count > 0
+            ? (recentBatchFailuresStmt.all(id, b.created_at) as Array<{
+                guest_name: string;
+                phone: string;
+                error_detail: string;
+                error_code: string;
+              }>)
+            : [];
+        return {
+          id: b.id,
+          kind: b.kind,
+          status: b.status,
+          totalCount: b.total_count,
+          processedCount: b.processed_count,
+          sentCount: b.sent_count,
+          failedCount: b.failed_count,
+          deferredCount: b.deferred_count,
+          createdAt: b.created_at,
+          createdIst: formatIst(b.created_at),
+          recentFailures: failRows.map((f) => ({
+            guestName: f.guest_name,
+            phone: f.phone,
+            error: f.error_detail || (f.error_code ? `Error ${f.error_code}` : 'Send failed'),
+          })),
+        };
+      }),
+    });
+  });
+
+  app.get('/api/organiser/events/:id/batches/:batchId', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const batchId = Number(req.params.batchId);
+    const b = db
+      .prepare('SELECT * FROM send_batches WHERE id = ? AND event_id = ?')
+      .get(batchId, id) as
+      | {
+          id: number;
+          kind: string;
+          status: string;
+          total_count: number;
+          processed_count: number;
+          sent_count: number;
+          failed_count: number;
+          deferred_count: number;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!b) {
+      res.status(404).json({ error: 'Send batch not found.' });
+      return;
+    }
+    const failRows = db
+      .prepare(
+        `SELECT guest_name, phone, error_detail, error_code
+         FROM message_logs
+         WHERE event_id = ? AND created_at >= ? AND status = 'failed'
+         ORDER BY id DESC
+         LIMIT 25`,
+      )
+      .all(id, b.created_at) as Array<{
+      guest_name: string;
+      phone: string;
+      error_detail: string;
+      error_code: string;
+    }>;
+
+    res.json({
+      batch: {
         id: b.id,
         kind: b.kind,
         status: b.status,
@@ -1757,10 +2061,96 @@ export function registerAppRoutes(
         sentCount: b.sent_count,
         failedCount: b.failed_count,
         deferredCount: b.deferred_count,
+        createdAt: b.created_at,
         createdIst: formatIst(b.created_at),
-      })),
+        recentFailures: failRows.map((f) => ({
+          guestName: f.guest_name,
+          phone: f.phone,
+          error: f.error_detail || (f.error_code ? `Error ${f.error_code}` : 'Send failed'),
+        })),
+      },
     });
   });
+
+  // Resolve or dismiss Needs Attention replies
+  app.post(
+    '/api/organiser/needs-attention/:replyId/send-qr',
+    requireOrganiser,
+    requireEditorRole,
+    async (req: OrganiserRequest, res: Response) => {
+      const replyId = Number(req.params.replyId);
+      const eventId = Number(req.body?.eventId ?? 0);
+      const replyRow = db.prepare('SELECT * FROM needs_attention_replies WHERE id = ?').get(replyId) as
+        | {
+            id: number;
+            phone: string;
+            phone_last10: string;
+            reply_text: string;
+            intent: string;
+            kind: string;
+            candidate_event_ids_json: string;
+            resolved: number;
+          }
+        | undefined;
+      if (!replyRow) {
+        res.status(404).json({ error: 'Reply item not found.' });
+        return;
+      }
+
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+      if (!ev) {
+        res.status(404).json({ error: 'Target event not found.' });
+        return;
+      }
+
+      const matchingGuests = db
+        .prepare('SELECT * FROM guests WHERE event_id = ? AND phone_last10 = ? ORDER BY id ASC')
+        .all(ev.id, replyRow.phone_last10) as GuestRow[];
+      if (matchingGuests.length === 0) {
+        res.status(404).json({ error: `No guest with phone ending ${replyRow.phone_last10} found in "${ev.name}".` });
+        return;
+      }
+
+      const guest = matchingGuests[0];
+      const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+      const outcome = await applyGuestRsvpDecision(db, ev, guest, 'yes', baseUrl, {
+        actor: req.organiser!.email,
+        sourceLabel: 'Needs attention manual Send QR',
+        ignoreQrOnYesSetting: true,
+      });
+
+      const now = nowUtcIso();
+      db.prepare(
+        `UPDATE needs_attention_replies
+         SET resolved = 1, resolved_event_id = ?, resolved_by = ?, resolved_at = ?
+         WHERE id = ?`,
+      ).run(ev.id, req.organiser!.email, now, replyId);
+      notifyCloudDirty(db);
+
+      const updatedGuest = db.prepare('SELECT * FROM guests WHERE id = ?').get(guest.id) as GuestRow;
+      res.json({
+        ok: outcome.passOk || !outcome.passClaimed,
+        outcome,
+        guest: serializeGuest(updatedGuest, getSingleGuestDeliveryMeta(db, guest.id)),
+      });
+    },
+  );
+
+  app.post(
+    '/api/organiser/needs-attention/:replyId/dismiss',
+    requireOrganiser,
+    requireEditorRole,
+    (req: OrganiserRequest, res: Response) => {
+      const replyId = Number(req.params.replyId);
+      db.prepare(
+        `UPDATE needs_attention_replies
+         SET resolved = 1, resolved_by = ?, resolved_at = ?
+         WHERE id = ?`,
+      ).run(req.organiser!.email, nowUtcIso(), replyId);
+      notifyCloudDirty(db);
+      res.json({ ok: true });
+    },
+  );
 
   // Live Funnel & Arrival Analytics endpoint (designed for 20,000+ scale)
   app.get('/api/organiser/events/:id/analytics', requireOrganiser, (req: OrganiserRequest, res: Response) => {
@@ -1834,7 +2224,7 @@ export function registerAppRoutes(
   });
 
   // Google Apps Script 4-Flow Bridge Generator & Token Rotation
-  app.get('/api/organiser/events/:id/bridge-script', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.get('/api/organiser/events/:id/bridge-script', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
     if (!ev) {
@@ -1851,7 +2241,7 @@ export function registerAppRoutes(
     });
   });
 
-  app.post('/api/organiser/events/:id/bridge/rotate-token', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/bridge/rotate-token', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
     if (!ev) {
@@ -1862,18 +2252,23 @@ export function registerAppRoutes(
     db.prepare('UPDATE events SET bridge_token = ?, updated_at = ? WHERE id = ?').run(nextToken, nowUtcIso(), id);
     logActivity(db, id, req.organiser!.email, 'bridge_token_rotated', 'Rotated Google Apps Script bridge secret token.');
     const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow;
-    res.json({ ok: true, bridgeToken: nextToken, event: serializeEvent(updated) });
+    res.json({ ok: true, bridgeToken: nextToken, event: serializeEvent(updated, db) });
   });
 
-  app.post('/api/organiser/events/:id/rejected/:rejectedId/dismiss', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/rejected/:rejectedId/dismiss', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
     const rejectedId = Number(req.params.rejectedId);
     db.prepare('UPDATE rejected_imports SET resolved = 1 WHERE id = ? AND event_id = ?').run(rejectedId, id);
+    notifyCloudDirty(db);
     res.json({ ok: true });
   });
 
   // Add single guest
-  app.post('/api/organiser/events/:id/guests', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/guests', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
+    if (!secrets.passIdSecret) {
+      res.status(503).json({ error: 'Configuration error: PASS_ID_SECRET is missing from server environment settings.' });
+      return;
+    }
     const id = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
     if (!ev) {
@@ -1924,7 +2319,7 @@ export function registerAppRoutes(
 
     const created = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(info.lastInsertRowid)) as GuestRow;
     logActivity(db, id, req.organiser!.email, 'guest_added', `Added guest "${name}" (${cleaned.phone}).`);
-    scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
+    scheduleImmediateSheetSync(db, id, secrets.passIdSecret, created.id, 'guest_added');
     res.status(201).json({ guest: serializeGuest(created) });
   });
 
@@ -2085,6 +2480,7 @@ export function registerAppRoutes(
   app.post(
     '/api/organiser/events/:id/guests/preview-import',
     requireOrganiser,
+    requireEditorRole,
     upload.single('file'),
     async (req: OrganiserRequest, res: Response) => {
       const id = Number(req.params.id);
@@ -2247,7 +2643,7 @@ export function registerAppRoutes(
     },
   );
 
-  app.post('/api/organiser/events/:id/guests/commit-import', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/guests/commit-import', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
     if (!ev) {
@@ -2264,6 +2660,20 @@ export function registerAppRoutes(
     const now = nowUtcIso();
     let added = 0;
     let updated = 0;
+    const touchedGuestIds: number[] = [];
+
+    if (!secrets.passIdSecret) {
+      const needsGeneratedPassId = [...rows, ...(updateExisting ? duplicateRows : [])].some((r: Record<string, unknown>) => {
+        const rawPassId = typeof r?.passId === 'string' ? r.passId.trim() : '';
+        return !(applyImportedStatuses && rawPassId && /^[A-Za-z0-9_-]{4,32}$/.test(rawPassId));
+      });
+      if (needsGeneratedPassId) {
+        res.status(503).json({
+          error: 'Configuration error: PASS_ID_SECRET is missing from server environment settings.',
+        });
+        return;
+      }
+    }
 
     const tx = db.transaction(() => {
       const existingRows = db.prepare('SELECT * FROM guests WHERE event_id = ?').all(id) as GuestRow[];
@@ -2475,6 +2885,7 @@ export function registerAppRoutes(
         const nameLower = cleanGuestName(refreshed.name).toLowerCase();
         existingByKey.set(`${nameLower}|${refreshed.phone}`, refreshed);
         existingByLast10.set(`${nameLower}|${refreshed.phone_last10}`, refreshed);
+        touchedGuestIds.push(refreshed.id);
         updated++;
         return true;
       };
@@ -2610,6 +3021,7 @@ export function registerAppRoutes(
         const created = getByIdStmt.get(Number(info.lastInsertRowid)) as GuestRow;
         existingByKey.set(key, created);
         existingByLast10.set(last10Key, created);
+        touchedGuestIds.push(created.id);
         added++;
       };
 
@@ -2634,6 +3046,9 @@ export function registerAppRoutes(
     });
 
     tx();
+    for (const gid of touchedGuestIds) {
+      enqueueSheetWrite(db, id, gid, 'guest_imported');
+    }
     logActivity(
       db,
       id,
@@ -2655,6 +3070,7 @@ export function registerAppRoutes(
   app.post(
     '/api/organiser/events/:id/guests/import-previous',
     requireOrganiser,
+    requireEditorRole,
     upload.single('file'),
     async (req: OrganiserRequest, res: Response) => {
       const id = Number(req.params.id);
@@ -2699,6 +3115,12 @@ export function registerAppRoutes(
 
       const secretOverride = typeof req.body?.passIdSecret === 'string' ? req.body.passIdSecret.trim() : '';
       const effectivePassIdSecret = secretOverride || secrets.passIdSecret;
+      if (!effectivePassIdSecret) {
+        res.status(503).json({
+          error: 'Configuration error: PASS_ID_SECRET is missing from server environment settings.',
+        });
+        return;
+      }
       const assumeAllInvited = req.body?.assumeAllInvited === true || req.body?.assumeAllInvited === 'true';
 
       try {
@@ -2715,11 +3137,7 @@ export function registerAppRoutes(
           eventSlug: ev.slug,
           sheetName,
           availableSheets,
-          passIdSecretSource: secretOverride
-            ? 'custom'
-            : process.env['PASS_ID_SECRET']?.trim()
-              ? 'env'
-              : 'server_default',
+          passIdSecretSource: secretOverride ? 'custom' : 'env',
           summary,
           eventCounts,
         });
@@ -2732,7 +3150,7 @@ export function registerAppRoutes(
   );
 
   // History-only: mark guests as already invited (never sends WhatsApp messages)
-  app.post('/api/organiser/events/:id/guests/mark-invited', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/guests/mark-invited', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
     if (!ev) {
@@ -2807,7 +3225,7 @@ export function registerAppRoutes(
   });
 
   // Edit guest (recomputes Pass ID if name or phone changes; optional immediate re-send)
-  app.patch('/api/organiser/events/:id/guests/:guestId', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+  app.patch('/api/organiser/events/:id/guests/:guestId', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const guestId = Number(req.params.guestId);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
@@ -2849,6 +3267,12 @@ export function registerAppRoutes(
     let nextAttempt = guest.pass_attempt;
 
     if (identityChanged) {
+      if (!secrets.passIdSecret) {
+        res.status(503).json({
+          error: 'Configuration error: PASS_ID_SECRET is missing from server environment settings.',
+        });
+        return;
+      }
       const alloc = generateUniquePassIdForEvent(
         db,
         secrets.passIdSecret,
@@ -2883,11 +3307,14 @@ export function registerAppRoutes(
     if (sendNewPassNow) {
       const updatedGuest = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
       const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
-      passResendResult = await sendPassToGuest(db, ev, updatedGuest, baseUrl, { isAutomaticYes: false });
+      passResendResult = await sendPassToGuest(db, ev, updatedGuest, baseUrl, {
+        isAutomaticYes: false,
+        actor: req.organiser!.email,
+      });
     }
 
     const finalGuest = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
-    scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret);
+    scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret, guestId, 'guest_edited');
     res.json({
       guest: serializeGuest(finalGuest),
       passIdChanged: nextPassId !== guest.pass_id,
@@ -2895,7 +3322,7 @@ export function registerAppRoutes(
     });
   });
 
-  app.delete('/api/organiser/events/:id/guests', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.delete('/api/organiser/events/:id/guests', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const ev = db.prepare('SELECT id, name FROM events WHERE id = ?').get(eventId) as
       | { id: number; name: string }
@@ -2949,7 +3376,7 @@ export function registerAppRoutes(
     });
   });
 
-  app.delete('/api/organiser/events/:id/guests/:guestId', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.delete('/api/organiser/events/:id/guests/:guestId', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const guestId = Number(req.params.guestId);
     const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND event_id = ?').get(guestId, eventId) as
@@ -2974,7 +3401,7 @@ export function registerAppRoutes(
     res.json({ ok: true });
   });
 
-  app.post('/api/organiser/events/:id/guests/:guestId/undo-checkin', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/guests/:guestId/undo-checkin', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const guestId = Number(req.params.guestId);
     const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND event_id = ?').get(guestId, eventId) as
@@ -2996,11 +3423,11 @@ export function registerAppRoutes(
       `Undid check-in for "${guest.name}" (was checked in by ${guest.checked_in_by || 'staff'}).`,
     );
     const updated = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
-    scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret);
+    scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret, guestId, 'checkin_undone');
     res.json({ guest: serializeGuest(updated) });
   });
 
-  app.post('/api/organiser/events/:id/guests/:guestId/checkin', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/guests/:guestId/checkin', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const guestId = Number(req.params.guestId);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
@@ -3037,7 +3464,7 @@ export function registerAppRoutes(
           });
         }
       }
-      scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret);
+      scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret, outcome.guestId, 'manual_checkin');
     }
 
     const updated = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
@@ -3048,7 +3475,7 @@ export function registerAppRoutes(
   });
 
   // Manual single guest send (invite / pass / reminder_1..3 / checkin_msg / thankyou)
-  app.post('/api/organiser/events/:id/guests/:guestId/send', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/guests/:guestId/send', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const guestId = Number(req.params.guestId);
     const kind = String(req.body?.kind ?? '');
@@ -3065,9 +3492,12 @@ export function registerAppRoutes(
     const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
     let result: { ok: boolean; error?: string };
     if (kind === 'invite') {
-      result = await sendInviteToGuest(db, ev, guest, baseUrl);
+      result = await sendInviteToGuest(db, ev, guest, baseUrl, { actor: req.organiser!.email });
     } else if (kind === 'pass') {
-      result = await sendPassToGuest(db, ev, guest, baseUrl, { isAutomaticYes: false });
+      result = await sendPassToGuest(db, ev, guest, baseUrl, {
+        isAutomaticYes: false,
+        actor: req.organiser!.email,
+      });
     } else if (kind === 'reminder' || kind === 'reminder_1') {
       result = await sendReminderToGuest(db, ev, guest, baseUrl, 1);
     } else if (kind === 'reminder_2') {
@@ -3102,6 +3532,7 @@ export function registerAppRoutes(
   app.post(
     '/api/organiser/events/:id/guests/:guestId/mark-yes-send-qr',
     requireOrganiser,
+    requireEditorRole,
     async (req: OrganiserRequest, res: Response) => {
       const eventId = Number(req.params.id);
       const guestId = Number(req.params.guestId);
@@ -3179,7 +3610,7 @@ export function registerAppRoutes(
   });
 
   // Organiser "Simulate a reply" tool (uses the exact same RSVP -> Pass handler as webhook)
-  app.post('/api/organiser/events/:id/simulate-reply', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/simulate-reply', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const guestId = Number(req.body?.guestId ?? 0);
     const intent = req.body?.intent === 'no' ? 'no' : req.body?.intent === 'yes' ? 'yes' : null;
@@ -3218,7 +3649,14 @@ export function registerAppRoutes(
   app.post(
     '/api/organiser/events/:id/test-webhook-call',
     requireOrganiser,
+    requireEditorRole,
     async (req: OrganiserRequest, res: Response) => {
+      if (!secrets.webhookToken) {
+        res.status(503).json({
+          error: 'Configuration error: WEBHOOK_TOKEN is missing from server environment settings.',
+        });
+        return;
+      }
       const eventId = Number(req.params.id);
       const guestId = Number(req.body?.guestId ?? 0);
       const intent = req.body?.intent === 'no' ? 'no' : req.body?.intent === 'yes' ? 'yes' : null;
@@ -3325,7 +3763,7 @@ export function registerAppRoutes(
   );
 
   // Send a test template to a test phone number
-  app.post('/api/organiser/events/:id/test-template', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/test-template', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
     if (!ev) {
@@ -3474,6 +3912,7 @@ export function registerAppRoutes(
   app.post(
     '/api/organiser/events/:id/personalised-invite/import-csv',
     requireOrganiser,
+    requireEditorRole,
     upload.single('file'),
     async (req: OrganiserRequest, res: Response) => {
       const id = Number(req.params.id);
@@ -3537,6 +3976,21 @@ export function registerAppRoutes(
           invalidRows,
         });
         return;
+      }
+
+      if (!secrets.passIdSecret) {
+        const hasMissingExisting = validEntries.some((entry) => {
+          const row = db
+            .prepare('SELECT id FROM guests WHERE event_id = ? AND phone = ? AND LOWER(name) = LOWER(?)')
+            .get(id, entry.phone, entry.name);
+          return !row;
+        });
+        if (hasMissingExisting) {
+          res.status(503).json({
+            error: 'Configuration error: PASS_ID_SECRET is missing from server environment settings.',
+          });
+          return;
+        }
       }
 
       const now = nowUtcIso();
@@ -3630,6 +4084,9 @@ export function registerAppRoutes(
       });
 
       tx();
+      for (const gid of selectedIds) {
+        enqueueSheetWrite(db, id, gid, 'personalised_csv_imported');
+      }
 
       const placeholders = selectedIds.map(() => '?').join(',');
       const loadedGuests = db
@@ -3657,19 +4114,31 @@ export function registerAppRoutes(
   );
 
   // Send a personalised invite template to a few selected guests (keeps/allocates same Pass ID for shared QR scanner)
-  app.post('/api/organiser/events/:id/send-personalised-invite', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/send-personalised-invite', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
+    const actor = req.organiser!.email;
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
     if (!ev) {
       res.status(404).json({ error: 'Event not found.' });
       return;
     }
 
+    const refusePersonalisedInvite = (status: number, reason: string) => {
+      logActivity(
+        db,
+        eventId,
+        actor,
+        'personalised_invite_refused',
+        `Refused personalised invite send: ${reason}`,
+      );
+      res.status(status).json({ error: reason, refused: true });
+    };
+
     const rawGuestIds: number[] = Array.isArray(req.body?.guestIds)
       ? Array.from(new Set(req.body.guestIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)))
       : [];
     if (rawGuestIds.length === 0) {
-      res.status(400).json({ error: 'Please select at least one guest for the personalised invite.' });
+      refusePersonalisedInvite(400, 'No recipient selected. Select at least one guest first.');
       return;
     }
 
@@ -3678,13 +4147,24 @@ export function registerAppRoutes(
       .prepare(`SELECT * FROM guests WHERE event_id = ? AND id IN (${placeholders}) ORDER BY id ASC`)
       .all(eventId, ...rawGuestIds) as GuestRow[];
     if (targetGuests.length === 0) {
-      res.status(404).json({ error: 'None of the selected guests were found in this event.' });
+      refusePersonalisedInvite(404, 'None of the selected guests were found in this event.');
       return;
     }
 
     const templateName = String(req.body?.templateName ?? ev.template_invite_personal ?? '').trim();
     if (!templateName) {
-      res.status(400).json({ error: 'Please enter or select your personalised invite template name.' });
+      refusePersonalisedInvite(400, 'Personalised invite template name is empty.');
+      return;
+    }
+
+    const approvedList: string[] = Array.isArray(req.body?.approvedTemplateNames)
+      ? req.body.approvedTemplateNames.map((n: unknown) => String(n || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (approvedList.length > 0 && !approvedList.includes(templateName.toLowerCase())) {
+      refusePersonalisedInvite(
+        400,
+        `Template "${templateName}" was not found among approved templates loaded from Tubelight.`,
+      );
       return;
     }
 
@@ -3696,28 +4176,44 @@ export function registerAppRoutes(
     const bodyVarsMode = normalizeBodyVars(req.body?.bodyVarsMode, personalFallbackVars);
     const personalNote = String(req.body?.personalNote ?? '').trim();
     if (bodyVarsMode === 'guest_name_and_note' && !personalNote) {
-      res.status(400).json({
-        error: 'Please enter a personal note for {{2}}, or switch body variables to "Guest name ({{1}})" or "None".',
-      });
+      refusePersonalisedInvite(
+        400,
+        'Personal note is missing for {{2}}. Enter a note or switch body variables to "Guest name ({{1}})" or "None".',
+      );
       return;
     }
 
     const headerMode = normalizePersonalHeaderMode(req.body?.headerMode);
     if (headerMode === 'custom_upload' && (!ev.personal_invite_image_blob || ev.personal_invite_image_blob.length === 0)) {
-      res.status(400).json({ error: 'Please upload a personalised image first, or choose another header mode.' });
+      refusePersonalisedInvite(400, 'No picture uploaded for custom personalised header. Upload an image first or choose another header mode.');
       return;
     }
     const customHeaderImageUrl = String(req.body?.customHeaderImageUrl ?? '').trim();
     if (headerMode === 'custom_url' && !/^https?:\/\//i.test(customHeaderImageUrl)) {
-      res.status(400).json({ error: 'Custom header image link must start with http:// or https://.' });
+      refusePersonalisedInvite(400, 'Custom header image link is invalid (must start with http:// or https://).');
       return;
     }
 
     const autoTriggerQr = Boolean(req.body?.autoTriggerQr) && headerMode !== 'guest_qr_pass';
     if (autoTriggerQr && !(ev.template_pass || '').trim()) {
-      res.status(400).json({
-        error: 'Regular QR Pass template name is empty. Configure it in Settings before enabling Auto-trigger QR Pass.',
-      });
+      refusePersonalisedInvite(
+        400,
+        'QR pass template name is empty. Configure the Regular QR Pass template in Settings before enabling Auto-trigger QR Pass.',
+      );
+      return;
+    }
+
+    if (
+      targetGuests.length <= 15 &&
+      ev.practice_mode !== 1 &&
+      ev.daily_cap != null &&
+      ev.daily_cap > 0 &&
+      getTodaySendCount(db, eventId) >= ev.daily_cap
+    ) {
+      refusePersonalisedInvite(
+        429,
+        `Daily send limit reached (${ev.daily_cap}/${ev.daily_cap} sent today). Raise the daily cap or wait until tomorrow.`,
+      );
       return;
     }
 
@@ -3740,6 +4236,7 @@ export function registerAppRoutes(
       customHeaderImageUrl: headerMode === 'custom_url' ? customHeaderImageUrl : undefined,
       personalNote: personalNote || undefined,
       autoTriggerQr,
+      actor,
     };
 
     if (targetGuests.length <= 15) {
@@ -3787,17 +4284,24 @@ export function registerAppRoutes(
         }
       }
 
+      const firstError = errors[0]?.error || '';
       logActivity(
         db,
         eventId,
-        req.organiser!.email,
-        'personalised_invite_sent',
-        `Sent personalised invite (${templateName}, header: ${headerMode}${autoTriggerQr ? `, auto-QR: ${qrSentCount}` : ''}) to ${sentCount}/${targetGuests.length} guest(s)${refreshedEv.practice_mode ? ' (Practice mode)' : ''}.`,
+        actor,
+        failedCount > 0 || qrFailedCount > 0 ? 'personalised_invite_partial_or_failed' : 'personalised_invite_sent',
+        `Personalised invite (${templateName}, header: ${headerMode}${autoTriggerQr ? `, auto-QR: ${qrSentCount}` : ''}): ${sentCount}/${targetGuests.length} sent, ${failedCount} failed${qrFailedCount > 0 ? `, ${qrFailedCount} QR failed` : ''}${refreshedEv.practice_mode ? ' [PRACTICE MODE: no real messages sent]' : ''}${firstError ? `. First error: ${firstError}` : ''}`,
       );
 
       res.json({
         ok: failedCount === 0 && qrFailedCount === 0,
         mode: 'immediate',
+        practiceMode: refreshedEv.practice_mode === 1,
+        warning:
+          refreshedEv.practice_mode === 1
+            ? 'PRACTICE MODE: no real WhatsApp messages were sent.'
+            : '',
+        summaryError: firstError,
         totalCount: targetGuests.length,
         sentCount,
         failedCount,
@@ -3805,7 +4309,7 @@ export function registerAppRoutes(
         qrFailedCount,
         errors,
         counts: computeEventGuestCounts(eventId),
-        event: serializeEvent(refreshedEv),
+        event: serializeEvent(refreshedEv, db),
       });
       return;
     }
@@ -3814,9 +4318,10 @@ export function registerAppRoutes(
       .prepare("SELECT id FROM send_batches WHERE event_id = ? AND status = 'running'")
       .get(eventId) as { id: number } | undefined;
     if (running) {
-      res.status(409).json({
-        error: 'A background send is already running for this event. Stop it before starting another.',
-      });
+      refusePersonalisedInvite(
+        409,
+        'A background send is already running for this event. Stop it before starting another.',
+      );
       return;
     }
 
@@ -3831,7 +4336,7 @@ export function registerAppRoutes(
         eventId,
         JSON.stringify(targetGuests.map((g) => g.id)),
         targetGuests.length,
-        req.organiser!.email,
+        actor,
         JSON.stringify(sendOptions),
         now,
         now,
@@ -3840,51 +4345,63 @@ export function registerAppRoutes(
     logActivity(
       db,
       eventId,
-      req.organiser!.email,
+      actor,
       'batch_invite_personal_started',
-      `Started personalised invite (${templateName}${autoTriggerQr ? ' + auto-QR' : ''}) for ${targetGuests.length} guest(s).`,
+      `Started personalised invite (${templateName}${autoTriggerQr ? ' + auto-QR' : ''}) for ${targetGuests.length} guest(s)${refreshedEv.practice_mode ? ' [PRACTICE MODE: no real messages sent]' : ''}.`,
     );
 
     res.status(201).json({
       ok: true,
       mode: 'batch',
+      practiceMode: refreshedEv.practice_mode === 1,
+      warning:
+        refreshedEv.practice_mode === 1
+          ? 'PRACTICE MODE: no real WhatsApp messages are being sent.'
+          : '',
       batchId: Number(info.lastInsertRowid),
       totalCount: targetGuests.length,
       autoTriggerQr,
-      event: serializeEvent(refreshedEv),
+      event: serializeEvent(refreshedEv, db),
     });
   });
 
   // Bulk Invite, Reminder 1/2/3, Check-in & Thank-you Batches
-  app.post('/api/organiser/events/:id/batches', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/batches', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
+    const actor = req.organiser!.email;
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
     if (!ev) {
       res.status(404).json({ error: 'Event not found.' });
       return;
     }
 
+    const rawKind = String(req.body?.kind ?? 'invite');
+    const allowedKinds = new Set(['invite', 'pass', 'reminder', 'reminder_1', 'reminder_2', 'reminder_3', 'checkin_msg', 'thankyou']);
+    const kind = allowedKinds.has(rawKind) ? rawKind : 'invite';
+
+    const refuseBatch = (status: number, reason: string) => {
+      logActivity(db, eventId, actor, `batch_${kind}_refused`, `Refused ${kind} batch: ${reason}`);
+      res.status(status).json({ error: reason, refused: true });
+    };
+
     const running = db
       .prepare("SELECT id FROM send_batches WHERE event_id = ? AND status = 'running'")
       .get(eventId) as { id: number } | undefined;
     if (running) {
-      res.status(409).json({ error: 'A background send is already running for this event. Stop it before starting another.' });
+      refuseBatch(409, 'A background send is already running for this event. Stop it before starting another.');
       return;
     }
 
-    const rawKind = String(req.body?.kind ?? 'invite');
-    const allowedKinds = new Set(['invite', 'pass', 'reminder', 'reminder_1', 'reminder_2', 'reminder_3', 'checkin_msg', 'thankyou']);
-    const kind = allowedKinds.has(rawKind) ? rawKind : 'invite';
     const scope = req.body?.scope === 'selected' ? 'selected' : 'pending';
     const audience = String(req.body?.audience ?? '');
     const selectedIds = Array.isArray(req.body?.guestIds) ? req.body.guestIds.map(Number).filter(Boolean) : [];
 
     if (kind === 'checkin_msg' && !(ev.template_checkin || '').trim()) {
-      res.status(400).json({ error: 'Check-in welcome template name is empty. Configure it in Settings first.' });
+      refuseBatch(400, 'Check-in welcome template name is empty. Configure it in Settings first.');
       return;
     }
     if (kind === 'thankyou' && !(ev.template_thankyou || '').trim()) {
-      res.status(400).json({ error: 'Thank-you template name is empty. Configure it in Settings first.' });
+      refuseBatch(400, 'Thank-you template name is empty. Configure it in Settings first.');
       return;
     }
 
@@ -3944,7 +4461,7 @@ export function registerAppRoutes(
     }
 
     if (guestIds.length === 0) {
-      res.status(400).json({ error: 'All eligible guests have already received this message.' });
+      refuseBatch(400, 'All eligible guests have already received this message.');
       return;
     }
 
@@ -3960,20 +4477,24 @@ export function registerAppRoutes(
          (event_id, kind, status, guest_ids_json, total_count, started_by, created_at, updated_at)
          VALUES (?, ?, 'running', ?, ?, ?, ?, ?)`,
       )
-      .run(eventId, kind, JSON.stringify(guestIds), guestIds.length, req.organiser!.email, now, now);
+      .run(eventId, kind, JSON.stringify(guestIds), guestIds.length, actor, now, now);
 
     logActivity(
       db,
       eventId,
-      req.organiser!.email,
+      actor,
       `batch_${kind}_started`,
-      `Started bulk ${kind} send for ${guestIds.length} guest(s)${ev.practice_mode ? ' (Practice mode)' : ''}.`,
+      `Started bulk ${kind} send for ${guestIds.length} guest(s)${ev.practice_mode ? ' [PRACTICE MODE: no real messages sent]' : ''}.`,
     );
 
-    res.status(201).json({ batchId: Number(info.lastInsertRowid), totalCount: guestIds.length });
+    res.status(201).json({
+      batchId: Number(info.lastInsertRowid),
+      totalCount: guestIds.length,
+      practiceMode: ev.practice_mode === 1,
+    });
   });
 
-  app.post('/api/organiser/events/:id/batches/:batchId/stop', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/batches/:batchId/stop', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const batchId = Number(req.params.batchId);
     db.prepare("UPDATE send_batches SET status = 'stopped', updated_at = ? WHERE id = ? AND event_id = ?").run(
@@ -3985,7 +4506,7 @@ export function registerAppRoutes(
     res.json({ ok: true });
   });
 
-  app.post('/api/organiser/events/:id/batches/:batchId/resume', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/batches/:batchId/resume', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const batchId = Number(req.params.batchId);
     db.prepare("UPDATE send_batches SET status = 'running', deferred_count = 0, updated_at = ? WHERE id = ? AND event_id = ?").run(
@@ -4226,7 +4747,11 @@ export function registerAppRoutes(
   });
 
   // Google Sheets Sync (Import & Mirror Out)
-  app.post('/api/organiser/events/:id/sheets/sync', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/sheets/sync', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
+    if (!secrets.passIdSecret) {
+      res.status(503).json({ error: 'Configuration error: PASS_ID_SECRET is missing from server environment settings.' });
+      return;
+    }
     const eventId = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
     if (!ev) {
@@ -4249,6 +4774,12 @@ export function registerAppRoutes(
       if ((ev.apps_script_url ?? '').trim() && (ev.bridge_token ?? '').trim()) {
         try {
           const pushed = await pushUpdatesToAppsScript(db, ev, { pushAll: true });
+          db.prepare('UPDATE events SET sheet_permission_lost = 0, sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
+            '',
+            nowUtcIso(),
+            eventId,
+          );
+          const refreshed = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow;
           res.json({
             ok: true,
             imported: 0,
@@ -4257,6 +4788,7 @@ export function registerAppRoutes(
             removedUntouched: 0,
             tab: ev.sheet_tab || 'qr_invite',
             via: 'apps_script',
+            sheetStatus: getEventSheetStatus(db, refreshed),
           });
           return;
         } catch (err) {
@@ -4288,16 +4820,21 @@ export function registerAppRoutes(
         req.organiser!.email,
         { assumeAllInvited },
       );
-      res.json({ ok: true, ...outcome });
+      const refreshed = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow;
+      res.json({ ok: true, ...outcome, sheetStatus: getEventSheetStatus(db, refreshed) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Sheets sync failed.';
       console.error(`[sheets/sync] event=${eventId} error=${msg}`);
       const isAuthFailure =
-        msg.includes('(401)') || msg.includes('UNAUTHENTICATED') || msg.toLowerCase().includes('invalid authentication');
+        msg.includes('(401)') ||
+        msg.includes('(403)') ||
+        msg.includes('UNAUTHENTICATED') ||
+        msg.toLowerCase().includes('invalid authentication');
       if (isAuthFailure) {
         clearInMemorySheetsToken(eventId);
       }
-      db.prepare('UPDATE events SET sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
+      db.prepare('UPDATE events SET sheet_permission_lost = ?, sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
+        isAuthFailure ? 1 : ev.sheet_permission_lost,
         msg.slice(0, 300),
         nowUtcIso(),
         eventId,
@@ -4306,267 +4843,81 @@ export function registerAppRoutes(
     }
   });
 
-  // Organiser Backup Snapshot & Idempotent Restore (for free-tier Firestore sync)
-  app.get('/api/organiser/backup-snapshot', requireOrganiser, (_req: OrganiserRequest, res: Response) => {
-    const events = db.prepare('SELECT * FROM events ORDER BY created_at DESC').all() as EventRow[];
-    const stmtGuests = db.prepare('SELECT * FROM guests WHERE event_id = ? ORDER BY id ASC');
-    const snapshot = events.map((ev) => ({
-      event: serializeEvent(ev),
-      guests: (stmtGuests.all(ev.id) as GuestRow[]).map((g) => serializeGuest(g)),
-    }));
-    res.json({ events: snapshot });
-  });
-
-  app.post('/api/organiser/restore-backup', requireOrganiser, (req: OrganiserRequest, res: Response) => {
-    const items = Array.isArray(req.body?.events) ? req.body.events : [];
-    const replacePristineDefault = Boolean(req.body?.replacePristineDefault);
-    if (items.length === 0) {
-      res.json({ ok: true, restoredEvents: 0, restoredGuests: 0 });
+  // Queue every guest in the event and drain immediately to Google Sheet
+  app.post('/api/organiser/events/:id/sheets/write-all', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
       return;
     }
 
-    let restoredEvents = 0;
-    let restoredGuests = 0;
-    const now = nowUtcIso();
-
-    const tx = db.transaction(() => {
-      if (replacePristineDefault) {
-        const eventCount = (db.prepare('SELECT COUNT(*) AS cnt FROM events').get() as { cnt: number }).cnt;
-        const totalGuests = (db.prepare('SELECT COUNT(*) AS cnt FROM guests').get() as { cnt: number }).cnt;
-        if (eventCount === 1 && totalGuests === 0) {
-          const seeded = db
-            .prepare('SELECT id, slug, sheet_id, apps_script_url, created_at, updated_at FROM events LIMIT 1')
-            .get() as
-            | { id: number; slug: string; sheet_id: string; apps_script_url: string; created_at: string; updated_at: string }
-            | undefined;
-          if (
-            seeded &&
-            seeded.slug === 'sso-andheri' &&
-            seeded.created_at === seeded.updated_at &&
-            !seeded.sheet_id &&
-            !seeded.apps_script_url
-          ) {
-            db.prepare('DELETE FROM events WHERE id = ?').run(seeded.id);
-          }
-        }
-      }
-
-      for (const item of items) {
-        if (!item || typeof item !== 'object') continue;
-        const payload = (item.payload && typeof item.payload === 'object' ? item.payload : item) as Record<
-          string,
-          unknown
-        >;
-        const rawSlug = String(item.slug ?? payload.slug ?? '')
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9-]+/g, '-')
-          .replace(/^-+|-+$/g, '')
-          .slice(0, 80);
-        const name = String(item.name ?? payload.name ?? '').trim();
-        if (!rawSlug || !name) continue;
-
-        let evRow = db.prepare('SELECT id, pass_prefix FROM events WHERE slug = ?').get(rawSlug) as
-          | { id: number; pass_prefix: string }
-          | undefined;
-
-        if (!evRow) {
-          const defaults = getDefaultEventPayload(name);
-          const status =
-            payload.status === 'live' || payload.status === 'closed' || payload.status === 'draft'
-              ? payload.status
-              : 'draft';
-          const staffPin =
-            typeof payload.staffPin === 'string' && /^\d{6}$/.test(payload.staffPin)
-              ? payload.staffPin
-              : defaults.staff_pin;
-          const passPrefix = sanitizePassPrefix(typeof payload.passPrefix === 'string' ? payload.passPrefix : 'SSO');
-          const passLayoutJson =
-            payload.passLayout && typeof payload.passLayout === 'object'
-              ? JSON.stringify(payload.passLayout)
-              : defaults.pass_layout_json;
-          const yesPhrasesJson = Array.isArray(payload.yesPhrases)
-            ? JSON.stringify(payload.yesPhrases.map(String))
-            : defaults.yes_phrases_json;
-          const noPhrasesJson = Array.isArray(payload.noPhrases)
-            ? JSON.stringify(payload.noPhrases.map(String))
-            : defaults.no_phrases_json;
-          const sendConcurrency =
-            payload.sendConcurrency != null && Number.isFinite(Number(payload.sendConcurrency))
-              ? Math.max(1, Math.min(8, Number(payload.sendConcurrency)))
-              : defaults.send_concurrency;
-
-          const info = db
-            .prepare(
-              `INSERT INTO events
-               (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix,
-                invite_image_url, pass_layout_json,
-                template_invite, template_invite_body_vars, template_invite_personal, template_invite_personal_body_vars,
-                template_pass, template_pass_body_vars,
-                template_reminder, template_reminder_body_vars,
-                template_reminder_2, template_reminder_2_body_vars,
-                template_reminder_3, template_reminder_3_body_vars,
-                template_checkin, template_checkin_body_vars, send_on_checkin,
-                template_thankyou, template_thankyou_body_vars,
-                template_language,
-                daily_cap, send_rate_ms, send_concurrency, qr_on_yes, practice_mode, yes_phrases_json, no_phrases_json,
-                sheet_id, sheet_tab, sheet_auto_sync, apps_script_url, bridge_token, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              rawSlug,
-              name,
-              String(payload.eventDate ?? defaults.event_date),
-              String(payload.startTime ?? defaults.start_time),
-              String(payload.endTime ?? defaults.end_time),
-              String(payload.venueName ?? defaults.venue_name),
-              String(payload.venueAddress ?? defaults.venue_address),
-              status,
-              staffPin,
-              passPrefix,
-              String(payload.inviteImageUrl ?? ''),
-              passLayoutJson,
-              String(payload.templateInvite ?? ''),
-              normalizeBodyVars(payload.templateInviteBodyVars, 'none'),
-              String(payload.templateInvitePersonal ?? ''),
-              normalizeBodyVars(payload.templateInvitePersonalBodyVars, 'guest_name'),
-              String(payload.templatePass ?? ''),
-              normalizeBodyVars(payload.templatePassBodyVars, 'guest_name'),
-              String(payload.templateReminder ?? ''),
-              normalizeBodyVars(payload.templateReminderBodyVars, 'guest_name'),
-              String(payload.templateReminder2 ?? ''),
-              normalizeBodyVars(payload.templateReminder2BodyVars, 'guest_name'),
-              String(payload.templateReminder3 ?? ''),
-              normalizeBodyVars(payload.templateReminder3BodyVars, 'guest_name'),
-              String(payload.templateCheckin ?? ''),
-              normalizeBodyVars(payload.templateCheckinBodyVars, 'guest_name'),
-              payload.sendOnCheckin === true ? 1 : 0,
-              String(payload.templateThankyou ?? ''),
-              normalizeBodyVars(payload.templateThankyouBodyVars, 'guest_name'),
-              String(payload.templateLanguage ?? 'en') || 'en',
-              payload.dailyCap != null && Number.isFinite(Number(payload.dailyCap))
-                ? Math.max(1, Number(payload.dailyCap))
-                : null,
-              payload.sendRateMs != null && Number.isFinite(Number(payload.sendRateMs))
-                ? Math.max(50, Math.min(10000, Number(payload.sendRateMs)))
-                : defaults.send_rate_ms,
-              sendConcurrency,
-              payload.qrOnYes === false ? 0 : 1,
-              payload.practiceMode === true ? 1 : 0,
-              yesPhrasesJson,
-              noPhrasesJson,
-              String(payload.sheetId ?? ''),
-              String(payload.sheetTab ?? '') || 'qr_invite',
-              payload.sheetAutoSync === true ? 1 : 0,
-              String(payload.appsScriptUrl ?? ''),
-              generateBridgeToken(),
-              String(payload.createdAt ?? now),
-              String(payload.updatedAt ?? now),
-            );
-          evRow = { id: Number(info.lastInsertRowid), pass_prefix: passPrefix };
-          restoredEvents++;
-        }
-
-        const guestList = Array.isArray(item.guests) ? item.guests : [];
-        const existingPassIds = new Set<string>(
-          (db.prepare('SELECT pass_id FROM guests WHERE event_id = ?').all(evRow.id) as Array<{ pass_id: string }>).map(
-            (r) => r.pass_id.toLowerCase(),
-          ),
-        );
-        const insertGuestStmt = db.prepare(
-          `INSERT INTO guests
-           (event_id, name, phone, phone_last10, pass_id, pass_attempt, rsvp, rsvp_at,
-            invite_status, invite_at, pass_status, pass_at, pass_claimed_for_rsvp_at,
-            reminder_status, reminder_at, reminder_count, reminder_1_at, reminder_2_at, reminder_3_at,
-            checkin_msg_status, checkin_msg_at, thankyou_status, thankyou_at,
-            checked_in_at, checked_in_by, remarks, sheet_excluded, last_error, last_result, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
-
-        for (const rawG of guestList) {
-          if (!rawG || typeof rawG !== 'object') continue;
-          const g = rawG as Record<string, unknown>;
-          const gName = cleanGuestName(String(g.name ?? ''));
-          const gPhone = String(g.phone ?? '').replace(/\D/g, '');
-          if (!gName || !gPhone) continue;
-
-          let passId = String(g.passId ?? '').trim();
-          let attempt = 0;
-          if (!/^[A-Za-z0-9_-]{4,32}$/.test(passId)) {
-            let allocated = '';
-            for (let a = 0; a < 50; a++) {
-              const candidate = computePassId(secrets.passIdSecret, evRow.pass_prefix, gName, gPhone, a);
-              if (!existingPassIds.has(candidate.toLowerCase())) {
-                allocated = candidate;
-                attempt = a;
-                break;
-              }
-            }
-            if (!allocated) continue;
-            passId = allocated;
-          } else if (existingPassIds.has(passId.toLowerCase())) {
-            continue;
-          }
-          existingPassIds.add(passId.toLowerCase());
-
-          const rsvp = g.rsvp === 'yes' || g.rsvp === 'no' ? g.rsvp : '';
-          const rsvpAt = typeof g.rsvpAt === 'string' && g.rsvpAt ? g.rsvpAt : null;
-          const passStatus = String(g.passStatus ?? 'not_sent');
-          const passClaimedAt =
-            rsvp === 'yes' && ['sent', 'delivered', 'read', 'practice'].includes(passStatus)
-              ? rsvpAt || now
-              : null;
-          const reminderCount = Number.isFinite(Number(g.reminderCount)) ? Math.max(0, Number(g.reminderCount)) : 0;
-
-          insertGuestStmt.run(
-            evRow.id,
-            gName,
-            gPhone,
-            gPhone.slice(-10),
-            passId,
-            attempt,
-            rsvp,
-            rsvpAt,
-            String(g.inviteStatus ?? 'not_invited'),
-            typeof g.inviteAt === 'string' && g.inviteAt ? g.inviteAt : null,
-            passStatus,
-            typeof g.passAt === 'string' && g.passAt ? g.passAt : null,
-            passClaimedAt,
-            String(g.reminderStatus ?? 'not_sent'),
-            typeof g.reminderAt === 'string' && g.reminderAt ? g.reminderAt : null,
-            reminderCount,
-            typeof g.reminder1At === 'string' && g.reminder1At ? g.reminder1At : null,
-            typeof g.reminder2At === 'string' && g.reminder2At ? g.reminder2At : null,
-            typeof g.reminder3At === 'string' && g.reminder3At ? g.reminder3At : null,
-            String(g.checkinMsgStatus ?? 'not_sent') || 'not_sent',
-            typeof g.checkinMsgAt === 'string' && g.checkinMsgAt ? g.checkinMsgAt : null,
-            String(g.thankyouStatus ?? 'not_sent') || 'not_sent',
-            typeof g.thankyouAt === 'string' && g.thankyouAt ? g.thankyouAt : null,
-            typeof g.checkedInAt === 'string' && g.checkedInAt ? g.checkedInAt : null,
-            typeof g.checkedInBy === 'string' && g.checkedInBy ? g.checkedInBy : null,
-            String(g.remarks ?? ''),
-            g.sheetExcluded === true ? 1 : 0,
-            String(g.lastError ?? ''),
-            String(g.lastResult ?? ''),
-            String(g.createdAt ?? now),
-            String(g.updatedAt ?? now),
-          );
-          restoredGuests++;
-        }
-      }
-    });
-
-    tx();
-    if (restoredEvents > 0 || restoredGuests > 0) {
-      logActivity(
-        db,
-        null,
-        req.organiser!.email,
-        'backup_restored',
-        `Restored ${restoredEvents} event(s) and ${restoredGuests} guest(s) from Firestore backup.`,
-      );
+    const googleAccessToken =
+      String(req.body?.googleAccessToken ?? '').trim() ||
+      String(req.headers['x-google-access-token'] ?? '').trim() ||
+      '';
+    if (googleAccessToken) {
+      setInMemorySheetsToken(eventId, googleAccessToken);
     }
 
-    res.json({ ok: true, restoredEvents, restoredGuests });
+    const queued = enqueueAllGuestsForSheet(db, eventId, 'manual_write_all');
+    const result = await processSheetWriteQueueForEvent(db, ev, secrets.passIdSecret, {
+      forceRetry: true,
+      actor: req.organiser!.email,
+    });
+    const refreshed = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow;
+    const sheetStatus = getEventSheetStatus(db, refreshed);
+
+    logActivity(
+      db,
+      eventId,
+      req.organiser!.email,
+      'sheet_write_all',
+      result.ok
+        ? `Queued ${queued} guest(s) and wrote to Google Sheet (${sheetStatus.pendingCount} remaining).`
+        : `Queued ${queued} guest(s) for sheet write; will retry automatically: ${result.error || 'Waiting on Google Sheet'}`,
+    );
+
+    res.status(result.ok ? 200 : 202).json({
+      ok: result.ok,
+      queued,
+      flushed: result.written,
+      error: result.error || '',
+      sheetStatus,
+    });
+  });
+
+  // Acknowledge browser-driven Firestore cloud backup completion/failure
+  app.post('/api/organiser/cloud-sync-ack', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
+    const ok = req.body?.ok !== false;
+    if (ok) {
+      const savedAt = typeof req.body?.savedAt === 'string' && req.body.savedAt ? req.body.savedAt : nowUtcIso();
+      markCloudSaved(db, savedAt);
+    } else {
+      const err = String(req.body?.error ?? 'Cloud backup failed.');
+      markCloudSaveFailed(db, err);
+    }
+    res.json({ cloudBackupStatus: getCloudSyncStatus(db) });
+  });
+
+  // Organiser Backup Snapshot & Idempotent Restore (full workspace backup including logs, webhook events & queue)
+  app.get('/api/organiser/backup-snapshot', requireOrganiser, (_req: OrganiserRequest, res: Response) => {
+    res.json(buildWorkspaceBackupSnapshot(db));
+  });
+
+  app.post('/api/organiser/restore-backup', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
+    const result = restoreWorkspaceBackupSnapshot(db, req.body, {
+      replacePristineDefault:
+        typeof req.body?.replacePristineDefault === 'boolean' ? req.body.replacePristineDefault : undefined,
+    });
+    if (secrets.passIdSecret && result.restoredEvents > 0) {
+      await reconcileSheetsAfterStartup(db, secrets.passIdSecret);
+    }
+    res.json({
+      ok: true,
+      restoredEvents: result.restoredEvents,
+      restoredGuests: result.restoredGuests,
+      cloudBackupStatus: getCloudSyncStatus(db),
+    });
   });
 }

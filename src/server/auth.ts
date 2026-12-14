@@ -24,6 +24,7 @@ export interface StaffRequest extends Request {
 
 export interface OrganiserMiddlewareOptions {
   requireFirebaseAuth?: boolean;
+  enforceAllowlist?: boolean;
   verifyIdTokenOverride?: (token: string) => Promise<{ uid: string; email?: string; email_verified?: boolean }>;
 }
 
@@ -60,7 +61,7 @@ export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function createOrganiserMiddleware(_db: Database.Database, options: OrganiserMiddlewareOptions = {}) {
+export function createOrganiserMiddleware(db: Database.Database, options: OrganiserMiddlewareOptions = {}) {
   const requireAuth = Boolean(options.requireFirebaseAuth);
 
   return async (req: OrganiserRequest, res: Response, next: NextFunction): Promise<void> => {
@@ -81,10 +82,56 @@ export function createOrganiserMiddleware(_db: Database.Database, options: Organ
           res.status(403).json({ error: 'Please sign in with a verified Google account.' });
           return;
         }
+
+        const email = decoded.email.toLowerCase();
+        let entry = db
+          .prepare('SELECT email, role FROM allowlist WHERE LOWER(email) = ?')
+          .get(email) as { email: string; role: string } | undefined;
+
+        if (!entry) {
+          const totalCount = (db.prepare('SELECT COUNT(*) AS cnt FROM allowlist').get() as { cnt: number }).cnt;
+          const bootstrappedRow = db
+            .prepare("SELECT value FROM settings WHERE key = 'allowlist_bootstrapped'")
+            .get() as { value: string } | undefined;
+
+          if (totalCount === 0 && bootstrappedRow?.value !== '1') {
+            const envOwner = process.env['OWNER_EMAIL']?.trim().toLowerCase() || '';
+            const now = nowUtcIso();
+            if (envOwner && envOwner !== email) {
+              db.prepare(
+                'INSERT OR IGNORE INTO allowlist (email, role, added_by, created_at) VALUES (?, ?, ?, ?)',
+              ).run(envOwner, 'owner', 'env_owner', now);
+              db.prepare(
+                `INSERT INTO settings (key, value, updated_at) VALUES ('allowlist_bootstrapped', '1', ?)
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+              ).run(now);
+              res.status(403).json({ error: 'Not authorised' });
+              return;
+            }
+
+            db.prepare(
+              'INSERT OR IGNORE INTO allowlist (email, role, added_by, created_at) VALUES (?, ?, ?, ?)',
+            ).run(email, 'owner', 'bootstrap', now);
+            db.prepare(
+              `INSERT INTO settings (key, value, updated_at) VALUES ('allowlist_bootstrapped', '1', ?)
+               ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+            ).run(now);
+            entry = { email, role: 'owner' };
+          } else {
+            res.status(403).json({ error: 'Not authorised' });
+            return;
+          }
+        }
+
+        const role =
+          entry.role === 'owner' || entry.role === 'organiser' || entry.role === 'viewer'
+            ? entry.role
+            : 'viewer';
+
         req.organiser = {
           uid: decoded.uid,
-          email: decoded.email.toLowerCase(),
-          role: 'owner',
+          email: entry.email.toLowerCase(),
+          role,
         };
         next();
         return;
@@ -94,7 +141,7 @@ export function createOrganiserMiddleware(_db: Database.Database, options: Organ
       }
     }
 
-    if (requireAuth) {
+    if (requireAuth || options.enforceAllowlist) {
       res.status(401).json({ error: 'Please sign in with Google to access the organiser dashboard.' });
       return;
     }
@@ -106,6 +153,23 @@ export function createOrganiserMiddleware(_db: Database.Database, options: Organ
     };
     next();
   };
+}
+
+export function requireEditorRole(req: OrganiserRequest, res: Response, next: NextFunction): void {
+  const role = req.organiser?.role;
+  if (role === 'owner' || role === 'organiser') {
+    next();
+    return;
+  }
+  res.status(403).json({ error: 'Not authorised: viewers cannot send messages or modify data.' });
+}
+
+export function requireOwnerRole(req: OrganiserRequest, res: Response, next: NextFunction): void {
+  if (req.organiser?.role === 'owner') {
+    next();
+    return;
+  }
+  res.status(403).json({ error: 'Not authorised: only the owner can manage organiser access.' });
 }
 
 export function hashStaffToken(token: string): string {

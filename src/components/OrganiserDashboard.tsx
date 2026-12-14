@@ -6,10 +6,12 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Cloud,
   Code2,
   Copy,
   Download,
   ExternalLink,
+  Eye,
   FileSpreadsheet,
   History,
   Image as ImageIcon,
@@ -27,6 +29,7 @@ import {
   Upload,
   Usb,
   UserCheck,
+  Users,
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
@@ -38,9 +41,11 @@ import {
 } from '../lib/firebase.ts';
 import { backupSnapshotToFirestore, deleteEventBackupFromFirestore } from '../lib/firestoreBackup.ts';
 import type {
+  AllowlistMember,
   EventItem,
   GuestCounts,
   GuestItem,
+  NeedsAttentionReplyItem,
   OrganiserInfo,
   PaginationInfo,
   PersonalInviteHeaderMode,
@@ -283,10 +288,23 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     failedPasses: GuestItem[];
     failedReminders?: GuestItem[];
     rejectedNumbers: RejectedImportItem[];
-  }>({ failedInvites: [], failedPasses: [], failedReminders: [], rejectedNumbers: [] });
+    replies?: NeedsAttentionReplyItem[];
+  }>({ failedInvites: [], failedPasses: [], failedReminders: [], rejectedNumbers: [], replies: [] });
   const [batches, setBatches] = useState<SendBatchItem[]>([]);
   const [selectedGuestIds, setSelectedGuestIds] = useState<Set<number>>(new Set());
   const [loadingGuests, setLoadingGuests] = useState(false);
+
+  // Team Allowlist state (Owner only)
+  const [allowlistMembers, setAllowlistMembers] = useState<AllowlistMember[]>([]);
+  const [allowEmail, setAllowEmail] = useState('');
+  const [allowRole, setAllowRole] = useState<'organiser' | 'viewer'>('organiser');
+  const [allowBusy, setAllowBusy] = useState(false);
+  const [allowError, setAllowError] = useState('');
+  const [allowNotice, setAllowNotice] = useState('');
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
+  const [cloudSaveBusy, setCloudSaveBusy] = useState(false);
+  const [sheetWriteAllBusy, setSheetWriteAllBusy] = useState(false);
+  const [attentionActionId, setAttentionActionId] = useState<number | null>(null);
 
   // Quick single guest add
   const [addName, setAddName] = useState('');
@@ -593,47 +611,74 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
   }, [currentEvent, showSetupWizard, navTab, loadGuests, loadWebhookStatus]);
 
+  const isViewer = organiser.role === 'viewer';
+  const isOwner = organiser.role === 'owner';
+
   const lastFirestoreBackupAtRef = useRef<number>(0);
   const hasRunningBatchForBackup = batches.some((b) => b.status === 'running');
 
-  const flushBackup = useCallback(() => {
-    if (!auth.currentUser?.emailVerified) return;
-    lastFirestoreBackupAtRef.current = Date.now();
-    void backupSnapshotToFirestore(auth.currentUser).catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.toLowerCase().includes('quota exceeded')) {
-        setBannerError(
-          'Daily Firestore free-tier backup quota reached. Your data stays on the server and backups will resume tomorrow.',
-        );
-      } else {
-        console.warn('Firestore backup skipped:', err);
-      }
-    });
-  }, []);
+  useEffect(() => {
+    if (!hasRunningBatchForBackup) return;
+    setNowTickMs(Date.now());
+    const t = window.setInterval(() => setNowTickMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [hasRunningBatchForBackup]);
+
+  const flushBackup = useCallback(
+    (forceNotice = false) => {
+      if (isViewer || !auth.currentUser?.emailVerified) return;
+      lastFirestoreBackupAtRef.current = Date.now();
+      if (forceNotice) setCloudSaveBusy(true);
+      void backupSnapshotToFirestore(auth.currentUser)
+        .then(async () => {
+          await onReloadOrganiser({ silent: true });
+          if (forceNotice) setBannerNotice('Saved full workspace backup to cloud.');
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.toLowerCase().includes('quota exceeded')) {
+            setBannerError(
+              'Daily Firestore free-tier backup quota reached. Your data stays on the server and backups will resume tomorrow.',
+            );
+          } else if (forceNotice) {
+            setBannerError(`Cloud save failed: ${msg}`);
+          } else {
+            console.warn('Firestore backup skipped:', err);
+          }
+          void onReloadOrganiser({ silent: true });
+        })
+        .finally(() => {
+          if (forceNotice) setCloudSaveBusy(false);
+        });
+    },
+    [isViewer, onReloadOrganiser],
+  );
 
   // Poll when a batch is running, a pass is pending delivery, or silently every 10s so all signed-in organisers stay in sync
   const wasBatchRunningRef = useRef(false);
   useEffect(() => {
     const hasRunning = batches.some((b) => b.status === 'running');
     if (wasBatchRunningRef.current && !hasRunning) {
-      // Batch just finished (e.g., 30-guest personalised invite + auto-QR): push updates to Firestore & connected Google Sheet
+      // Batch just finished: push updates to Firestore & connected Google Sheet (for editors)
       flushBackup();
-      const token = getCachedSheetsAccessToken();
-      const hasAppsScript = Boolean(currentEvent?.appsScriptUrl?.trim());
-      if (currentEvent && ((currentEvent.sheetId.trim() && token) || hasAppsScript)) {
-        const headers: Record<string, string> = {};
-        if (token) headers['X-Google-Access-Token'] = token;
-        void apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/sync`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ autoEnableSync: true, ...(token ? { googleAccessToken: token } : {}) }),
-        }).catch(() => {});
+      if (!isViewer) {
+        const token = getCachedSheetsAccessToken();
+        const hasAppsScript = Boolean(currentEvent?.appsScriptUrl?.trim());
+        if (currentEvent && ((currentEvent.sheetId.trim() && token) || hasAppsScript)) {
+          const headers: Record<string, string> = {};
+          if (token) headers['X-Google-Access-Token'] = token;
+          void apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/sync`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ autoEnableSync: true, ...(token ? { googleAccessToken: token } : {}) }),
+          }).catch(() => {});
+        }
       }
     }
     wasBatchRunningRef.current = hasRunning;
 
     if (!currentEvent || showSetupWizard) return;
-    const intervalMs = hasRunning ? 4000 : 10000;
+    const intervalMs = hasRunning ? 2000 : 10000;
     const t = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       if (navTab === 'flow') {
@@ -658,7 +703,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       window.removeEventListener('focus', handleVisibilityRefresh);
       document.removeEventListener('visibilitychange', handleVisibilityRefresh);
     };
-  }, [batches, currentEvent, showSetupWizard, navTab, loadGuests, loadWebhookStatus, flushBackup, onReloadOrganiser]);
+  }, [batches, currentEvent, showSetupWizard, navTab, isViewer, loadGuests, loadWebhookStatus, flushBackup, onReloadOrganiser]);
 
   useEffect(() => {
     return onAuthStateChanged(auth, () => {
@@ -668,7 +713,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
 
   // Debounced & throttled incremental backup to free-tier Firestore (batch-friendly at 20k+ scale)
   useEffect(() => {
-    if (events.length === 0 || !auth.currentUser?.emailVerified) return;
+    if (isViewer || events.length === 0 || !auth.currentUser?.emailVerified) return;
     const minIntervalMs = hasRunningBatchForBackup ? 25000 : 2000;
     const elapsed = Date.now() - lastFirestoreBackupAtRef.current;
     const delayMs = hasRunningBatchForBackup ? Math.max(4000, minIntervalMs - elapsed) : 1500;
@@ -678,6 +723,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }, delayMs);
     return () => window.clearTimeout(timer);
   }, [
+    isViewer,
     events,
     currentEvent?.updatedAt,
     counts.total,
@@ -713,10 +759,165 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
   }, [currentEvent]);
 
+  const loadAllowlist = useCallback(async () => {
+    if (!isOwner) return;
+    try {
+      const res = await apiFetch('/api/organiser/allowlist');
+      if (res.ok) {
+        const data = await res.json();
+        setAllowlistMembers(Array.isArray(data.members) ? data.members : []);
+      }
+    } catch {
+      // ignore load error
+    }
+  }, [isOwner]);
+
   useEffect(() => {
     if (navTab === 'delivery') void loadDeliveryReport();
     if (navTab === 'activity') void loadActivityLog();
-  }, [navTab, loadDeliveryReport, loadActivityLog]);
+    if (navTab === 'settings' && isOwner) void loadAllowlist();
+  }, [navTab, isOwner, loadDeliveryReport, loadActivityLog, loadAllowlist]);
+
+  const handleAddAllowlistMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isOwner || !allowEmail.trim()) return;
+    setAllowBusy(true);
+    setAllowError('');
+    setAllowNotice('');
+    try {
+      const res = await apiFetch('/api/organiser/allowlist', {
+        method: 'POST',
+        body: JSON.stringify({ email: allowEmail.trim(), role: allowRole }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not add team member.');
+      setAllowlistMembers(Array.isArray(data.members) ? data.members : []);
+      setAllowEmail('');
+      setAllowNotice(`Added ${data.member?.email || 'account'} as ${allowRole}.`);
+      flushBackup();
+    } catch (err) {
+      setAllowError(err instanceof Error ? err.message : 'Could not add team member.');
+    } finally {
+      setAllowBusy(false);
+    }
+  };
+
+  const handleChangeAllowlistRole = async (email: string, nextRole: 'organiser' | 'viewer') => {
+    if (!isOwner) return;
+    setAllowBusy(true);
+    setAllowError('');
+    setAllowNotice('');
+    try {
+      const res = await apiFetch('/api/organiser/allowlist', {
+        method: 'PATCH',
+        body: JSON.stringify({ email, role: nextRole }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not change role.');
+      setAllowlistMembers(Array.isArray(data.members) ? data.members : []);
+      setAllowNotice(`Updated ${email} to ${nextRole}.`);
+      flushBackup();
+    } catch (err) {
+      setAllowError(err instanceof Error ? err.message : 'Could not change role.');
+    } finally {
+      setAllowBusy(false);
+    }
+  };
+
+  const handleRemoveAllowlistMember = async (email: string) => {
+    if (!isOwner) return;
+    setAllowBusy(true);
+    setAllowError('');
+    setAllowNotice('');
+    try {
+      const res = await apiFetch('/api/organiser/allowlist', {
+        method: 'DELETE',
+        body: JSON.stringify({ email }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not remove account.');
+      setAllowlistMembers(Array.isArray(data.members) ? data.members : []);
+      setAllowNotice(`Removed ${email} from allowlist.`);
+      flushBackup();
+    } catch (err) {
+      setAllowError(err instanceof Error ? err.message : 'Could not remove account.');
+    } finally {
+      setAllowBusy(false);
+    }
+  };
+
+  const handleWriteEverythingToSheetNow = async () => {
+    if (!currentEvent || isViewer) return;
+    setSheetWriteAllBusy(true);
+    try {
+      const token = getCachedSheetsAccessToken();
+      const headers: Record<string, string> = {};
+      if (token) headers['X-Google-Access-Token'] = token;
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/write-all`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(token ? { googleAccessToken: token } : {}),
+      });
+      const data = await res.json().catch(() => ({} as Record<string, unknown>));
+      if (!res.ok) {
+        throw new Error((typeof data.error === 'string' && data.error) || 'Could not write updates to Google Sheet.');
+      }
+      const queued = Number(data.queued ?? 0);
+      const pending = Number(data.pendingCount ?? 0);
+      setBannerNotice(
+        pending === 0
+          ? `Wrote all ${queued} guest record(s) to Google Sheet.`
+          : `Queued ${queued} guest record(s); ${pending} change(s) still waiting for Google Sheets retry.`,
+      );
+      await onReloadOrganiser({ silent: true });
+      await loadGuests({ silent: true });
+      flushBackup();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Sheet write failed.');
+    } finally {
+      setSheetWriteAllBusy(false);
+    }
+  };
+
+  const handleSendAttentionQr = async (replyId: number, targetEventId: number, guestId: number) => {
+    if (!currentEvent || isViewer) return;
+    setAttentionActionId(replyId);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/needs-attention/${replyId}/send-qr`, {
+        method: 'POST',
+        body: JSON.stringify({ targetEventId, guestId }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setBannerError(data.error || 'Could not send QR pass for that reply.');
+      } else {
+        setBannerNotice(`Sent QR pass for ${data.eventName || 'selected event'}.`);
+      }
+      await loadGuests();
+      await onReloadOrganiser({ silent: true });
+      flushBackup();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Could not send QR pass.');
+    } finally {
+      setAttentionActionId(null);
+    }
+  };
+
+  const handleDismissAttentionReply = async (replyId: number) => {
+    if (!currentEvent || isViewer) return;
+    setAttentionActionId(replyId);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/needs-attention/${replyId}/dismiss`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        await loadGuests();
+        flushBackup();
+      }
+    } finally {
+      setAttentionActionId(null);
+    }
+  };
 
   const handleCopy = async (text: string, key: string) => {
     await navigator.clipboard.writeText(text);
@@ -1473,24 +1674,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const handleSendPersonalisedInviteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentEvent) return;
-    if (piSelectedGuests.length === 0) {
-      setPiError('Select or add at least one recipient.');
-      return;
-    }
-    if (!piTemplateName.trim()) {
-      setPiError('Enter your approved Tubelight personalised template name.');
-      return;
-    }
-    if (piHeaderMode === 'custom_upload' && !(piUploadedImageReady || currentEvent.hasUploadedPersonalInviteImage)) {
-      setPiError('Please upload a personalised PNG or JPEG image first, or choose another image option.');
-      return;
-    }
-    if (piHeaderMode === 'custom_url' && !/^https?:\/\//i.test(piCustomHeaderUrl.trim())) {
-      setPiError('Please enter a valid http:// or https:// custom header image URL.');
-      return;
-    }
     setPiBusy(true);
     setPiError('');
+    setBannerError('');
     setPiResult(null);
     try {
       const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/send-personalised-invite`, {
@@ -1498,6 +1684,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         body: JSON.stringify({
           guestIds: piSelectedGuests.map((g) => g.id),
           templateName: piTemplateName.trim(),
+          approvedTemplateNames: tlTemplates.map((t) => t.name),
           templateLanguage: piLanguage.trim() || 'en',
           bodyVarsMode: piBodyVarsMode,
           personalNote: piPersonalNote,
@@ -1508,7 +1695,13 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not send personalised invites.');
+      if (!res.ok) {
+        const reason = data.error || 'Could not send personalised invites.';
+        setPiError(reason);
+        setBannerError(reason);
+        await loadActivityLog();
+        return;
+      }
       setPiResult({
         mode: data.mode === 'batch' ? 'batch' : 'immediate',
         batchId: typeof data.batchId === 'number' ? data.batchId : undefined,
@@ -1541,8 +1734,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             : '';
       if (data.mode !== 'batch' && Number(data.sentCount ?? 0) === 0 && Number(data.failedCount ?? 0) > 0) {
         const firstErr = Array.isArray(data.errors) && data.errors[0]?.error ? ` (${data.errors[0].error})` : '';
+        const errMsg = `Personalised invite (${piTemplateName.trim()}) was NOT sent (${data.failedCount} failed)${firstErr}.`;
+        setPiError(errMsg);
+        setBannerError(errMsg);
+      } else if (data.practiceMode) {
         setBannerError(
-          `Personalised invite (${piTemplateName.trim()}) failed for ${data.failedCount} guest(s)${firstErr}.`,
+          `PRACTICE MODE: no real messages are being sent. Simulated ${data.sentCount ?? data.totalCount} personalised invite(s) (${piTemplateName.trim()}).`,
         );
       } else {
         setBannerNotice(
@@ -1552,7 +1749,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         );
       }
     } catch (err) {
-      setPiError(err instanceof Error ? err.message : 'Personalised invite failed.');
+      const msg = err instanceof Error ? err.message : 'Personalised invite failed.';
+      setPiError(msg);
+      setBannerError(msg);
     } finally {
       setPiBusy(false);
     }
@@ -2168,7 +2367,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     needsAttention.failedInvites.length +
     needsAttention.failedPasses.length +
     (needsAttention.failedReminders?.length ?? 0) +
-    needsAttention.rejectedNumbers.length;
+    needsAttention.rejectedNumbers.length +
+    (needsAttention.replies?.length ?? 0);
+  const cloudStatus = organiser.cloudBackupStatus;
+  const sheetStatus = currentEvent.sheetStatus;
+  const modalBackdropActive = Boolean(personalInviteOpen || bulkConfirm || passConfirmAction || needsAttentionOpen);
 
   return (
     <div className="min-h-screen bg-[#f6f7f9]">
@@ -2280,11 +2483,21 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         </div>
       </header>
 
-      {bannerError && navTab !== 'flow' && (
-        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 pt-3">
-          <div className="px-4 py-2 rounded-xl bg-[#fdeef1] text-[#ce0035] text-xs flex flex-wrap items-center justify-between gap-3">
-            <span>{bannerError}</span>
-            <div className="flex items-center gap-3">
+      {/* Global Top-of-Screen Error Banner (visible across all tabs AND above open modals) */}
+      {bannerError && (
+        <div
+          className={
+            modalBackdropActive
+              ? 'fixed top-3 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-[1000px] z-[70]'
+              : 'max-w-[1280px] mx-auto px-4 sm:px-6 pt-3'
+          }
+        >
+          <div className="px-4 py-2.5 rounded-xl bg-[#fdeef1] border border-[#ce0035]/40 text-[#ce0035] text-xs font-medium shadow-sm flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{bannerError}</span>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
               {bannerError.toLowerCase().includes('popup') && (
                 <a
                   href={window.location.href}
@@ -2304,6 +2517,122 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         </div>
       )}
 
+      {bannerNotice && !modalBackdropActive && (
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 pt-2.5">
+          <div className="px-4 py-2 rounded-xl bg-[#edf9ee] border border-[#297a31]/30 text-[#297a31] text-xs flex items-center justify-between gap-3">
+            <span>{bannerNotice}</span>
+            <button type="button" onClick={() => setBannerNotice('')} className="font-label cursor-pointer shrink-0">
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Environment Secrets / Cloud Backup / Connected Sheet Status Strip */}
+      <div className="max-w-[1280px] mx-auto px-4 sm:px-6 pt-2.5 space-y-2">
+        {(organiser.missingSecrets?.length ?? 0) > 0 && (
+          <div className="px-4 py-2 rounded-xl bg-[#fdeef1] border border-[#ce0035]/40 text-[#ce0035] text-xs flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              <strong>Missing required environment setting(s):</strong> {organiser.missingSecrets!.join(', ')}. Configure them before generating new Pass IDs or accepting webhook calls.
+            </span>
+          </div>
+        )}
+
+        <div className="bg-white border border-[#e0e4ea] rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#4a3a68]">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span className="inline-flex items-center gap-1.5">
+              <Cloud
+                className={`w-3.5 h-3.5 ${
+                  cloudStatus?.lastSaveError || (cloudStatus?.staleOver5Min && cloudStatus?.hasUnsavedChanges)
+                    ? 'text-[#ce0035]'
+                    : 'text-[#297a31]'
+                }`}
+              />
+              <span>
+                Last saved to cloud:{' '}
+                <strong className="font-mono-num text-[#2e2145]">
+                  {cloudStatus?.lastSavedIst ? `${cloudStatus.lastSavedIst} IST` : 'Not yet saved'}
+                </strong>
+              </span>
+              {(cloudStatus?.lastSaveError || (cloudStatus?.staleOver5Min && cloudStatus?.hasUnsavedChanges)) && (
+                <span className="text-[#ce0035] font-semibold">
+                  · Warning: {cloudStatus.lastSaveError || 'Unsaved changes older than 5 minutes'}
+                </span>
+              )}
+            </span>
+
+            <span className="inline-flex items-center gap-1.5">
+              <FileSpreadsheet
+                className={`w-3.5 h-3.5 ${
+                  sheetStatus?.permissionLost || sheetStatus?.waitingOver5Min || sheetStatus?.lastError
+                    ? 'text-[#ce0035]'
+                    : sheetStatus?.connected
+                      ? 'text-[#297a31]'
+                      : 'text-[#656c78]'
+                }`}
+              />
+              {sheetStatus?.connected ? (
+                <span>
+                  Sheet: connected to{' '}
+                  <strong className="text-[#2e2145]">{sheetStatus.sheetName || sheetStatus.sheetId}</strong>
+                  {' · '}Last written to sheet:{' '}
+                  <strong className="font-mono-num text-[#2e2145]">
+                    {sheetStatus.lastWrittenIst ? `${sheetStatus.lastWrittenIst} IST` : 'Not yet'}
+                  </strong>
+                  {' · '}
+                  <span className={sheetStatus.pendingCount > 0 ? 'font-semibold text-[#d24a00]' : 'text-[#656c78]'}>
+                    {sheetStatus.pendingCount} change(s) waiting
+                  </span>
+                  {(sheetStatus.permissionLost || sheetStatus.waitingOver5Min || sheetStatus.lastError) && (
+                    <span className="text-[#ce0035] font-semibold">
+                      {' · '}
+                      {sheetStatus.permissionLost
+                        ? 'Warning: sheet permission lost — reconnect sheet'
+                        : sheetStatus.waitingOver5Min
+                          ? 'Warning: sheet changes waiting >5 minutes'
+                          : `Warning: ${sheetStatus.lastError}`}
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span>Sheet: not connected</span>
+              )}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {isViewer ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#f4efff] text-[#4e0e96] font-label">
+                <Eye className="w-3 h-3" />
+                <span>Viewer (read-only)</span>
+              </span>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={cloudSaveBusy}
+                  onClick={() => flushBackup(true)}
+                  className="px-2.5 py-1 rounded-full border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] font-label cursor-pointer disabled:opacity-50"
+                >
+                  {cloudSaveBusy ? 'Saving...' : 'Save to cloud now'}
+                </button>
+                {sheetStatus?.connected && (
+                  <button
+                    type="button"
+                    disabled={sheetWriteAllBusy}
+                    onClick={() => void handleWriteEverythingToSheetNow()}
+                    className="px-2.5 py-1 rounded-full border border-[#297a31]/40 bg-[#edf9ee] hover:bg-[#dff4e1] text-[#297a31] font-label cursor-pointer disabled:opacity-50"
+                  >
+                    {sheetWriteAllBusy ? 'Writing...' : 'Write everything to sheet now'}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
       {/* Main Content */}
       {navTab === 'guide' && (
         <HowToGuide
@@ -2322,7 +2651,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       )}
 
       {navTab === 'flow' && (
-        <main className="max-w-[1280px] mx-auto px-4 sm:px-6 py-3 flex flex-col gap-2.5 lg:h-[calc(100vh-68px)] lg:overflow-hidden">
+        <main className="max-w-[1280px] mx-auto px-4 sm:px-6 py-3 flex flex-col gap-2.5 lg:h-[calc(100vh-116px)] lg:overflow-hidden">
           {organiser.appUrlWarning?.unsafe && (
             <div className="px-4 py-2 rounded-xl bg-[#fff2ea] border border-[#d24a00]/40 text-[#9c3600] text-xs flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
@@ -2344,7 +2673,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 <span>·</span>
                 <span className="truncate max-w-[200px]">{currentEvent.venueName}</span>
                 {currentEvent.practiceMode && (
-                  <span className="text-[#0d6fa8] font-semibold">· Practice mode</span>
+                  <span className="text-[#ce0035] font-semibold">· Practice mode (no real messages)</span>
                 )}
               </div>
               <h1 className="text-lg sm:text-xl text-[#2e2145] leading-tight truncate">{currentEvent.name}</h1>
@@ -2377,97 +2706,101 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   <span>Attention ({totalNeedsAttention})</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => void handleCreateNewEvent()}
-                className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#2e2145] inline-flex items-center gap-1 cursor-pointer"
-              >
-                <Plus className="w-3 h-3" />
-                <span>New</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDuplicateEvent()}
-                className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#2e2145] inline-flex items-center gap-1 cursor-pointer"
-              >
-                <Copy className="w-3 h-3" />
-                <span>Duplicate</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => openDeleteEventModal(currentEvent)}
-                title="Permanently delete this event"
-                className="px-3 py-1.5 rounded-full border border-[#ce0035]/25 bg-white hover:bg-[#fdeef1] text-[11px] font-label text-[#ce0035] inline-flex items-center gap-1 cursor-pointer"
-              >
-                <Trash2 className="w-3 h-3" />
-                <span>Delete</span>
-              </button>
-              {currentEvent.sheetId || currentEvent.appsScriptUrl ? (
-                <div className="inline-flex items-center">
+              {!isViewer && (
+                <>
                   <button
                     type="button"
-                    disabled={sheetsBusy}
-                    onClick={() => {
-                      if (!sheetsTokenReady && !currentEvent.appsScriptUrl) {
-                        setSheetUrlInput(currentEvent.sheetId);
-                        setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
+                    onClick={() => void handleCreateNewEvent()}
+                    className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#2e2145] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>New</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDuplicateEvent()}
+                    className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#2e2145] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>Duplicate</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openDeleteEventModal(currentEvent)}
+                    title="Permanently delete this event"
+                    className="px-3 py-1.5 rounded-full border border-[#ce0035]/25 bg-white hover:bg-[#fdeef1] text-[11px] font-label text-[#ce0035] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Delete</span>
+                  </button>
+                  {currentEvent.sheetId || currentEvent.appsScriptUrl ? (
+                    <div className="inline-flex items-center">
+                      <button
+                        type="button"
+                        disabled={sheetsBusy}
+                        onClick={() => {
+                          if (!sheetsTokenReady && !currentEvent.appsScriptUrl) {
+                            setSheetUrlInput(currentEvent.sheetId);
+                            setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
+                            setSheetAssumeAllInvited(false);
+                            setSheetModalError('');
+                            setConnectSheetModalOpen(true);
+                          } else {
+                            void handleConnectAndSyncSheets(false);
+                          }
+                        }}
+                        title={
+                          currentEvent.sheetLastSyncIst
+                            ? `Last synced ${currentEvent.sheetLastSyncIst} IST`
+                            : 'Sync all guest updates with Google Sheets'
+                        }
+                        className={`px-3 py-1.5 rounded-l-full border text-[11px] font-label inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                          sheetsTokenReady || currentEvent.appsScriptUrl
+                            ? 'border-[#297a31]/30 bg-[#edf9ee] text-[#297a31] hover:bg-[#dff4e1]'
+                            : 'border-[#d24a00]/30 bg-[#fff2ea] text-[#d24a00] hover:bg-[#ffe7d9]'
+                        }`}
+                      >
+                        <FileSpreadsheet className="w-3 h-3" />
+                        <span>
+                          {sheetsBusy
+                            ? 'Syncing...'
+                            : sheetsTokenReady || currentEvent.appsScriptUrl
+                              ? 'Sync Sheet'
+                              : 'Connect Sheet'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        title="Change or view Google Sheet link"
+                        onClick={() => {
+                          setSheetUrlInput(currentEvent.sheetId);
+                          setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
+                          setSheetAssumeAllInvited(false);
+                          setSheetModalError('');
+                          setConnectSheetModalOpen(true);
+                        }}
+                        className="px-2 py-1.5 rounded-r-full border border-l-0 border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[#4a3a68] text-[11px] cursor-pointer"
+                      >
+                        <SlidersHorizontal className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSheetUrlInput('');
+                        setSheetTabInput('qr_invite');
                         setSheetAssumeAllInvited(false);
                         setSheetModalError('');
                         setConnectSheetModalOpen(true);
-                      } else {
-                        void handleConnectAndSyncSheets(false);
-                      }
-                    }}
-                    title={
-                      currentEvent.sheetLastSyncIst
-                        ? `Last synced ${currentEvent.sheetLastSyncIst} IST`
-                        : 'Sync all guest updates with Google Sheets'
-                    }
-                    className={`px-3 py-1.5 rounded-l-full border text-[11px] font-label inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
-                      sheetsTokenReady || currentEvent.appsScriptUrl
-                        ? 'border-[#297a31]/30 bg-[#edf9ee] text-[#297a31] hover:bg-[#dff4e1]'
-                        : 'border-[#d24a00]/30 bg-[#fff2ea] text-[#d24a00] hover:bg-[#ffe7d9]'
-                    }`}
-                  >
-                    <FileSpreadsheet className="w-3 h-3" />
-                    <span>
-                      {sheetsBusy
-                        ? 'Syncing...'
-                        : sheetsTokenReady || currentEvent.appsScriptUrl
-                          ? 'Sync Sheet'
-                          : 'Connect Sheet'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    title="Change or view Google Sheet link"
-                    onClick={() => {
-                      setSheetUrlInput(currentEvent.sheetId);
-                      setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
-                      setSheetAssumeAllInvited(false);
-                      setSheetModalError('');
-                      setConnectSheetModalOpen(true);
-                    }}
-                    className="px-2 py-1.5 rounded-r-full border border-l-0 border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[#4a3a68] text-[11px] cursor-pointer"
-                  >
-                    <SlidersHorizontal className="w-3 h-3" />
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSheetUrlInput('');
-                    setSheetTabInput('qr_invite');
-                    setSheetAssumeAllInvited(false);
-                    setSheetModalError('');
-                    setConnectSheetModalOpen(true);
-                  }}
-                  className="px-3 py-1.5 rounded-full border border-[#297a31]/40 bg-[#edf9ee] hover:bg-[#dff4e1] text-[11px] font-label text-[#297a31] inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <FileSpreadsheet className="w-3 h-3" />
-                  <span>Connect Google Sheet</span>
-                </button>
+                      }}
+                      className="px-3 py-1.5 rounded-full border border-[#297a31]/40 bg-[#edf9ee] hover:bg-[#dff4e1] text-[11px] font-label text-[#297a31] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3 h-3" />
+                      <span>Connect Google Sheet</span>
+                    </button>
+                  )}
+                </>
               )}
               <button
                 type="button"
@@ -2479,28 +2812,6 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               </button>
             </div>
           </div>
-
-          {/* Alerts / Notices (Dismissible, compact) */}
-          {(bannerError || bannerNotice) && (
-            <div className="flex flex-wrap gap-2 shrink-0">
-              {bannerError && (
-                <div className="flex-1 px-4 py-2 rounded-xl bg-[#fdeef1] text-[#ce0035] text-xs flex items-center justify-between gap-3">
-                  <span>{bannerError}</span>
-                  <button type="button" onClick={() => setBannerError('')} className="font-label cursor-pointer">
-                    Dismiss
-                  </button>
-                </div>
-              )}
-              {bannerNotice && (
-                <div className="flex-1 px-4 py-2 rounded-xl bg-[#edf9ee] text-[#297a31] text-xs flex items-center justify-between gap-3">
-                  <span>{bannerNotice}</span>
-                  <button type="button" onClick={() => setBannerNotice('')} className="font-label cursor-pointer">
-                    Dismiss
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
 
           {/* Focused Sub-View Bar (No Scrolling Between Sections) */}
           <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
@@ -2562,78 +2873,89 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             <section className="sso-panel p-4 flex-1 min-h-0 flex flex-col gap-3">
               {/* Toolbar + Quick Add */}
               <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-                <form onSubmit={handleAddSingleGuest} className="flex flex-wrap items-center gap-2 flex-1 min-w-[280px]">
-                  <input
-                    type="text"
-                    required
-                    value={addName}
-                    onChange={(e) => setAddName(e.target.value)}
-                    placeholder="Add guest name (e.g. Dr. Rajesh Mehta)"
-                    className="w-48 sm:w-56 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs"
-                  />
-                  <input
-                    type="tel"
-                    required
-                    value={addPhone}
-                    onChange={(e) => setAddPhone(e.target.value)}
-                    placeholder="10-digit phone"
-                    className="w-36 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
-                  />
-                  <input
-                    type="text"
-                    value={addRemarks}
-                    onChange={(e) => setAddRemarks(e.target.value)}
-                    placeholder="Remarks"
-                    className="w-32 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs hidden xl:block"
-                  />
-                  <button
-                    type="submit"
-                    disabled={addingGuest}
-                    className="bg-[#4e0e96] hover:bg-[#3a0a71] text-white font-label text-[11px] px-4 py-1.5 rounded-full cursor-pointer"
-                  >
-                    {addingGuest ? 'Adding...' : '+ Add'}
-                  </button>
-                  {addError && <span className="text-xs text-[#ce0035]">{addError}</span>}
-                </form>
+                {!isViewer ? (
+                  <form onSubmit={handleAddSingleGuest} className="flex flex-wrap items-center gap-2 flex-1 min-w-[280px]">
+                    <input
+                      type="text"
+                      required
+                      value={addName}
+                      onChange={(e) => setAddName(e.target.value)}
+                      placeholder="Add guest name (e.g. Dr. Rajesh Mehta)"
+                      className="w-48 sm:w-56 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs"
+                    />
+                    <input
+                      type="tel"
+                      required
+                      value={addPhone}
+                      onChange={(e) => setAddPhone(e.target.value)}
+                      placeholder="10-digit phone"
+                      className="w-36 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
+                    />
+                    <input
+                      type="text"
+                      value={addRemarks}
+                      onChange={(e) => setAddRemarks(e.target.value)}
+                      placeholder="Remarks"
+                      className="w-32 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs hidden xl:block"
+                    />
+                    <button
+                      type="submit"
+                      disabled={addingGuest}
+                      className="bg-[#4e0e96] hover:bg-[#3a0a71] text-white font-label text-[11px] px-4 py-1.5 rounded-full cursor-pointer"
+                    >
+                      {addingGuest ? 'Adding...' : '+ Add'}
+                    </button>
+                    {addError && <span className="text-xs text-[#ce0035]">{addError}</span>}
+                  </form>
+                ) : (
+                  <div className="text-xs text-[#656c78] flex items-center gap-2">
+                    <Eye className="w-4 h-4 text-[#4e0e96]" />
+                    <span>Read-only guest view (Invite, Yes/No, QR sent, and Checked-in statuses)</span>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setImportPreview(null);
-                      setImportMarkAsInvited(false);
-                      setImportError('');
-                      setImportOpen(true);
-                    }}
-                    className="sso-primary-gradient text-white font-label text-[11px] px-3.5 py-1.5 rounded-full inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>Import CSV / Excel</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openPersonalInviteModal()}
-                    className="px-3.5 py-1.5 rounded-full bg-[#6d28d9] hover:bg-[#5b21b6] text-white text-[11px] font-label inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>Personalised invite (CSV)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLegacyCsvFile(null);
-                      setLegacyCsvText('');
-                      setLegacyPassIdSecret('');
-                      setLegacyAssumeAllInvited(false);
-                      setLegacyImportError('');
-                      setLegacyImportResult(null);
-                      setLegacyImportOpen(true);
-                    }}
-                    className="px-3.5 py-1.5 rounded-full border border-[#4e0e96] bg-[#f4efff] hover:bg-[#e7dcfb] text-[11px] font-label text-[#4e0e96] inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <History className="w-3.5 h-3.5" />
-                    <span>Import from previous tool</span>
-                  </button>
+                  {!isViewer && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImportPreview(null);
+                          setImportMarkAsInvited(false);
+                          setImportError('');
+                          setImportOpen(true);
+                        }}
+                        className="sso-primary-gradient text-white font-label text-[11px] px-3.5 py-1.5 rounded-full inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Import CSV / Excel</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openPersonalInviteModal()}
+                        className="px-3.5 py-1.5 rounded-full bg-[#6d28d9] hover:bg-[#5b21b6] text-white text-[11px] font-label inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>Personalised invite (CSV)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLegacyCsvFile(null);
+                          setLegacyCsvText('');
+                          setLegacyPassIdSecret('');
+                          setLegacyAssumeAllInvited(false);
+                          setLegacyImportError('');
+                          setLegacyImportResult(null);
+                          setLegacyImportOpen(true);
+                        }}
+                        className="px-3.5 py-1.5 rounded-full border border-[#4e0e96] bg-[#f4efff] hover:bg-[#e7dcfb] text-[11px] font-label text-[#4e0e96] inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>Import from previous tool</span>
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -2660,19 +2982,21 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     <Download className="w-3 h-3" />
                     <span>Excel</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={counts.total === 0}
-                    onClick={() => {
-                      setDeleteAllTypedConfirm('');
-                      setDeleteAllError('');
-                      setDeleteAllOpen(true);
-                    }}
-                    className="px-3 py-1.5 rounded-full border border-[#ce0035]/40 bg-[#fdeef1] hover:bg-[#fbdbe1] text-[11px] font-label text-[#ce0035] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Delete all</span>
-                  </button>
+                  {!isViewer && (
+                    <button
+                      type="button"
+                      disabled={counts.total === 0}
+                      onClick={() => {
+                        setDeleteAllTypedConfirm('');
+                        setDeleteAllError('');
+                        setDeleteAllOpen(true);
+                      }}
+                      className="px-3 py-1.5 rounded-full border border-[#ce0035]/40 bg-[#fdeef1] hover:bg-[#fbdbe1] text-[11px] font-label text-[#ce0035] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete all</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -2721,7 +3045,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </div>
               </div>
 
-              {pendingInviteCount > 0 && (
+              {!isViewer && pendingInviteCount > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#fff8f3] border border-[#f5c7a9] shrink-0">
                   <span className="text-xs text-[#2e2145]">
                     <span className="font-mono-num font-semibold text-[#d24a00]">
@@ -2753,7 +3077,23 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </div>
               )}
 
-              {selectedGuestIds.size > 0 && (
+              {(needsAttention.replies?.length ?? 0) > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#fdeef1] border border-[#ce0035]/30 shrink-0">
+                  <span className="text-xs text-[#ce0035] font-medium">
+                    <span className="font-mono-num font-semibold">{needsAttention.replies!.length}</span>{' '}
+                    WhatsApp Yes reply(s) need attention (matched multiple Live events or no guest found).
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setNeedsAttentionOpen(true)}
+                    className="px-3 py-1 rounded-full bg-[#ce0035] text-white font-label text-[11px] cursor-pointer"
+                  >
+                    Review &amp; Send QR
+                  </button>
+                </div>
+              )}
+
+              {!isViewer && selectedGuestIds.size > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#f4efff] border border-[#cdb4f4] shrink-0">
                   <span className="text-xs font-medium text-[#2e2145]">
                     {selectedGuestIds.size} guest(s) selected
@@ -2825,20 +3165,22 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 <table className="w-full text-left border-collapse text-sm">
                   <thead className="bg-[#f6f7f9] text-[#4a3a68] border-b border-[#e0e4ea] sticky top-0 z-10">
                     <tr>
-                      <th className="p-2.5 w-9">
-                        <input
-                          type="checkbox"
-                          aria-label="Select all visible guests"
-                          checked={guests.length > 0 && guests.every((g) => selectedGuestIds.has(g.id))}
-                          onChange={(e) => {
-                            if (e.target.checked) {
-                              setSelectedGuestIds(new Set(guests.map((g) => g.id)));
-                            } else {
-                              setSelectedGuestIds(new Set());
-                            }
-                          }}
-                        />
-                      </th>
+                      {!isViewer && (
+                        <th className="p-2.5 w-9">
+                          <input
+                            type="checkbox"
+                            aria-label="Select all visible guests"
+                            checked={guests.length > 0 && guests.every((g) => selectedGuestIds.has(g.id))}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedGuestIds(new Set(guests.map((g) => g.id)));
+                              } else {
+                                setSelectedGuestIds(new Set());
+                              }
+                            }}
+                          />
+                        </th>
+                      )}
                       <th className="p-2.5 font-label text-[11px]">Name</th>
                       <th className="p-2.5 font-label text-[11px]">Phone</th>
                       <th className="p-2.5 font-label text-[11px]">Invite</th>
@@ -2867,18 +3209,20 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     )}
                     {guests.map((g) => (
                       <tr key={g.id} className="hover:bg-[#f6f7f9]/60">
-                        <td className="p-2.5">
-                          <input
-                            type="checkbox"
-                            checked={selectedGuestIds.has(g.id)}
-                            onChange={(e) => {
-                              const next = new Set(selectedGuestIds);
-                              if (e.target.checked) next.add(g.id);
-                              else next.delete(g.id);
-                              setSelectedGuestIds(next);
-                            }}
-                          />
-                        </td>
+                        {!isViewer && (
+                          <td className="p-2.5">
+                            <input
+                              type="checkbox"
+                              checked={selectedGuestIds.has(g.id)}
+                              onChange={(e) => {
+                                const next = new Set(selectedGuestIds);
+                                if (e.target.checked) next.add(g.id);
+                                else next.delete(g.id);
+                                setSelectedGuestIds(next);
+                              }}
+                            />
+                          </td>
+                        )}
                         <td className="p-2.5">
                           <p className="font-semibold text-[#2e2145]">{g.name}</p>
                           {g.remarks && <p className="text-xs text-[#656c78]">{g.remarks}</p>}
@@ -2947,54 +3291,58 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         </td>
                         <td className="p-2.5 text-right">
                           <div className="inline-flex flex-wrap items-center gap-1 justify-end max-w-[270px]">
-                            <button
-                              type="button"
-                              onClick={() => setPassConfirmAction({ guest: g, mode: 'mark_yes_send_qr' })}
-                              className="px-2 py-1 rounded-full bg-[#edf9ee] hover:bg-[#dbf3dd] text-[#297a31] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
-                            >
-                              Mark Yes + QR
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPassConfirmAction({ guest: g, mode: 'resend_qr' })}
-                              className="px-2 py-1 rounded-full bg-[#eaf5fb] hover:bg-[#d7ecf7] text-[#0d6fa8] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
-                            >
-                              Send QR
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const nextWave: SendKind =
-                                  g.reminderCount === 0
-                                    ? 'reminder_1'
-                                    : g.reminderCount === 1
-                                      ? 'reminder_2'
-                                      : 'reminder_3';
-                                void handleSingleSend(g, nextWave);
-                              }}
-                              title={`Send Reminder ${Math.min(3, (g.reminderCount || 0) + 1)}`}
-                              className="px-2 py-1 rounded-full bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
-                            >
-                              R{Math.min(3, (g.reminderCount || 0) + 1)}
-                            </button>
-                            {currentEvent.templateThankyou && (
-                              <button
-                                type="button"
-                                onClick={() => void handleSingleSend(g, 'thankyou')}
-                                title="Send Thank-you message"
-                                className="px-2 py-1 rounded-full bg-[#edf9ee] hover:bg-[#dbf3dd] text-[#297a31] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
-                              >
-                                Thanks
-                              </button>
+                            {!isViewer && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setPassConfirmAction({ guest: g, mode: 'mark_yes_send_qr' })}
+                                  className="px-2 py-1 rounded-full bg-[#edf9ee] hover:bg-[#dbf3dd] text-[#297a31] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                >
+                                  Mark Yes + QR
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPassConfirmAction({ guest: g, mode: 'resend_qr' })}
+                                  className="px-2 py-1 rounded-full bg-[#eaf5fb] hover:bg-[#d7ecf7] text-[#0d6fa8] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                >
+                                  Send QR
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextWave: SendKind =
+                                      g.reminderCount === 0
+                                        ? 'reminder_1'
+                                        : g.reminderCount === 1
+                                          ? 'reminder_2'
+                                          : 'reminder_3';
+                                    void handleSingleSend(g, nextWave);
+                                  }}
+                                  title={`Send Reminder ${Math.min(3, (g.reminderCount || 0) + 1)}`}
+                                  className="px-2 py-1 rounded-full bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                >
+                                  R{Math.min(3, (g.reminderCount || 0) + 1)}
+                                </button>
+                                {currentEvent.templateThankyou && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSingleSend(g, 'thankyou')}
+                                    title="Send Thank-you message"
+                                    className="px-2 py-1 rounded-full bg-[#edf9ee] hover:bg-[#dbf3dd] text-[#297a31] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                  >
+                                    Thanks
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  title="Send invite"
+                                  onClick={() => void handleSingleSend(g, 'invite')}
+                                  className="p-1 rounded-lg hover:bg-[#f4efff] text-[#4e0e96] cursor-pointer"
+                                >
+                                  <Send className="w-3.5 h-3.5" />
+                                </button>
+                              </>
                             )}
-                            <button
-                              type="button"
-                              title="Send invite"
-                              onClick={() => void handleSingleSend(g, 'invite')}
-                              className="p-1 rounded-lg hover:bg-[#f4efff] text-[#4e0e96] cursor-pointer"
-                            >
-                              <Send className="w-3.5 h-3.5" />
-                            </button>
                             <a
                               href={`/pass/${encodeURIComponent(g.passId)}.png?v=${Date.now()}`}
                               target="_blank"
@@ -3004,52 +3352,56 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
                             </a>
-                            <button
-                              type="button"
-                              title="Edit guest"
-                              onClick={() => {
-                                setEditingGuest(g);
-                                setEditName(g.name);
-                                setEditPhone(g.phone);
-                                setEditRemarks(g.remarks);
-                                setEditSendNewPass(true);
-                                setEditError('');
-                              }}
-                              className="p-1 rounded-lg hover:bg-[#f6f7f9] text-[#4a3a68] cursor-pointer"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                            {!g.checkedInAt ? (
-                              <button
-                                type="button"
-                                title="Manual check-in"
-                                onClick={() => void handleManualCheckIn(g)}
-                                className="px-2 py-1 rounded-full bg-[#fff2ea] hover:bg-[#ffe5d4] text-[#d24a00] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                              >
-                                <UserCheck className="w-3 h-3" />
-                                <span>Check in</span>
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                title="Undo check-in"
-                                onClick={() => void handleUndoCheckIn(g)}
-                                className="p-1 rounded-lg hover:bg-[#fff2ea] text-[#d24a00] cursor-pointer"
-                              >
-                                <RotateCcw className="w-3.5 h-3.5" />
-                              </button>
+                            {!isViewer && (
+                              <>
+                                <button
+                                  type="button"
+                                  title="Edit guest"
+                                  onClick={() => {
+                                    setEditingGuest(g);
+                                    setEditName(g.name);
+                                    setEditPhone(g.phone);
+                                    setEditRemarks(g.remarks);
+                                    setEditSendNewPass(true);
+                                    setEditError('');
+                                  }}
+                                  className="p-1 rounded-lg hover:bg-[#f6f7f9] text-[#4a3a68] cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                {!g.checkedInAt ? (
+                                  <button
+                                    type="button"
+                                    title="Manual check-in"
+                                    onClick={() => void handleManualCheckIn(g)}
+                                    className="px-2 py-1 rounded-full bg-[#fff2ea] hover:bg-[#ffe5d4] text-[#d24a00] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <UserCheck className="w-3 h-3" />
+                                    <span>Check in</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    title="Undo check-in"
+                                    onClick={() => void handleUndoCheckIn(g)}
+                                    className="p-1 rounded-lg hover:bg-[#fff2ea] text-[#d24a00] cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  title="Delete guest"
+                                  onClick={() => {
+                                    setDeletingGuest(g);
+                                    setDeleteTypedConfirm('');
+                                  }}
+                                  className="p-1 rounded-lg hover:bg-[#fdeef1] text-[#ce0035] cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
                             )}
-                            <button
-                              type="button"
-                              title="Delete guest"
-                              onClick={() => {
-                                setDeletingGuest(g);
-                                setDeleteTypedConfirm('');
-                              }}
-                              className="p-1 rounded-lg hover:bg-[#fdeef1] text-[#ce0035] cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
                           </div>
                         </td>
                       </tr>
@@ -3108,6 +3460,13 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           {/* SUB-VIEW 2: SEND WHATSAPP & UNRECEIVED DAILY-LIMIT RECOVERY */}
           {flowSection === 'messaging' && (
             <div className="flex-1 min-h-0 flex flex-col gap-3">
+              {currentEvent.practiceMode && (
+                <div className="px-4 py-2 rounded-xl bg-[#fdeef1] border border-[#ce0035]/40 text-[#ce0035] text-xs font-semibold flex items-center gap-2 shrink-0">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>PRACTICE MODE: no real messages are being sent</span>
+                </div>
+              )}
+
               {/* Daily Limit / Unreceived Recovery Strip */}
               <div
                 className={`sso-panel px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0 ${
@@ -3116,9 +3475,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               >
                 <div className="min-w-0">
                   <p className="text-xs font-semibold text-[#2e2145]">
-                    {pausedCapBatches.length > 0
-                      ? 'Tubelight daily limit / quota reached — batch paused automatically'
-                      : 'Send only to guests who have not received yet (daily-limit safe)'}
+                    {isViewer
+                      ? 'WhatsApp messaging summary (view-only)'
+                      : pausedCapBatches.length > 0
+                        ? 'Tubelight daily limit / quota reached — batch paused automatically'
+                        : 'Send only to guests who have not received yet (daily-limit safe)'}
                   </p>
                   <p className="text-[11px] text-[#4a3a68]">
                     Sent today: <span className="font-mono-num font-semibold">{sentToday}</span>
@@ -3126,114 +3487,116 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTemplatesModalMsg('');
-                      setTemplatesModalOpen(true);
-                    }}
-                    className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] hover:bg-[#f4efff] text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <MessageSquare className="w-3 h-3" />
-                    <span>Message Templates</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={pendingInviteCount === 0}
-                    onClick={() =>
-                      setBulkConfirm({
-                        kind: 'invite',
-                        scope: 'pending',
-                        recipientCount: pendingInviteCount,
-                      })
-                    }
-                    className="px-3 py-1.5 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer disabled:opacity-40"
-                  >
-                    Unreceived Invites ({pendingInviteCount})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openPersonalInviteModal()}
-                    className="px-3 py-1.5 rounded-full bg-[#6d28d9] hover:bg-[#5b21b6] text-white text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Send className="w-3 h-3" />
-                    <span>Personalised invite (CSV)</span>
-                  </button>
-                  {pendingInviteCount > 0 && (
+                {!isViewer && (
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
+                      onClick={() => {
+                        setTemplatesModalMsg('');
+                        setTemplatesModalOpen(true);
+                      }}
+                      className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] hover:bg-[#f4efff] text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <MessageSquare className="w-3 h-3" />
+                      <span>Message Templates</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pendingInviteCount === 0}
                       onClick={() =>
-                        setMarkInvitedModal({
-                          scope: 'all_unreceived',
-                          count: pendingInviteCount,
+                        setBulkConfirm({
+                          kind: 'invite',
+                          scope: 'pending',
+                          recipientCount: pendingInviteCount,
                         })
                       }
-                      className="px-3 py-1.5 rounded-full bg-white border border-[#297a31] text-[#297a31] hover:bg-[#edf9ee] text-[11px] font-label cursor-pointer"
+                      className="px-3 py-1.5 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer disabled:opacity-40"
                     >
-                      Mark all invited (no send)
+                      Unreceived Invites ({pendingInviteCount})
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={qrUnreceivedCount === 0}
-                    onClick={() =>
-                      setBulkConfirm({
-                        kind: 'pass',
-                        scope: 'pending',
-                        recipientCount: qrUnreceivedCount,
-                      })
-                    }
-                    className="px-3 py-1.5 rounded-full bg-[#0d6fa8] text-white text-[11px] font-label cursor-pointer disabled:opacity-40"
-                  >
-                    Unreceived QR for Yes ({qrUnreceivedCount})
-                  </button>
-                  <button
-                    type="button"
-                    disabled={(counts.reminder1Unreceived ?? 0) === 0}
-                    onClick={() =>
-                      setBulkConfirm({
-                        kind: 'reminder_1',
-                        scope: 'pending',
-                        audience: 'all_invited',
-                        recipientCount: counts.reminder1Unreceived ?? 0,
-                      })
-                    }
-                    className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer disabled:opacity-40"
-                  >
-                    Unreceived R1 ({counts.reminder1Unreceived ?? 0})
-                  </button>
-                  <button
-                    type="button"
-                    disabled={(counts.reminder2Unreceived ?? 0) === 0}
-                    onClick={() =>
-                      setBulkConfirm({
-                        kind: 'reminder_2',
-                        scope: 'pending',
-                        audience: 'all_invited',
-                        recipientCount: counts.reminder2Unreceived ?? 0,
-                      })
-                    }
-                    className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer disabled:opacity-40"
-                  >
-                    Unreceived R2 ({counts.reminder2Unreceived ?? 0})
-                  </button>
-                  <button
-                    type="button"
-                    disabled={(counts.reminder3Unreceived ?? 0) === 0}
-                    onClick={() =>
-                      setBulkConfirm({
-                        kind: 'reminder_3',
-                        scope: 'pending',
-                        audience: 'all_invited',
-                        recipientCount: counts.reminder3Unreceived ?? 0,
-                      })
-                    }
-                    className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer disabled:opacity-40"
-                  >
-                    Unreceived R3 ({counts.reminder3Unreceived ?? 0})
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => openPersonalInviteModal()}
+                      className="px-3 py-1.5 rounded-full bg-[#6d28d9] hover:bg-[#5b21b6] text-white text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Send className="w-3 h-3" />
+                      <span>Personalised invite (CSV)</span>
+                    </button>
+                    {pendingInviteCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMarkInvitedModal({
+                            scope: 'all_unreceived',
+                            count: pendingInviteCount,
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-full bg-white border border-[#297a31] text-[#297a31] hover:bg-[#edf9ee] text-[11px] font-label cursor-pointer"
+                      >
+                        Mark all invited (no send)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={qrUnreceivedCount === 0}
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: 'pass',
+                          scope: 'pending',
+                          recipientCount: qrUnreceivedCount,
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-full bg-[#0d6fa8] text-white text-[11px] font-label cursor-pointer disabled:opacity-40"
+                    >
+                      Unreceived QR for Yes ({qrUnreceivedCount})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={(counts.reminder1Unreceived ?? 0) === 0}
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: 'reminder_1',
+                          scope: 'pending',
+                          audience: 'all_invited',
+                          recipientCount: counts.reminder1Unreceived ?? 0,
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer disabled:opacity-40"
+                    >
+                      Unreceived R1 ({counts.reminder1Unreceived ?? 0})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={(counts.reminder2Unreceived ?? 0) === 0}
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: 'reminder_2',
+                          scope: 'pending',
+                          audience: 'all_invited',
+                          recipientCount: counts.reminder2Unreceived ?? 0,
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer disabled:opacity-40"
+                    >
+                      Unreceived R2 ({counts.reminder2Unreceived ?? 0})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={(counts.reminder3Unreceived ?? 0) === 0}
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: 'reminder_3',
+                          scope: 'pending',
+                          audience: 'all_invited',
+                          recipientCount: counts.reminder3Unreceived ?? 0,
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer disabled:opacity-40"
+                    >
+                      Unreceived R3 ({counts.reminder3Unreceived ?? 0})
+                    </button>
+                  </div>
+                )}
               </div>
 
               {testFeedback && (
@@ -3308,109 +3671,137 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                             { label: 'Personalised invite', batch: activePersonalInviteBatch },
                           ]
                             .filter((item): item is { label: string; batch: SendBatchItem } => Boolean(item.batch))
-                            .map(({ label, batch }) => (
-                              <div key={batch.id} className="p-2.5 rounded-xl bg-[#f4efff] space-y-1.5">
-                                <div className="flex justify-between text-[11px] font-medium text-[#2e2145]">
-                                  <span>
-                                    {label}:{' '}
-                                    {batch.status === 'paused_cap'
-                                      ? 'Daily limit paused'
-                                      : batch.status.replace('_', ' ')}
-                                  </span>
-                                  <span className="font-mono-num">
-                                    {batch.processedCount} / {batch.totalCount}
-                                  </span>
-                                </div>
-                                <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
-                                  <div
-                                    className="h-full bg-[#4e0e96]"
-                                    style={{
-                                      width: `${Math.round((batch.processedCount / Math.max(1, batch.totalCount)) * 100)}%`,
-                                    }}
-                                  />
-                                </div>
-                                <div className="flex items-center justify-between gap-2">
-                                  {batch.status === 'paused_cap' && (
-                                    <span className="text-[11px] text-[#d24a00]">{batch.deferredCount} left</span>
+                            .map(({ label, batch }) => {
+                              const queuedCount = Math.max(0, batch.totalCount - batch.processedCount);
+                              const batchStartedMs = batch.createdAt ? Date.parse(batch.createdAt) : 0;
+                              const delayedStart =
+                                batch.status === 'running' &&
+                                batch.processedCount === 0 &&
+                                batchStartedMs > 0 &&
+                                nowTickMs - batchStartedMs > 10_000;
+                              return (
+                                <div key={batch.id} className="p-2.5 rounded-xl bg-[#f4efff] space-y-1.5">
+                                  <div className="flex justify-between text-[11px] font-medium text-[#2e2145]">
+                                    <span>
+                                      {label}:{' '}
+                                      {batch.status === 'paused_cap'
+                                        ? 'Daily limit paused'
+                                        : batch.status.replace('_', ' ')}
+                                    </span>
+                                    <span className="font-mono-num">
+                                      Queued: {queuedCount} · Sent: {batch.sentCount} · Failed: {batch.failedCount}
+                                    </span>
+                                  </div>
+                                  <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
+                                    <div
+                                      className="h-full bg-[#4e0e96]"
+                                      style={{
+                                        width: `${Math.round((batch.processedCount / Math.max(1, batch.totalCount)) * 100)}%`,
+                                      }}
+                                    />
+                                  </div>
+                                  {delayedStart && (
+                                    <p className="text-[11px] text-[#ce0035] font-medium">
+                                      Background batch has not started processing within 10 seconds yet.
+                                    </p>
                                   )}
-                                  {batch.status === 'running' ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleBatchControl(batch.id, 'stop')}
-                                      className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
-                                    >
-                                      Stop
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleBatchControl(batch.id, 'resume')}
-                                      className="px-3 py-1 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer"
-                                    >
-                                      Resume batch
-                                    </button>
+                                  {batch.recentFailures && batch.recentFailures.length > 0 && (
+                                    <ul className="text-[11px] text-[#ce0035] list-disc list-inside space-y-0.5">
+                                      {batch.recentFailures.slice(0, 4).map((f, idx) => (
+                                        <li key={idx}>
+                                          {f.guestName}: {f.error}
+                                        </li>
+                                      ))}
+                                    </ul>
                                   )}
+                                  <div className="flex items-center justify-between gap-2">
+                                    {batch.status === 'paused_cap' && (
+                                      <span className="text-[11px] text-[#d24a00]">{batch.deferredCount} left</span>
+                                    )}
+                                    {!isViewer &&
+                                      (batch.status === 'running' ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleBatchControl(batch.id, 'stop')}
+                                          className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
+                                        >
+                                          Stop
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleBatchControl(batch.id, 'resume')}
+                                          className="px-3 py-1 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer"
+                                        >
+                                          Resume batch
+                                        </button>
+                                      ))}
+                                  </div>
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                         </div>
                       )}
 
-                      <div className="flex gap-2">
-                        <input
-                          type="tel"
-                          value={testPhones.invite}
-                          onChange={(e) => setTestPhones((p) => ({ ...p, invite: e.target.value }))}
-                          placeholder="Test 10-digit number"
-                          className="flex-1 px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleSendTestTemplate('invite')}
-                          className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
-                        >
-                          Test
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="space-y-2">
-                      <button
-                        type="button"
-                        disabled={pendingInviteCount === 0}
-                        onClick={() =>
-                          setBulkConfirm({
-                            kind: 'invite',
-                            scope: 'pending',
-                            recipientCount: pendingInviteCount,
-                          })
-                        }
-                        className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
-                      >
-                        Send regular invite to unreceived ({pendingInviteCount})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openPersonalInviteModal()}
-                        className="w-full px-3 py-2 rounded-full border border-[#4e0e96] bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] font-label text-xs cursor-pointer"
-                      >
-                        Send personalised invite ({currentEvent.templateInvitePersonal || 'CSV / VIP'})
-                      </button>
-                      {pendingInviteCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setMarkInvitedModal({
-                              scope: 'all_unreceived',
-                              count: pendingInviteCount,
-                            })
-                          }
-                          className="w-full px-3 py-2 rounded-full bg-[#edf9ee] border border-[#297a31]/40 hover:bg-[#dff4e1] text-[11px] font-label text-[#297a31] cursor-pointer"
-                        >
-                          Already invited in previous sheet/tool? Mark all {pendingInviteCount.toLocaleString()} invited (no send)
-                        </button>
+                      {!isViewer && (
+                        <div className="flex gap-2">
+                          <input
+                            type="tel"
+                            value={testPhones.invite}
+                            onChange={(e) => setTestPhones((p) => ({ ...p, invite: e.target.value }))}
+                            placeholder="Test 10-digit number"
+                            className="flex-1 px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleSendTestTemplate('invite')}
+                            className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                          >
+                            Test
+                          </button>
+                        </div>
                       )}
                     </div>
+
+                    {!isViewer && (
+                      <div className="space-y-2">
+                        <button
+                          type="button"
+                          disabled={pendingInviteCount === 0}
+                          onClick={() =>
+                            setBulkConfirm({
+                              kind: 'invite',
+                              scope: 'pending',
+                              recipientCount: pendingInviteCount,
+                            })
+                          }
+                          className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
+                        >
+                          Send regular invite to unreceived ({pendingInviteCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openPersonalInviteModal()}
+                          className="w-full px-3 py-2 rounded-full border border-[#4e0e96] bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] font-label text-xs cursor-pointer"
+                        >
+                          Send personalised invite ({currentEvent.templateInvitePersonal || 'CSV / VIP'})
+                        </button>
+                        {pendingInviteCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMarkInvitedModal({
+                                scope: 'all_unreceived',
+                                count: pendingInviteCount,
+                              })
+                            }
+                            className="w-full px-3 py-2 rounded-full bg-[#edf9ee] border border-[#297a31]/40 hover:bg-[#dff4e1] text-[11px] font-label text-[#297a31] cursor-pointer"
+                          >
+                            Already invited in previous sheet/tool? Mark all {pendingInviteCount.toLocaleString()} invited (no send)
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </section>
 
                   {/* Step 3: QR on Yes + Catch-up Unreceived QR */}
@@ -3424,27 +3815,29 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       </div>
                       <div className="flex items-center justify-between gap-2">
                         <h2 className="text-lg text-[#2e2145]">QR Pass on Yes</h2>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTemplatesModalMsg('');
-                              setTemplatesModalOpen(true);
-                            }}
-                            className="text-[11px] font-label text-[#4e0e96] hover:underline cursor-pointer"
-                          >
-                            Template
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handlePatchEventField({ qrOnYes: !currentEvent.qrOnYes })}
-                            className={`px-3 py-1 rounded-full text-[11px] font-label cursor-pointer ${
-                              currentEvent.qrOnYes ? 'bg-[#297a31] text-white' : 'bg-[#e0e4ea] text-[#2e2145]'
-                            }`}
-                          >
-                            Auto: {currentEvent.qrOnYes ? 'ON' : 'OFF'}
-                          </button>
-                        </div>
+                        {!isViewer && (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTemplatesModalMsg('');
+                                setTemplatesModalOpen(true);
+                              }}
+                              className="text-[11px] font-label text-[#4e0e96] hover:underline cursor-pointer"
+                            >
+                              Template
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handlePatchEventField({ qrOnYes: !currentEvent.qrOnYes })}
+                              className={`px-3 py-1 rounded-full text-[11px] font-label cursor-pointer ${
+                                currentEvent.qrOnYes ? 'bg-[#297a31] text-white' : 'bg-[#e0e4ea] text-[#2e2145]'
+                              }`}
+                            >
+                              Auto: {currentEvent.qrOnYes ? 'ON' : 'OFF'}
+                            </button>
+                          </div>
+                        )}
                       </div>
                       <p className="text-xs text-[#4a3a68] truncate">
                         <span className="font-mono-num">{currentEvent.templatePass || 'Not set'}</span> · {formatBodyVarsLabel(currentEvent.templatePassBodyVars, 'guest_name')}
@@ -3458,60 +3851,66 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                               {activePassBatch.processedCount} / {activePassBatch.totalCount}
                             </span>
                           </div>
-                          <div className="flex gap-2">
-                            {activePassBatch.status === 'running' ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleBatchControl(activePassBatch.id, 'stop')}
-                                className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
-                              >
-                                Stop
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => void handleBatchControl(activePassBatch.id, 'resume')}
-                                className="px-3 py-1 rounded-full bg-[#0d6fa8] text-white text-[11px] font-label cursor-pointer"
-                              >
-                                Resume
-                              </button>
-                            )}
-                          </div>
+                          {!isViewer && (
+                            <div className="flex gap-2">
+                              {activePassBatch.status === 'running' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleBatchControl(activePassBatch.id, 'stop')}
+                                  className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
+                                >
+                                  Stop
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleBatchControl(activePassBatch.id, 'resume')}
+                                  className="px-3 py-1 rounded-full bg-[#0d6fa8] text-white text-[11px] font-label cursor-pointer"
+                                >
+                                  Resume
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
 
-                      <div className="flex gap-2">
-                        <input
-                          type="tel"
-                          value={testPhones.pass}
-                          onChange={(e) => setTestPhones((p) => ({ ...p, pass: e.target.value }))}
-                          placeholder="Test 10-digit number"
-                          className="flex-1 px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleSendTestTemplate('pass')}
-                          className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
-                        >
-                          Test
-                        </button>
-                      </div>
+                      {!isViewer && (
+                        <div className="flex gap-2">
+                          <input
+                            type="tel"
+                            value={testPhones.pass}
+                            onChange={(e) => setTestPhones((p) => ({ ...p, pass: e.target.value }))}
+                            placeholder="Test 10-digit number"
+                            className="flex-1 px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleSendTestTemplate('pass')}
+                            className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                          >
+                            Test
+                          </button>
+                        </div>
+                      )}
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={qrUnreceivedCount === 0}
-                      onClick={() =>
-                        setBulkConfirm({
-                          kind: 'pass',
-                          scope: 'pending',
-                          recipientCount: qrUnreceivedCount,
-                        })
-                      }
-                      className="w-full px-4 py-2.5 rounded-full bg-[#0d6fa8] hover:bg-[#095683] text-white font-label text-xs cursor-pointer disabled:opacity-45"
-                    >
-                      Send QR to Yes unreceived ({qrUnreceivedCount})
-                    </button>
+                    {!isViewer && (
+                      <button
+                        type="button"
+                        disabled={qrUnreceivedCount === 0}
+                        onClick={() =>
+                          setBulkConfirm({
+                            kind: 'pass',
+                            scope: 'pending',
+                            recipientCount: qrUnreceivedCount,
+                          })
+                        }
+                        className="w-full px-4 py-2.5 rounded-full bg-[#0d6fa8] hover:bg-[#095683] text-white font-label text-xs cursor-pointer disabled:opacity-45"
+                      >
+                        Send QR to Yes unreceived ({qrUnreceivedCount})
+                      </button>
+                    )}
                   </section>
 
                   {/* Step 4: Reminders 1, 2, 3 */}
@@ -3551,16 +3950,18 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                               ? currentEvent.templateReminder3 || currentEvent.templateReminder
                               : currentEvent.templateReminder) || 'Template not picked yet'}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setTemplatesModalMsg('');
-                            setTemplatesModalOpen(true);
-                          }}
-                          className="text-[11px] font-label text-[#4e0e96] hover:underline shrink-0 cursor-pointer"
-                        >
-                          Pick template
-                        </button>
+                        {!isViewer && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTemplatesModalMsg('');
+                              setTemplatesModalOpen(true);
+                            }}
+                            className="text-[11px] font-label text-[#4e0e96] hover:underline shrink-0 cursor-pointer"
+                          >
+                            Pick template
+                          </button>
+                        )}
                       </div>
                       <select
                         value={reminderAudience}
@@ -3583,61 +3984,67 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                               {activeReminderBatch.processedCount}/{activeReminderBatch.totalCount}
                             </span>
                           </div>
-                          <div className="flex gap-2">
-                            {activeReminderBatch.status === 'running' ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleBatchControl(activeReminderBatch.id, 'stop')}
-                                className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
-                              >
-                                Stop
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => void handleBatchControl(activeReminderBatch.id, 'resume')}
-                                className="px-3 py-1 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer"
-                              >
-                                Resume
-                              </button>
-                            )}
-                          </div>
+                          {!isViewer && (
+                            <div className="flex gap-2">
+                              {activeReminderBatch.status === 'running' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleBatchControl(activeReminderBatch.id, 'stop')}
+                                  className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
+                                >
+                                  Stop
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleBatchControl(activeReminderBatch.id, 'resume')}
+                                  className="px-3 py-1 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer"
+                                >
+                                  Resume
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
 
-                      <div className="flex gap-2">
-                        <input
-                          type="tel"
-                          value={testPhones.reminder}
-                          onChange={(e) => setTestPhones((p) => ({ ...p, reminder: e.target.value }))}
-                          placeholder="Test 10-digit number"
-                          className="flex-1 px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleSendTestTemplate(reminderWave === 'reminder_1' ? 'reminder' : reminderWave)}
-                          className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
-                        >
-                          Test
-                        </button>
-                      </div>
+                      {!isViewer && (
+                        <div className="flex gap-2">
+                          <input
+                            type="tel"
+                            value={testPhones.reminder}
+                            onChange={(e) => setTestPhones((p) => ({ ...p, reminder: e.target.value }))}
+                            placeholder="Test 10-digit number"
+                            className="flex-1 px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleSendTestTemplate(reminderWave === 'reminder_1' ? 'reminder' : reminderWave)}
+                            className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                          >
+                            Test
+                          </button>
+                        </div>
+                      )}
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={eligibleReminderCount === 0}
-                      onClick={() =>
-                        setBulkConfirm({
-                          kind: reminderWave,
-                          scope: 'pending',
-                          audience: reminderAudience,
-                          recipientCount: eligibleReminderCount,
-                        })
-                      }
-                      className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
-                    >
-                      Send {reminderWave.replace('_', ' ')} unreceived ({eligibleReminderCount})
-                    </button>
+                    {!isViewer && (
+                      <button
+                        type="button"
+                        disabled={eligibleReminderCount === 0}
+                        onClick={() =>
+                          setBulkConfirm({
+                            kind: reminderWave,
+                            scope: 'pending',
+                            audience: reminderAudience,
+                            recipientCount: eligibleReminderCount,
+                          })
+                        }
+                        className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
+                      >
+                        Send {reminderWave.replace('_', ' ')} unreceived ({eligibleReminderCount})
+                      </button>
+                    )}
                   </section>
                 </div>
 
@@ -3649,61 +4056,67 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         <span className="font-label text-[11px] text-[#0d6fa8]">Step 4B · Arrival</span>
                         <h2 className="text-base text-[#2e2145]">Check-in welcome message</h2>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => void handlePatchEventField({ sendOnCheckin: !currentEvent.sendOnCheckin })}
-                        className={`px-3 py-1 rounded-full text-[11px] font-label cursor-pointer ${
-                          currentEvent.sendOnCheckin ? 'bg-[#297a31] text-white' : 'bg-[#e0e4ea] text-[#2e2145]'
-                        }`}
-                      >
-                        Auto on scan: {currentEvent.sendOnCheckin ? 'ON' : 'OFF'}
-                      </button>
+                      {!isViewer && (
+                        <button
+                          type="button"
+                          onClick={() => void handlePatchEventField({ sendOnCheckin: !currentEvent.sendOnCheckin })}
+                          className={`px-3 py-1 rounded-full text-[11px] font-label cursor-pointer ${
+                            currentEvent.sendOnCheckin ? 'bg-[#297a31] text-white' : 'bg-[#e0e4ea] text-[#2e2145]'
+                          }`}
+                        >
+                          Auto on scan: {currentEvent.sendOnCheckin ? 'ON' : 'OFF'}
+                        </button>
+                      )}
                     </div>
                     <p className="text-xs text-[#656c78] flex items-center justify-between gap-2">
                       <span className="truncate">
                         Template: <span className="font-mono-num text-[#2e2145]">{currentEvent.templateCheckin || 'Not set'}</span> · Sent: {counts.checkinMsgSent} · Unreceived: {eligibleCheckinMsgCount}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTemplatesModalMsg('');
-                          setTemplatesModalOpen(true);
-                        }}
-                        className="text-[11px] font-label text-[#4e0e96] hover:underline shrink-0 cursor-pointer"
-                      >
-                        Pick template
-                      </button>
+                      {!isViewer && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTemplatesModalMsg('');
+                            setTemplatesModalOpen(true);
+                          }}
+                          className="text-[11px] font-label text-[#4e0e96] hover:underline shrink-0 cursor-pointer"
+                        >
+                          Pick template
+                        </button>
+                      )}
                     </p>
-                    <div className="flex flex-wrap gap-2">
-                      <input
-                        type="tel"
-                        value={testPhones.checkin_msg}
-                        onChange={(e) => setTestPhones((p) => ({ ...p, checkin_msg: e.target.value }))}
-                        placeholder="Test 10-digit"
-                        className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleSendTestTemplate('checkin_msg')}
-                        className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
-                      >
-                        Test
-                      </button>
-                      <button
-                        type="button"
-                        disabled={eligibleCheckinMsgCount === 0 || !currentEvent.templateCheckin}
-                        onClick={() =>
-                          setBulkConfirm({
-                            kind: 'checkin_msg',
-                            scope: 'pending',
-                            recipientCount: eligibleCheckinMsgCount,
-                          })
-                        }
-                        className="px-4 py-1.5 rounded-full border border-[#0d6fa8] text-[#0d6fa8] hover:bg-[#eaf5fb] font-label text-[11px] cursor-pointer disabled:opacity-45"
-                      >
-                        Send to unreceived ({eligibleCheckinMsgCount})
-                      </button>
-                    </div>
+                    {!isViewer && (
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="tel"
+                          value={testPhones.checkin_msg}
+                          onChange={(e) => setTestPhones((p) => ({ ...p, checkin_msg: e.target.value }))}
+                          placeholder="Test 10-digit"
+                          className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleSendTestTemplate('checkin_msg')}
+                          className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                        >
+                          Test
+                        </button>
+                        <button
+                          type="button"
+                          disabled={eligibleCheckinMsgCount === 0 || !currentEvent.templateCheckin}
+                          onClick={() =>
+                            setBulkConfirm({
+                              kind: 'checkin_msg',
+                              scope: 'pending',
+                              recipientCount: eligibleCheckinMsgCount,
+                            })
+                          }
+                          className="px-4 py-1.5 rounded-full border border-[#0d6fa8] text-[#0d6fa8] hover:bg-[#eaf5fb] font-label text-[11px] cursor-pointer disabled:opacity-45"
+                        >
+                          Send to unreceived ({eligibleCheckinMsgCount})
+                        </button>
+                      </div>
+                    )}
                   </section>
 
                   <section className="sso-panel p-4 flex flex-col justify-between gap-2.5">
@@ -3726,70 +4139,75 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       <span className="truncate">
                         Template: <span className="font-mono-num text-[#2e2145]">{currentEvent.templateThankyou || 'Not set'}</span> · Sent: {counts.thankyouSent}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTemplatesModalMsg('');
-                          setTemplatesModalOpen(true);
-                        }}
-                        className="text-[11px] font-label text-[#4e0e96] hover:underline shrink-0 cursor-pointer"
-                      >
-                        Pick template
-                      </button>
+                      {!isViewer && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTemplatesModalMsg('');
+                            setTemplatesModalOpen(true);
+                          }}
+                          className="text-[11px] font-label text-[#4e0e96] hover:underline shrink-0 cursor-pointer"
+                        >
+                          Pick template
+                        </button>
+                      )}
                       {activeThankyouBatch && (
                         <span className="text-[#297a31] font-mono-num">
                           Batch: {activeThankyouBatch.processedCount}/{activeThankyouBatch.totalCount}
-                          {activeThankyouBatch.status === 'running' ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleBatchControl(activeThankyouBatch.id, 'stop')}
-                              className="ml-2 text-[#ce0035] underline cursor-pointer"
-                            >
-                              Stop
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => void handleBatchControl(activeThankyouBatch.id, 'resume')}
-                              className="ml-2 text-[#4e0e96] underline cursor-pointer"
-                            >
-                              Resume
-                            </button>
-                          )}
+                          {!isViewer &&
+                            (activeThankyouBatch.status === 'running' ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleBatchControl(activeThankyouBatch.id, 'stop')}
+                                className="ml-2 text-[#ce0035] underline cursor-pointer"
+                              >
+                                Stop
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleBatchControl(activeThankyouBatch.id, 'resume')}
+                                className="ml-2 text-[#4e0e96] underline cursor-pointer"
+                              >
+                                Resume
+                              </button>
+                            ))}
                         </span>
                       )}
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      <input
-                        type="tel"
-                        value={testPhones.thankyou}
-                        onChange={(e) => setTestPhones((p) => ({ ...p, thankyou: e.target.value }))}
-                        placeholder="Test 10-digit"
-                        className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleSendTestTemplate('thankyou')}
-                        className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
-                      >
-                        Test
-                      </button>
-                      <button
-                        type="button"
-                        disabled={eligibleThankyouCount === 0 || !currentEvent.templateThankyou}
-                        onClick={() =>
-                          setBulkConfirm({
-                            kind: 'thankyou',
-                            scope: 'pending',
-                            audience: thankyouAudience,
-                            recipientCount: eligibleThankyouCount,
-                          })
-                        }
-                        className="px-4 py-1.5 rounded-full sso-primary-gradient text-white font-label text-[11px] cursor-pointer disabled:opacity-45"
-                      >
-                        Send to unreceived ({eligibleThankyouCount})
-                      </button>
-                    </div>
+                    {!isViewer && (
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="tel"
+                          value={testPhones.thankyou}
+                          onChange={(e) => setTestPhones((p) => ({ ...p, thankyou: e.target.value }))}
+                          placeholder="Test 10-digit"
+                          className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleSendTestTemplate('thankyou')}
+                          className="px-3 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                        >
+                          Test
+                        </button>
+                        <button
+                          type="button"
+                          disabled={eligibleThankyouCount === 0 || !currentEvent.templateThankyou}
+                          onClick={() =>
+                            setBulkConfirm({
+                              kind: 'thankyou',
+                              scope: 'pending',
+                              audience: thankyouAudience,
+                              recipientCount: eligibleThankyouCount,
+                            })
+                          }
+                          className="px-4 py-1.5 rounded-full sso-primary-gradient text-white font-label text-[11px] cursor-pointer disabled:opacity-45"
+                        >
+                          Send to unreceived ({eligibleThankyouCount})
+                        </button>
+                      </div>
+                    )}
                   </section>
                 </div>
               </div>
@@ -3807,26 +4225,28 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       <p className="font-label text-[11px] text-[#4e0e96]">Step 5 · Event day</p>
                       <h2 className="text-xl text-[#2e2145]">Door scanner &amp; USB Self Check-in Kiosk</h2>
                     </div>
-                    <div className="flex gap-1.5">
-                      {(['draft', 'live', 'closed'] as const).map((st) => (
-                        <button
-                          key={st}
-                          type="button"
-                          onClick={() => void handlePatchEventField({ status: st })}
-                          className={`px-3 py-1.5 rounded-full text-[11px] font-label cursor-pointer ${
-                            currentEvent.status === st
-                              ? st === 'live'
-                                ? 'bg-[#297a31] text-white'
-                                : st === 'closed'
-                                  ? 'bg-[#ce0035] text-white'
-                                  : 'bg-[#4e0e96] text-white'
-                              : 'bg-[#f6f7f9] text-[#4a3a68]'
-                          }`}
-                        >
-                          {st}
-                        </button>
-                      ))}
-                    </div>
+                    {!isViewer && (
+                      <div className="flex gap-1.5">
+                        {(['draft', 'live', 'closed'] as const).map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => void handlePatchEventField({ status: st })}
+                            className={`px-3 py-1.5 rounded-full text-[11px] font-label cursor-pointer ${
+                              currentEvent.status === st
+                                ? st === 'live'
+                                  ? 'bg-[#297a31] text-white'
+                                  : st === 'closed'
+                                    ? 'bg-[#ce0035] text-white'
+                                    : 'bg-[#4e0e96] text-white'
+                                : 'bg-[#f6f7f9] text-[#4a3a68]'
+                            }`}
+                          >
+                            {st}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <p className="text-xs text-[#4a3a68]">
@@ -3838,7 +4258,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       <p className="text-xs text-[#656c78]">Staff 6-digit Event PIN (fixed for team)</p>
                       <p className="font-mono-num text-2xl tracking-[0.2em] text-[#2e2145]">{currentEvent.staffPin}</p>
                     </div>
-                    {currentEvent.staffPin !== '344004' && (
+                    {!isViewer && currentEvent.staffPin !== '344004' && (
                       <button
                         type="button"
                         onClick={() => void handlePatchEventField({ staffPin: '344004' })}
@@ -3926,76 +4346,120 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   Paste any Google Sheet link below. We automatically create the <code className="font-mono-num text-[#4e0e96]">qr_invite</code> tab and keep names, RSVPs, QR status, reminders, and check-ins synced both ways.
                 </p>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div className="sm:col-span-2">
-                    <label className="block text-[11px] text-[#4a3a68] mb-1">Google Sheet link or ID</label>
-                    <input
-                      type="text"
-                      value={settingsForm.sheetId ?? ''}
-                      onChange={(e) => {
-                        const extracted = extractSheetIdClient(e.target.value);
-                        setSettingsForm((f) => ({ ...f, sheetId: extracted }));
-                      }}
-                      placeholder="https://docs.google.com/spreadsheets/d/..."
-                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-[#4a3a68] mb-1">Sheet tab name</label>
-                    <input
-                      type="text"
-                      value={settingsForm.sheetTab ?? 'qr_invite'}
-                      onChange={(e) => setSettingsForm((f) => ({ ...f, sheetTab: e.target.value }))}
-                      placeholder="qr_invite"
-                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
-                    />
-                  </div>
+                <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] text-xs space-y-1">
+                  {sheetStatus?.connected ? (
+                    <>
+                      <p className="text-[#2e2145]">
+                        <strong>Sheet: connected to</strong> {sheetStatus.sheetName || sheetStatus.sheetId} (tab{' '}
+                        <code className="font-mono-num text-[#4e0e96]">{sheetStatus.sheetTab}</code>)
+                      </p>
+                      <p className="text-[#4a3a68]">
+                        Last written to sheet: <strong className="font-mono-num">{sheetStatus.lastWrittenIst || 'Not yet'}</strong> ·{' '}
+                        <span className={sheetStatus.pendingCount > 0 ? 'font-semibold text-[#d24a00]' : ''}>
+                          {sheetStatus.pendingCount} change(s) waiting
+                        </span>
+                      </p>
+                      {(sheetStatus.permissionLost || sheetStatus.waitingOver5Min || sheetStatus.lastError) && (
+                        <p className="text-[#ce0035] font-semibold">
+                          Warning:{' '}
+                          {sheetStatus.permissionLost
+                            ? 'Google Sheet permission lost — reconnect the sheet.'
+                            : sheetStatus.waitingOver5Min
+                              ? 'Sheet updates have been waiting more than 5 minutes.'
+                              : sheetStatus.lastError}
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <p className="text-[#656c78]">No Google Sheet connected yet.</p>
+                  )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={sheetsBusy}
-                    onClick={() =>
-                      void handleConnectAndSyncSheets(!sheetsTokenReady, {
-                        sheetId: settingsForm.sheetId ?? '',
-                        sheetTab: settingsForm.sheetTab ?? 'qr_invite',
-                        assumeAllInvited: sheetAssumeAllInvited,
-                      })
-                    }
-                    className="sso-primary-gradient text-white px-4 py-2 rounded-full text-[11px] font-label cursor-pointer disabled:opacity-50"
-                  >
-                    {sheetsBusy
-                      ? 'Syncing...'
-                      : sheetsTokenReady
-                        ? 'Sync Sheet Now'
-                        : 'Connect Google Account & Sync'}
-                  </button>
+                {!isViewer && (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] text-[#4a3a68] mb-1">Google Sheet link or ID</label>
+                        <input
+                          type="text"
+                          value={settingsForm.sheetId ?? ''}
+                          onChange={(e) => {
+                            const extracted = extractSheetIdClient(e.target.value);
+                            setSettingsForm((f) => ({ ...f, sheetId: extracted }));
+                          }}
+                          placeholder="https://docs.google.com/spreadsheets/d/..."
+                          className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[#4a3a68] mb-1">Sheet tab name</label>
+                        <input
+                          type="text"
+                          value={settingsForm.sheetTab ?? 'qr_invite'}
+                          onChange={(e) => setSettingsForm((f) => ({ ...f, sheetTab: e.target.value }))}
+                          placeholder="qr_invite"
+                          className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                        />
+                      </div>
+                    </div>
 
-                  <label className="inline-flex items-center gap-1.5 text-xs text-[#4a3a68] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={currentEvent.sheetAutoSync}
-                      onChange={(e) => void handlePatchEventField({ sheetAutoSync: e.target.checked })}
-                    />
-                    <span>Keep synced every 30s</span>
-                  </label>
-                </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={sheetsBusy}
+                        onClick={() =>
+                          void handleConnectAndSyncSheets(!sheetsTokenReady, {
+                            sheetId: settingsForm.sheetId ?? '',
+                            sheetTab: settingsForm.sheetTab ?? 'qr_invite',
+                            assumeAllInvited: sheetAssumeAllInvited,
+                          })
+                        }
+                        className="sso-primary-gradient text-white px-4 py-2 rounded-full text-[11px] font-label cursor-pointer disabled:opacity-50"
+                      >
+                        {sheetsBusy
+                          ? 'Syncing...'
+                          : sheetsTokenReady
+                            ? 'Sync Sheet Now'
+                            : 'Connect Google Account & Sync'}
+                      </button>
 
-                <label className="flex items-start gap-2 p-2.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] text-[11px] text-[#2e2145] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={sheetAssumeAllInvited}
-                    onChange={(e) => setSheetAssumeAllInvited(e.target.checked)}
-                    className="mt-0.5"
-                  />
-                  <span>
-                    <strong className="font-semibold">Previous sheet import: mark sheet rows as already invited (history only)</strong>
-                    <span className="block text-[#4a3a68]">
-                      Tick before syncing if this sheet came from a previous tool and invites were already sent — preserves Yes/No, QR &amp; check-ins without sending WhatsApp.
-                    </span>
-                  </span>
-                </label>
+                      {sheetStatus?.connected && (
+                        <button
+                          type="button"
+                          disabled={sheetWriteAllBusy}
+                          onClick={() => void handleWriteEverythingToSheetNow()}
+                          className="px-4 py-2 rounded-full border border-[#297a31] bg-[#edf9ee] hover:bg-[#dff4e1] text-[#297a31] text-[11px] font-label cursor-pointer disabled:opacity-50"
+                        >
+                          {sheetWriteAllBusy ? 'Writing...' : 'Write everything to sheet now'}
+                        </button>
+                      )}
+
+                      <label className="inline-flex items-center gap-1.5 text-xs text-[#4a3a68] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={currentEvent.sheetAutoSync}
+                          onChange={(e) => void handlePatchEventField({ sheetAutoSync: e.target.checked })}
+                        />
+                        <span>Keep synced every 30s</span>
+                      </label>
+                    </div>
+
+                    <label className="flex items-start gap-2 p-2.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] text-[11px] text-[#2e2145] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={sheetAssumeAllInvited}
+                        onChange={(e) => setSheetAssumeAllInvited(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        <strong className="font-semibold">Previous sheet import: mark sheet rows as already invited (history only)</strong>
+                        <span className="block text-[#4a3a68]">
+                          Tick before syncing if this sheet came from a previous tool and invites were already sent — preserves Yes/No, QR &amp; check-ins without sending WhatsApp.
+                        </span>
+                      </span>
+                    </label>
+                  </>
+                )}
 
                 {(sheetsStatusMsg || currentEvent.sheetLastSyncIst || currentEvent.sheetLastError) && (
                   <div className="text-[11px] space-y-1.5 text-[#4a3a68] bg-[#f6f7f9] p-2.5 rounded-xl">
@@ -4019,51 +4483,53 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 )}
 
                 {/* Collapsible Advanced Bridge Section (hidden by default for non-coders) */}
-                <div className="pt-2 border-t border-[#e0e4ea]">
-                  <button
-                    type="button"
-                    onClick={() => setAdvancedBridgeOpen((v) => !v)}
-                    className="w-full flex items-center justify-between text-xs text-[#656c78] hover:text-[#2e2145] py-1 cursor-pointer"
-                  >
-                    <span>Advanced (optional): Sync &amp; auto-reply even when laptop is closed</span>
-                    <ChevronDown className={`w-4 h-4 transition-transform ${advancedBridgeOpen ? 'rotate-180' : ''}`} />
-                  </button>
+                {!isViewer && (
+                  <div className="pt-2 border-t border-[#e0e4ea]">
+                    <button
+                      type="button"
+                      onClick={() => setAdvancedBridgeOpen((v) => !v)}
+                      className="w-full flex items-center justify-between text-xs text-[#656c78] hover:text-[#2e2145] py-1 cursor-pointer"
+                    >
+                      <span>Advanced (optional): Sync &amp; auto-reply even when laptop is closed</span>
+                      <ChevronDown className={`w-4 h-4 transition-transform ${advancedBridgeOpen ? 'rotate-180' : ''}`} />
+                    </button>
 
-                  {advancedBridgeOpen && (
-                    <div className="mt-2 p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-xs font-semibold text-[#2e2145]">Apps Script Web App URL</p>
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenBridgeScript()}
-                          className="px-3 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <Code2 className="w-3.5 h-3.5" />
-                          <span>Open Code.gs</span>
-                        </button>
+                    {advancedBridgeOpen && (
+                      <div className="mt-2 p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs font-semibold text-[#2e2145]">Apps Script Web App URL</p>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenBridgeScript()}
+                            className="px-3 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Code2 className="w-3.5 h-3.5" />
+                            <span>Open Code.gs</span>
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <input
+                            type="url"
+                            value={settingsForm.appsScriptUrl ?? ''}
+                            onChange={(e) => setSettingsForm((f) => ({ ...f, appsScriptUrl: e.target.value }))}
+                            placeholder="https://script.google.com/macros/s/.../exec"
+                            className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await handlePatchEventField({ appsScriptUrl: settingsForm.appsScriptUrl ?? '' });
+                              setSheetsStatusMsg('Saved Apps Script Web App URL.');
+                            }}
+                            className="px-3.5 py-1.5 rounded-full border border-[#4e0e96] bg-white text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                          >
+                            Save URL
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex flex-wrap gap-2">
-                        <input
-                          type="url"
-                          value={settingsForm.appsScriptUrl ?? ''}
-                          onChange={(e) => setSettingsForm((f) => ({ ...f, appsScriptUrl: e.target.value }))}
-                          placeholder="https://script.google.com/macros/s/.../exec"
-                          className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
-                        />
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await handlePatchEventField({ appsScriptUrl: settingsForm.appsScriptUrl ?? '' });
-                            setSheetsStatusMsg('Saved Apps Script Web App URL.');
-                          }}
-                          className="px-3.5 py-1.5 rounded-full border border-[#4e0e96] bg-white text-[#4e0e96] text-[11px] font-label cursor-pointer"
-                        >
-                          Save URL
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                    )}
+                  </div>
+                )}
               </div>
             </section>
           )}
@@ -4152,6 +4618,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               {/* Simulate a Reply Tool (Organiser only) */}
               <div className="lg:col-span-5 sso-panel p-5 flex flex-col justify-between gap-3 overflow-y-auto">
                 <div className="space-y-3">
+                  {currentEvent.practiceMode && (
+                    <div className="px-3.5 py-2 rounded-xl bg-[#fdeef1] border border-[#ce0035]/40 text-[#ce0035] text-xs font-semibold flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>PRACTICE MODE: no real messages are being sent</span>
+                    </div>
+                  )}
                   <div>
                     <p className="font-label text-[11px] text-[#4e0e96]">Test Yes -&gt; QR pass chain</p>
                     <h2 className="text-xl text-[#2e2145]">Simulate a reply</h2>
@@ -4160,78 +4632,86 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     </p>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Choose a guest</label>
-                    <select
-                      value={simGuestId}
-                      onChange={(e) => setSimGuestId(Number(e.target.value))}
-                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
-                    >
-                      {guests.length === 0 && <option value={0}>Add a guest first</option>}
-                      {guests.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.name} (ending {g.phone.slice(-4)})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">Reply choice</label>
-                    <div className="grid grid-cols-2 gap-2">
-                      {(['yes', 'no'] as const).map((choice) => (
-                        <button
-                          key={choice}
-                          type="button"
-                          onClick={() => setSimIntent(choice)}
-                          className={`py-2 rounded-xl border text-xs font-label cursor-pointer ${
-                            simIntent === choice
-                              ? choice === 'yes'
-                                ? 'bg-[#297a31] text-white border-[#297a31]'
-                                : 'bg-[#ce0035] text-white border-[#ce0035]'
-                              : 'bg-white text-[#4a3a68] border-[#e0e4ea]'
-                          }`}
+                  {isViewer ? (
+                    <p className="text-xs text-[#656c78] p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea]">
+                      Viewer accounts cannot trigger simulated WhatsApp replies or send QR passes.
+                    </p>
+                  ) : (
+                    <>
+                      <div>
+                        <label className="block text-xs font-medium text-[#4a3a68] mb-1">Choose a guest</label>
+                        <select
+                          value={simGuestId}
+                          onChange={(e) => setSimGuestId(Number(e.target.value))}
+                          className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
                         >
-                          {choice === 'yes' ? 'Yes' : 'No'}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                          {guests.length === 0 && <option value={0}>Add a guest first</option>}
+                          {guests.map((g) => (
+                            <option key={g.id} value={g.id}>
+                              {g.name} (ending {g.phone.slice(-4)})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
 
-                  <div className="flex flex-col gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={simBusy || !simGuestId}
-                      onClick={() => {
-                        const target = guests.find((g) => g.id === simGuestId);
-                        if (!target) return;
-                        if (simIntent === 'yes') {
-                          setPassConfirmAction({ guest: target, mode: 'simulate_reply', intent: 'yes' });
-                        } else {
-                          void handleSimulateReplyDirect(target, 'no');
-                        }
-                      }}
-                      className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
-                    >
-                      {simBusy ? 'Running...' : 'Simulate reply'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={simBusy || !simGuestId}
-                      onClick={() => {
-                        const target = guests.find((g) => g.id === simGuestId);
-                        if (!target) return;
-                        if (simIntent === 'yes') {
-                          setPassConfirmAction({ guest: target, mode: 'test_webhook', intent: 'yes' });
-                        } else {
-                          void handleTestOwnWebhook(target, 'no');
-                        }
-                      }}
-                      className="w-full px-4 py-2 rounded-full border border-[#4e0e96] text-[#4e0e96] hover:bg-[#f4efff] font-label text-xs cursor-pointer disabled:opacity-45"
-                    >
-                      Send a test call to my own webhook
-                    </button>
-                  </div>
+                      <div>
+                        <label className="block text-xs font-medium text-[#4a3a68] mb-1">Reply choice</label>
+                        <div className="grid grid-cols-2 gap-2">
+                          {(['yes', 'no'] as const).map((choice) => (
+                            <button
+                              key={choice}
+                              type="button"
+                              onClick={() => setSimIntent(choice)}
+                              className={`py-2 rounded-xl border text-xs font-label cursor-pointer ${
+                                simIntent === choice
+                                  ? choice === 'yes'
+                                    ? 'bg-[#297a31] text-white border-[#297a31]'
+                                    : 'bg-[#ce0035] text-white border-[#ce0035]'
+                                  : 'bg-white text-[#4a3a68] border-[#e0e4ea]'
+                              }`}
+                            >
+                              {choice === 'yes' ? 'Yes' : 'No'}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={simBusy || !simGuestId}
+                          onClick={() => {
+                            const target = guests.find((g) => g.id === simGuestId);
+                            if (!target) return;
+                            if (simIntent === 'yes') {
+                              setPassConfirmAction({ guest: target, mode: 'simulate_reply', intent: 'yes' });
+                            } else {
+                              void handleSimulateReplyDirect(target, 'no');
+                            }
+                          }}
+                          className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
+                        >
+                          {simBusy ? 'Running...' : 'Simulate reply'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={simBusy || !simGuestId}
+                          onClick={() => {
+                            const target = guests.find((g) => g.id === simGuestId);
+                            if (!target) return;
+                            if (simIntent === 'yes') {
+                              setPassConfirmAction({ guest: target, mode: 'test_webhook', intent: 'yes' });
+                            } else {
+                              void handleTestOwnWebhook(target, 'no');
+                            }
+                          }}
+                          className="w-full px-4 py-2 rounded-full border border-[#4e0e96] text-[#4e0e96] hover:bg-[#f4efff] font-label text-xs cursor-pointer disabled:opacity-45"
+                        >
+                          Send a test call to my own webhook
+                        </button>
+                      </div>
+                    </>
+                  )}
 
                   {simFeedback && (
                     <div
@@ -4464,13 +4944,19 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 <p className="font-label text-xs text-[#4e0e96]">Event configuration</p>
                 <h1 className="text-3xl text-[#2e2145]">{currentEvent.name}</h1>
               </div>
-              <button
-                type="submit"
-                disabled={savingSettings}
-                className="sso-primary-gradient text-white font-label text-xs px-7 py-3.5 rounded-full cursor-pointer"
-              >
-                {savingSettings ? 'Saving...' : 'Save event settings'}
-              </button>
+              {!isViewer ? (
+                <button
+                  type="submit"
+                  disabled={savingSettings}
+                  className="sso-primary-gradient text-white font-label text-xs px-7 py-3.5 rounded-full cursor-pointer"
+                >
+                  {savingSettings ? 'Saving...' : 'Save event settings'}
+                </button>
+              ) : (
+                <span className="px-4 py-2 rounded-full bg-[#f4efff] text-[#4e0e96] text-xs font-label">
+                  Read-only viewer
+                </span>
+              )}
             </div>
 
             {settingsMsg && (
@@ -5079,29 +5565,31 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 <span>Practice mode (record sends without calling Tubelight)</span>
               </label>
 
-              <label className="inline-flex items-center gap-2 text-sm text-[#4e0e96] font-medium cursor-pointer">
-                <Upload className="w-4 h-4" />
-                <span>Upload invitation header picture</span>
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg"
-                  className="hidden"
-                  onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    const form = new FormData();
-                    form.append('file', file);
-                    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/invite-image`, {
-                      method: 'POST',
-                      body: form,
-                    });
-                    if (res.ok) {
-                      setSettingsMsg('Invitation header picture uploaded.');
-                      await onReloadOrganiser();
-                    }
-                  }}
-                />
-              </label>
+              {!isViewer && (
+                <label className="inline-flex items-center gap-2 text-sm text-[#4e0e96] font-medium cursor-pointer">
+                  <Upload className="w-4 h-4" />
+                  <span>Upload invitation header picture</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const form = new FormData();
+                      form.append('file', file);
+                      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/invite-image`, {
+                        method: 'POST',
+                        body: form,
+                      });
+                      if (res.ok) {
+                        setSettingsMsg('Invitation header picture uploaded.');
+                        await onReloadOrganiser();
+                      }
+                    }}
+                  />
+                </label>
+              )}
             </div>
 
             <div className="pt-4 border-t border-[#e0e4ea] grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -5131,18 +5619,20 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           </form>
 
           {/* Visual Drag-and-Resize Pass Artwork Editor */}
-          <div className="sso-panel p-6 sm:p-8 space-y-4">
-            <h2 className="text-2xl text-[#2e2145]">Pass artwork and layout</h2>
-            <PassLayoutEditor
-              event={currentEvent}
-              onLayoutSaved={() => {
-                void onReloadOrganiser().then(() => flushBackup());
-              }}
-              onArtworkUploaded={() => {
-                void onReloadOrganiser().then(() => flushBackup());
-              }}
-            />
-          </div>
+          {!isViewer && (
+            <div className="sso-panel p-6 sm:p-8 space-y-4">
+              <h2 className="text-2xl text-[#2e2145]">Pass artwork and layout</h2>
+              <PassLayoutEditor
+                event={currentEvent}
+                onLayoutSaved={() => {
+                  void onReloadOrganiser().then(() => flushBackup());
+                }}
+                onArtworkUploaded={() => {
+                  void onReloadOrganiser().then(() => flushBackup());
+                }}
+              />
+            </div>
+          )}
 
           {/* Tubelight Connection & Webhook + Organiser Allowlist */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -5166,61 +5656,162 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   <span>{copiedKey === 'settings_webhook' ? 'Copied' : 'Copy'}</span>
                 </button>
               </div>
-              <div className="space-y-3">
-                <input
-                  type="text"
-                  value={tlUser}
-                  onChange={(e) => setTlUser(e.target.value)}
-                  placeholder="Tubelight username"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
-                />
-                <input
-                  type="password"
-                  value={tlPass}
-                  onChange={(e) => setTlPass(e.target.value)}
-                  placeholder={organiser.tubelightConfigured ? 'Password saved (enter to replace)' : 'Tubelight password'}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
-                />
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const res = await apiFetch('/api/organiser/settings/tubelight', {
-                        method: 'POST',
-                        body: JSON.stringify({ username: tlUser, password: tlPass }),
-                      });
-                      if (res.ok) {
-                        setTlPass('');
-                        setTlTestMsg({ ok: true, text: 'Tubelight credentials saved.' });
-                        await onReloadOrganiser();
-                      }
-                    }}
-                    className="sso-primary-gradient text-white px-5 py-2.5 rounded-full text-xs font-label cursor-pointer"
-                  >
-                    Save credentials
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const res = await apiFetch('/api/organiser/settings/tubelight/test', { method: 'POST' });
-                      const d = await res.json();
-                      setTlTestMsg({ ok: Boolean(d.ok), text: d.message });
-                    }}
-                    className="px-5 py-2.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <PlugZap className="w-4 h-4" />
-                    <span>Test connection</span>
-                  </button>
+              {!isViewer && (
+                <div className="space-y-3">
+                  <input
+                    type="text"
+                    value={tlUser}
+                    onChange={(e) => setTlUser(e.target.value)}
+                    placeholder="Tubelight username"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                  />
+                  <input
+                    type="password"
+                    value={tlPass}
+                    onChange={(e) => setTlPass(e.target.value)}
+                    placeholder={organiser.tubelightConfigured ? 'Password saved (enter to replace)' : 'Tubelight password'}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await apiFetch('/api/organiser/settings/tubelight', {
+                          method: 'POST',
+                          body: JSON.stringify({ username: tlUser, password: tlPass }),
+                        });
+                        if (res.ok) {
+                          setTlPass('');
+                          setTlTestMsg({ ok: true, text: 'Tubelight credentials saved.' });
+                          await onReloadOrganiser();
+                        }
+                      }}
+                      className="sso-primary-gradient text-white px-5 py-2.5 rounded-full text-xs font-label cursor-pointer"
+                    >
+                      Save credentials
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await apiFetch('/api/organiser/settings/tubelight/test', { method: 'POST' });
+                        const d = await res.json();
+                        setTlTestMsg({ ok: Boolean(d.ok), text: d.message });
+                      }}
+                      className="px-5 py-2.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <PlugZap className="w-4 h-4" />
+                      <span>Test connection</span>
+                    </button>
+                  </div>
+                  {tlTestMsg && (
+                    <p className={`text-sm px-3 py-2 rounded-xl ${tlTestMsg.ok ? 'bg-[#edf9ee] text-[#297a31]' : 'bg-[#fdeef1] text-[#ce0035]'}`}>
+                      {tlTestMsg.text}
+                    </p>
+                  )}
                 </div>
-                {tlTestMsg && (
-                  <p className={`text-sm px-3 py-2 rounded-xl ${tlTestMsg.ok ? 'bg-[#edf9ee] text-[#297a31]' : 'bg-[#fdeef1] text-[#ce0035]'}`}>
-                    {tlTestMsg.text}
-                  </p>
-                )}
-              </div>
+              )}
             </div>
 
             <div className="space-y-6">
+              <div className="sso-panel p-6 sm:p-8 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <h2 className="text-2xl text-[#2e2145] flex items-center gap-2">
+                      <Users className="w-5 h-5 text-[#4e0e96]" />
+                      <span>Organiser access &amp; allowlist</span>
+                    </h2>
+                    <p className="text-sm text-[#4a3a68]">
+                      Your role: <span className="font-semibold text-[#2e2145] capitalize">{organiser.role}</span> ({organiser.email})
+                    </p>
+                  </div>
+                </div>
+
+                {isOwner ? (
+                  <div className="space-y-4">
+                    <p className="text-xs text-[#656c78]">
+                      Only Google accounts listed here can open the organiser dashboard. Viewers can look at every event, guest status, delivery report, and activity log, but cannot send messages, edit, import, or delete.
+                    </p>
+
+                    <form onSubmit={handleAddAllowlistMember} className="flex flex-wrap gap-2">
+                      <input
+                        type="email"
+                        required
+                        value={allowEmail}
+                        onChange={(e) => setAllowEmail(e.target.value)}
+                        placeholder="colleague@gmail.com"
+                        className="flex-1 min-w-[200px] px-3.5 py-2 rounded-xl border border-[#e0e4ea] text-sm"
+                      />
+                      <select
+                        value={allowRole}
+                        onChange={(e) => setAllowRole(e.target.value as 'organiser' | 'viewer')}
+                        className="px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-sm"
+                      >
+                        <option value="organiser">Organiser (send &amp; edit)</option>
+                        <option value="viewer">Viewer (read-only)</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={allowBusy}
+                        className="sso-primary-gradient text-white px-5 py-2 rounded-full text-xs font-label cursor-pointer disabled:opacity-50"
+                      >
+                        {allowBusy ? 'Saving...' : 'Add person'}
+                      </button>
+                    </form>
+
+                    {allowError && (
+                      <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2 rounded-xl">{allowError}</p>
+                    )}
+                    {allowNotice && (
+                      <p className="text-xs text-[#297a31] bg-[#edf9ee] px-3 py-2 rounded-xl">{allowNotice}</p>
+                    )}
+
+                    <div className="divide-y divide-[#e0e4ea] border border-[#e0e4ea] rounded-xl bg-white">
+                      {allowlistMembers.map((m) => (
+                        <div key={m.email} className="p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[#2e2145] truncate">{m.email}</p>
+                            <p className="text-[11px] text-[#656c78]">
+                              Added by {m.addedBy}
+                            </p>
+                          </div>
+                          {m.role === 'owner' ? (
+                            <span className="px-2.5 py-1 rounded-full bg-[#f4efff] text-[#4e0e96] font-label">
+                              Owner
+                            </span>
+                          ) : (
+                            <div className="flex items-center gap-2">
+                              <select
+                                value={m.role}
+                                disabled={allowBusy}
+                                onChange={(e) =>
+                                  void handleChangeAllowlistRole(m.email, e.target.value as 'organiser' | 'viewer')
+                                }
+                                className="px-2.5 py-1 rounded-lg border border-[#e0e4ea] bg-white text-xs"
+                              >
+                                <option value="organiser">Organiser</option>
+                                <option value="viewer">Viewer</option>
+                              </select>
+                              <button
+                                type="button"
+                                disabled={allowBusy}
+                                onClick={() => void handleRemoveAllowlistMember(m.email)}
+                                className="px-2.5 py-1 rounded-full border border-[#ce0035]/30 text-[#ce0035] hover:bg-[#fdeef1] font-label cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#656c78]">
+                    Only the owner account can add or remove organiser and viewer accounts.
+                  </p>
+                )}
+              </div>
+
               {(onSignIn || onSignOut) && (
                 <div className="sso-panel p-6 sm:p-8 space-y-4">
                   <div className="space-y-1">
@@ -5260,26 +5851,28 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </div>
               )}
 
-              <div className="sso-panel p-6 sm:p-8 flex flex-col justify-between gap-4 border border-[#ce0035]/25">
-                <div className="space-y-2">
-                  <p className="font-label text-xs text-[#ce0035]">Danger zone</p>
-                  <h2 className="text-2xl text-[#2e2145]">Delete this event</h2>
-                  <p className="text-sm text-[#4a3a68]">
-                    Permanently remove <span className="font-semibold text-[#2e2145]">{currentEvent.name}</span>, all of its
-                    guests, QR passes, delivery logs, staff scanner PIN sessions, and cloud backup. This cannot be undone.
-                  </p>
+              {!isViewer && (
+                <div className="sso-panel p-6 sm:p-8 flex flex-col justify-between gap-4 border border-[#ce0035]/25">
+                  <div className="space-y-2">
+                    <p className="font-label text-xs text-[#ce0035]">Danger zone</p>
+                    <h2 className="text-2xl text-[#2e2145]">Delete this event</h2>
+                    <p className="text-sm text-[#4a3a68]">
+                      Permanently remove <span className="font-semibold text-[#2e2145]">{currentEvent.name}</span>, all of its
+                      guests, QR passes, delivery logs, staff scanner PIN sessions, and cloud backup. This cannot be undone.
+                    </p>
+                  </div>
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={() => openDeleteEventModal(currentEvent)}
+                      className="sso-crimson-gradient text-white px-5 py-2.5 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Delete event permanently</span>
+                    </button>
+                  </div>
                 </div>
-                <div className="pt-2">
-                  <button
-                    type="button"
-                    onClick={() => openDeleteEventModal(currentEvent)}
-                    className="sso-crimson-gradient text-white px-5 py-2.5 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span>Delete event permanently</span>
-                  </button>
-                </div>
-              </div>
+              )}
             </div>
           </div>
         </main>
@@ -6173,6 +6766,66 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   </ul>
                 </div>
               )}
+              {(needsAttention.replies?.length ?? 0) > 0 && (
+                <div className="md:col-span-2 p-4 rounded-xl bg-[#fdeef1] border border-[#ce0035]/30 space-y-2">
+                  <p className="font-label text-xs text-[#ce0035]">
+                    Unmatched or multi-event WhatsApp replies ({needsAttention.replies!.length})
+                  </p>
+                  <ul className="space-y-2 text-sm text-[#2e2145] max-h-64 overflow-y-auto">
+                    {needsAttention.replies!.map((rep) => (
+                      <li key={rep.id} className="bg-white p-3 rounded-lg space-y-2">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="font-semibold font-mono-num text-xs text-[#2e2145]">
+                              {rep.phone || `Ending ${rep.phoneLast10.slice(-4)}`} · {rep.receivedIst}
+                            </p>
+                            <p className="text-xs text-[#4a3a68]">
+                              Reply: &ldquo;{rep.replyText}&rdquo; —{' '}
+                              {rep.reason === 'ambiguous_live'
+                                ? 'Matched multiple Live events with no clear most recent invite. Choose which event should receive the QR pass:'
+                                : 'Matched no guest in any Live event.'}
+                            </p>
+                          </div>
+                          {!isViewer && (
+                            <button
+                              type="button"
+                              disabled={attentionActionId === rep.id}
+                              onClick={() => void handleDismissAttentionReply(rep.id)}
+                              className="text-xs font-label text-[#656c78] shrink-0 cursor-pointer"
+                            >
+                              Dismiss
+                            </button>
+                          )}
+                        </div>
+                        {rep.matchingEvents.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {rep.matchingEvents.map((m) => (
+                              <div
+                                key={`${rep.id}-${m.eventId}-${m.guestId}`}
+                                className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#f4efff] border border-[#cdb4f4] text-xs"
+                              >
+                                <span className="font-medium text-[#2e2145]">
+                                  {m.eventName} · {m.guestName} ({m.passId})
+                                </span>
+                                {!isViewer && (
+                                  <button
+                                    type="button"
+                                    disabled={attentionActionId === rep.id}
+                                    onClick={() => void handleSendAttentionQr(rep.id, m.eventId, m.guestId)}
+                                    className="px-2.5 py-1 rounded-full bg-[#0d6fa8] text-white text-[11px] font-label cursor-pointer disabled:opacity-50"
+                                  >
+                                    {attentionActionId === rep.id ? 'Sending...' : 'Send QR'}
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -6185,6 +6838,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             <h2 className="text-2xl text-[#2e2145]">
               Confirm {bulkConfirm.kind === 'pass' ? 'QR pass' : bulkConfirm.kind.replace('_', ' ')} send
             </h2>
+            {currentEvent.practiceMode && (
+              <div className="px-3.5 py-2 rounded-xl bg-[#fdeef1] border border-[#ce0035]/40 text-[#ce0035] text-xs font-semibold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>PRACTICE MODE: no real messages are being sent</span>
+              </div>
+            )}
             <p className="text-sm text-[#4a3a68]">
               {bulkConfirm.scope === 'pending'
                 ? 'Sending ONLY to guests who have not received this message yet: '
@@ -6878,9 +7537,10 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               .
             </p>
             {currentEvent.practiceMode && (
-              <p className="text-xs text-[#0d6fa8] bg-[#eaf5fb] p-3 rounded-xl">
-                Practice mode is currently ON: this will test the whole flow locally without calling Tubelight.
-              </p>
+              <div className="px-3.5 py-2 rounded-xl bg-[#fdeef1] border border-[#ce0035]/40 text-[#ce0035] text-xs font-semibold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>PRACTICE MODE: no real messages are being sent</span>
+              </div>
             )}
             <div className="flex justify-end gap-3 pt-2">
               <button
@@ -6963,6 +7623,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             </div>
 
             <form onSubmit={handleSendPersonalisedInviteSubmit} className="p-6 overflow-y-auto space-y-5">
+              {currentEvent.practiceMode && (
+                <div className="px-4 py-2.5 rounded-xl bg-[#fdeef1] border border-[#ce0035]/40 text-[#ce0035] text-xs font-semibold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>PRACTICE MODE: no real messages are being sent</span>
+                </div>
+              )}
               <div className="p-3.5 rounded-xl bg-[#f4efff] border border-[#cdb4f4] text-xs text-[#2e2145] space-y-1.5">
                 <p>
                   Upload your separate <span className="font-semibold">Name &amp; Contact CSV</span> (e.g. 30 VIP guests), choose your personalised WhatsApp template, and click <span className="font-semibold">Send</span>.
@@ -7254,6 +7920,13 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       placeholder="Choose from dropdown above or type template name"
                       className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
                     />
+                    {tlTemplates.length > 0 &&
+                      piTemplateName.trim() &&
+                      !tlTemplates.some((t) => t.name.toLowerCase() === piTemplateName.trim().toLowerCase()) && (
+                        <p className="mt-1.5 text-[11px] text-[#ce0035] bg-[#fdeef1] px-2.5 py-1.5 rounded-lg">
+                          Warning: &ldquo;{piTemplateName.trim()}&rdquo; was not found in approved Tubelight templates.
+                        </p>
+                      )}
                   </div>
                   <div>
                     <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">Language code</label>
@@ -7468,6 +8141,15 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 const trackedBatch = piResult.batchId
                   ? batches.find((b) => b.id === piResult.batchId)
                   : activePersonalInviteBatch;
+                const batchQueuedCount = trackedBatch
+                  ? Math.max(0, trackedBatch.totalCount - trackedBatch.processedCount)
+                  : piResult.totalCount;
+                const batchCreatedMs = trackedBatch?.createdAt ? Date.parse(trackedBatch.createdAt) : 0;
+                const batchDelayed10s =
+                  trackedBatch?.status === 'running' &&
+                  trackedBatch.processedCount === 0 &&
+                  batchCreatedMs > 0 &&
+                  nowTickMs - batchCreatedMs > 10_000;
                 const allImmediateFailed =
                   piResult.mode === 'immediate' &&
                   Number(piResult.sentCount ?? 0) === 0 &&
@@ -7475,12 +8157,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 const hasPartialWarning =
                   (piResult.mode === 'immediate' && (Number(piResult.failedCount ?? 0) > 0 || Number(piResult.qrFailedCount ?? 0) > 0)) ||
                   (trackedBatch?.status === 'completed' && (trackedBatch.failedCount ?? 0) > 0);
-                const boxStyle = allImmediateFailed
+                const boxStyle = allImmediateFailed || batchDelayed10s
                   ? 'bg-[#fdeef1] border-[#ce0035]/30'
                   : hasPartialWarning
                     ? 'bg-[#fff2ea] border-[#d24a00]/30'
                     : 'bg-[#edf9ee] border-[#297a31]/30';
-                const headingStyle = allImmediateFailed
+                const headingStyle = allImmediateFailed || batchDelayed10s
                   ? 'text-[#ce0035]'
                   : hasPartialWarning
                     ? 'text-[#9c3600]'
@@ -7491,11 +8173,25 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       <>
                         <p className={`font-semibold ${headingStyle}`}>
                           {trackedBatch?.status === 'completed'
-                            ? `Completed ${trackedBatch.sentCount} of ${trackedBatch.totalCount} personalised invite(s)${trackedBatch.failedCount ? ` (${trackedBatch.failedCount} failed)` : ''}. Synced to Google Sheet and included in Reminders, Check-in & Thank-you.`
+                            ? `Completed ${trackedBatch.sentCount} of ${trackedBatch.totalCount} personalised invite(s)${trackedBatch.failedCount ? ` (${trackedBatch.failedCount} failed)` : ''}.`
                             : trackedBatch
-                              ? `Sending personalised invites in background: ${trackedBatch.processedCount} / ${trackedBatch.totalCount} processed (${trackedBatch.sentCount} sent)...`
-                              : `Queued background personalised invite batch for ${piResult.totalCount} guest(s). Saved to your Google Sheet and included in Reminders, Check-in & Thank-you.`}
+                              ? `Background batch live status — Queued: ${batchQueuedCount} · Sent: ${trackedBatch.sentCount} · Failed: ${trackedBatch.failedCount}`
+                              : `Queued background personalised invite batch for ${piResult.totalCount} guest(s).`}
                         </p>
+                        {batchDelayed10s && (
+                          <p className="text-[#ce0035] font-semibold">
+                            Background batch has not started processing within 10 seconds yet.
+                          </p>
+                        )}
+                        {trackedBatch && trackedBatch.recentFailures && trackedBatch.recentFailures.length > 0 && (
+                          <ul className="list-disc list-inside text-[#ce0035] mt-1">
+                            {trackedBatch.recentFailures.map((f, idx) => (
+                              <li key={idx}>
+                                {f.guestName}: {f.error}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
                         {trackedBatch && trackedBatch.status !== 'completed' && (
                           <div className="space-y-1.5">
                             <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
@@ -7560,7 +8256,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={piBusy || piSelectedGuests.length === 0 || !piTemplateName.trim()}
+                  disabled={piBusy}
                   className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
                 >
                   {piBusy

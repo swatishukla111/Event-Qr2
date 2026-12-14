@@ -90,15 +90,72 @@ export interface EventItem {
   yesPhrases: string[];
   noPhrases: string[];
   sheetId: string;
+  sheetName: string;
   sheetTab: string;
   sheetAutoSync: boolean;
   sheetLastSyncAt: string | null;
   sheetLastSyncIst: string;
   sheetLastError: string;
+  sheetPermissionLost: boolean;
+  sheetStatus?: EventSheetStatus;
   appsScriptUrl: string;
   bridgeToken: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface EventSheetStatus {
+  connected: boolean;
+  viaOAuth?: boolean;
+  viaAppsScript?: boolean;
+  sessionTokenActive?: boolean;
+  sheetName: string;
+  sheetId: string;
+  sheetTab: string;
+  autoSync?: boolean;
+  permissionLost: boolean;
+  pendingCount: number;
+  oldestPendingAt?: string | null;
+  lastWrittenAt: string | null;
+  lastWrittenIst: string;
+  lastError: string;
+  staleOver5Min?: boolean;
+  waitingOver5Min: boolean;
+}
+
+export interface CloudBackupStatus {
+  lastDirtyAt: string | null;
+  lastSavedAt: string | null;
+  lastSavedIst: string;
+  lastSaveError: string;
+  unsavedChangesCount: number;
+  hasUnsavedChanges: boolean;
+  staleOver5Min: boolean;
+}
+
+export interface AllowlistMember {
+  email: string;
+  role: 'owner' | 'organiser' | 'viewer';
+  addedBy?: string;
+  createdAt?: string;
+}
+
+export interface NeedsAttentionReplyItem {
+  id: number;
+  phone: string;
+  phoneLast10: string;
+  replyText: string;
+  intent: 'yes' | 'no' | '';
+  reason: 'unmatched' | 'ambiguous_live' | string;
+  matchingEvents: Array<{
+    eventId: number;
+    eventName: string;
+    guestId: number;
+    guestName: string;
+    passId: string;
+  }>;
+  receivedAt: string;
+  receivedIst: string;
 }
 
 export interface GuestItem {
@@ -214,7 +271,15 @@ export interface SendBatchItem {
   sentCount: number;
   failedCount: number;
   deferredCount: number;
+  startedBy?: string;
+  createdAt?: string;
   createdIst: string;
+  recentFailures?: Array<{
+    guestName: string;
+    phone: string;
+    error: string;
+    updatedIst: string;
+  }>;
 }
 
 export interface RejectedImportItem {
@@ -250,7 +315,7 @@ export interface WebhookStatusSummary {
 
 export interface OrganiserInfo {
   email: string;
-  role: string;
+  role: 'owner' | 'organiser' | 'viewer' | string;
   webhookUrl: string;
   publicBaseUrl: string;
   appUrlWarning: AppUrlWarning;
@@ -260,6 +325,8 @@ export interface OrganiserInfo {
   hasEvents: boolean;
   totalGuests?: number;
   isPristineDefault?: boolean;
+  missingSecrets?: string[];
+  cloudBackupStatus?: CloudBackupStatus;
   secretsConfiguredInEnv: {
     tubelight: boolean;
     passIdSecret: boolean;

@@ -4,6 +4,7 @@ import {
   generateUniquePassIdForEvent,
   isGuestDeletedTombstone,
   logActivity,
+  notifyCloudDirty,
   type EventRow,
   type GuestRow,
 } from './db.ts';
@@ -312,14 +313,13 @@ export function processBridgeSync(
     const ids = latestGuests.map((g) => g.id);
     const placeholders = ids.map(() => '?').join(',');
     db.prepare(`UPDATE guests SET needs_sheet_sync = 0 WHERE id IN (${placeholders})`).run(...ids);
+    db.prepare(`DELETE FROM sheet_write_queue WHERE event_id = ? AND guest_id IN (${placeholders})`).run(event.id, ...ids);
   }
 
-  db.prepare('UPDATE events SET sheet_last_sync_at = ?, sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
-    now,
-    '',
-    now,
-    event.id,
-  );
+  db.prepare(
+    'UPDATE events SET sheet_last_sync_at = ?, sheet_last_error = ?, sheet_permission_lost = 0, updated_at = ? WHERE id = ?',
+  ).run(now, '', now, event.id);
+  notifyCloudDirty(db);
 
   if (imported > 0 || repliesCollected > 0 || removedUntouched > 0) {
     logActivity(
@@ -525,20 +525,7 @@ function syncWithTool() {
       if (deletedSet[key]) return;
       const rowNum = (u.passId && passToRowNum[u.passId]) || keyToRowNum[key];
       if (rowNum) {
-        sh.getRange(rowNum, COL.RSVP + 1, 1, 7).setValues([[
-          u.inviteRsvp,
-          u.qrSent,
-          u.passId,
-          u.checkedIn,
-          u.checkInTime,
-          u.checkedInBy,
-          u.reminderSent
-        ]]);
-        sh.getRange(rowNum, COL.CHECKIN_WELCOME + 1, 1, 3).setValues([[
-          u.checkinWelcome || '',
-          u.thankyouSent || '',
-          u.inviteSent || ''
-        ]]);
+        writeMonotonicRowCells_(sh, rowNum, values[rowNum - 1] || [], u);
       } else {
         toAppend.push([
           u.name, u.phone, u.inviteRsvp, u.qrSent, u.passId,
@@ -554,6 +541,74 @@ function syncWithTool() {
   } finally {
     lock.releaseLock();
   }
+}
+
+function rsvpRank_(val) {
+  const s = String(val || '').trim().toLowerCase();
+  if (!s || s === 'not_invited' || s === 'not invited') return 0;
+  if (s === 'failed') return 1;
+  if (s === 'practice') return 2;
+  if (s === 'sent') return 3;
+  if (s === 'delivered') return 4;
+  if (s === 'read') return 5;
+  if (s === 'yes' || s === 'no' || s === 'y' || s === 'n') return 6;
+  return 2;
+}
+
+function sentRank_(val) {
+  const s = String(val || '').trim().toLowerCase();
+  if (!s || s === 'no' || s === 'not sent' || s === 'not_sent' || s === 'false' || s === '-') return 0;
+  if (s === 'failed') return 1;
+  if (s.indexOf('practice') === 0) return 2;
+  return 3;
+}
+
+function pickMonotonicStatus_(curVal, nextVal) {
+  const cur = String(curVal || '').trim();
+  const next = String(nextVal || '').trim();
+  if (cur === next) return curVal;
+  return sentRank_(next) >= sentRank_(cur) ? nextVal : curVal;
+}
+
+function pickMonotonicReminder_(curVal, nextVal) {
+  const cur = String(curVal || '').trim();
+  const next = String(nextVal || '').trim();
+  if (!next && cur) return curVal;
+  const wc = function (v) {
+    const m = v.match(/#\\d+/g);
+    return m ? m.length : (sentRank_(v) >= 2 ? 1 : 0);
+  };
+  return wc(next) >= wc(cur) ? nextVal : curVal;
+}
+
+function writeMonotonicRowCells_(sh, rowNum, curRow, u) {
+  const curRsvp = curRow[COL.RSVP] || '';
+  const nextRsvp = rsvpRank_(u.inviteRsvp) >= rsvpRank_(curRsvp) ? u.inviteRsvp : curRsvp;
+  const nextQr = pickMonotonicStatus_(curRow[COL.QR_SENT], u.qrSent);
+  const nextPass = String(u.passId || '').trim() || String(curRow[COL.PASS_ID] || '');
+  const curCheckedIn = curRow[COL.CHECKED_IN] === true || String(curRow[COL.CHECKED_IN] || '').toLowerCase() === 'true';
+  const nextCheckedIn = Boolean(curCheckedIn || u.checkedIn);
+  const nextCheckinTime = curCheckedIn && !u.checkedIn ? curRow[COL.CHECKIN_TIME] : (u.checkInTime || curRow[COL.CHECKIN_TIME] || '');
+  const nextCheckedInBy = curCheckedIn && !u.checkedIn ? curRow[COL.CHECKED_IN_BY] : (u.checkedInBy || curRow[COL.CHECKED_IN_BY] || '');
+  const nextReminder = pickMonotonicReminder_(curRow[COL.REMINDER_SENT], u.reminderSent);
+  const nextCw = pickMonotonicStatus_(curRow[COL.CHECKIN_WELCOME], u.checkinWelcome || '');
+  const nextTy = pickMonotonicStatus_(curRow[COL.THANKYOU_SENT], u.thankyouSent || '');
+  const nextInv = pickMonotonicStatus_(curRow[COL.INVITE_SENT], u.inviteSent || '');
+
+  sh.getRange(rowNum, COL.RSVP + 1, 1, 7).setValues([[
+    nextRsvp,
+    nextQr,
+    nextPass,
+    nextCheckedIn,
+    nextCheckinTime,
+    nextCheckedInBy,
+    nextReminder
+  ]]);
+  sh.getRange(rowNum, COL.CHECKIN_WELCOME + 1, 1, 3).setValues([[
+    nextCw,
+    nextTy,
+    nextInv
+  ]]);
 }
 
 function handleToolSyncPush_(body) {
@@ -590,20 +645,7 @@ function handleToolSyncPush_(body) {
       const uniquePhoneRow = phoneToRowNum[p10] > 0 ? phoneToRowNum[p10] : 0;
       const rowNum = (u.passId && passToRowNum[u.passId]) || keyToRowNum[key] || uniquePhoneRow;
       if (rowNum) {
-        sh.getRange(rowNum, COL.RSVP + 1, 1, 7).setValues([[
-          u.inviteRsvp,
-          u.qrSent,
-          u.passId,
-          u.checkedIn,
-          u.checkInTime,
-          u.checkedInBy,
-          u.reminderSent
-        ]]);
-        sh.getRange(rowNum, COL.CHECKIN_WELCOME + 1, 1, 3).setValues([[
-          u.checkinWelcome || '',
-          u.thankyouSent || '',
-          u.inviteSent || ''
-        ]]);
+        writeMonotonicRowCells_(sh, rowNum, values[rowNum - 1] || [], u);
         updatedCount++;
       } else {
         toAppend.push([

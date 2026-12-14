@@ -28,6 +28,7 @@ function OrganiserWorkspace() {
   const [organiser, setOrganiser] = useState<OrganiserInfo | null>(null);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [loadError, setLoadError] = useState('');
+  const [notAuthorised, setNotAuthorised] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
 
   useEffect(() => {
@@ -39,6 +40,7 @@ function OrganiserWorkspace() {
         setOrganiser(null);
         setEvents([]);
         setLoadError('');
+        setNotAuthorised(false);
         setLoadingData(false);
       }
     });
@@ -49,6 +51,7 @@ function OrganiserWorkspace() {
     if (!activeUser || !activeUser.emailVerified) {
       setOrganiser(null);
       setEvents([]);
+      setNotAuthorised(false);
       setLoadingData(false);
       return;
     }
@@ -57,10 +60,18 @@ function OrganiserWorkspace() {
     if (!silent) {
       setLoadingData(true);
       setLoadError('');
+      setNotAuthorised(false);
     }
     try {
       const meRes = await apiFetch('/api/organiser/me');
       let meData = (await meRes.json()) as OrganiserInfo & { error?: string };
+      if (meRes.status === 403) {
+        setOrganiser(null);
+        setEvents([]);
+        setNotAuthorised(true);
+        setLoadError(meData.error || 'Not authorised');
+        return;
+      }
       if (!meRes.ok) {
         throw new Error(meData.error || 'Unable to load workspace.');
       }
@@ -69,7 +80,8 @@ function OrganiserWorkspace() {
       const evData = await evRes.json();
       let loadedEvents: EventItem[] = evRes.ok ? (evData.events ?? []) : [];
 
-      const shouldCheckRestore = loadedEvents.length === 0 || Boolean(meData.isPristineDefault);
+      const isEditor = meData.role !== 'viewer';
+      const shouldCheckRestore = isEditor && (loadedEvents.length === 0 || Boolean(meData.isPristineDefault));
       if (shouldCheckRestore) {
         try {
           const restored = await restoreFromFirestoreIfNeeded(activeUser, {
@@ -95,8 +107,9 @@ function OrganiserWorkspace() {
 
       setOrganiser(meData);
       setEvents(loadedEvents);
+      setNotAuthorised(false);
 
-      if (loadedEvents.length > 0 && !silent) {
+      if (isEditor && loadedEvents.length > 0 && !silent) {
         void backupSnapshotToFirestore(activeUser).catch((backupErr) => {
           console.warn('Initial Firestore backup sync skipped:', backupErr);
         });
@@ -104,6 +117,7 @@ function OrganiserWorkspace() {
     } catch (err) {
       if (!silent) {
         setOrganiser(null);
+        setEvents([]);
         setLoadError(err instanceof Error ? err.message : 'Unable to connect to SSO Events.');
       }
     } finally {
@@ -246,6 +260,32 @@ function OrganiserWorkspace() {
           </div>
           {loadingData ? (
             <p className="text-sm text-[#4a3a68]">Loading your SSO Events workspace...</p>
+          ) : notAuthorised ? (
+            <div className="space-y-4">
+              <h1 className="text-xl font-semibold text-[#ce0035]">Not authorised</h1>
+              <p className="text-sm text-[#4a3a68] bg-[#fdeef1] p-3.5 rounded-xl">
+                {firebaseUser?.email
+                  ? `${firebaseUser.email} is not on the organiser allowlist for SSO Events. Ask the owner to add your Google account in Settings.`
+                  : 'Your Google account is not on the organiser allowlist.'}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => void handleSwitchGoogleAccount()}
+                  className="sso-primary-gradient text-white px-6 py-3 rounded-full font-ui font-semibold text-sm cursor-pointer"
+                >
+                  Switch Google account
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="px-5 py-3 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f6f7f9] text-[#2e2145] font-ui font-semibold text-sm cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sign out</span>
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="space-y-4">
               <p className="text-sm text-[#ce0035] bg-[#fdeef1] p-3.5 rounded-xl">

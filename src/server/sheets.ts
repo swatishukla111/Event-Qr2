@@ -3,6 +3,7 @@ import {
   generateUniquePassIdForEvent,
   isGuestDeletedTombstone,
   logActivity,
+  notifyCloudDirty,
   type EventRow,
   type GuestRow,
 } from './db.ts';
@@ -166,9 +167,25 @@ export function clearInMemorySheetsToken(eventId: number): void {
   }
 }
 
-async function resolveSheetTab(spreadsheetId: string, preferredTab: string, accessToken: string): Promise<string> {
+function isGoogleAuthOrPermError(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('(401)') ||
+    lower.includes('(403)') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('invalid authentication') ||
+    lower.includes('insufficient permission') ||
+    lower.includes('caller does not have permission')
+  );
+}
+
+async function resolveSheetTabAndTitle(
+  spreadsheetId: string,
+  preferredTab: string,
+  accessToken: string,
+): Promise<{ tab: string; spreadsheetTitle: string }> {
   const metaRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties.title`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties.title,properties.title`,
     {
       headers: { Authorization: `Bearer ${accessToken}` },
       signal: AbortSignal.timeout(10000),
@@ -178,7 +195,11 @@ async function resolveSheetTab(spreadsheetId: string, preferredTab: string, acce
     const errText = await metaRes.text();
     throw new Error(`Google Sheets metadata error (${metaRes.status}): ${errText.slice(0, 180)}`);
   }
-  const meta = (await metaRes.json()) as { sheets?: Array<{ properties?: { title?: string } }> };
+  const meta = (await metaRes.json()) as {
+    properties?: { title?: string };
+    sheets?: Array<{ properties?: { title?: string } }>;
+  };
+  const spreadsheetTitle = String(meta.properties?.title ?? '').trim();
   const titles = (meta.sheets ?? [])
     .map((s) => s.properties?.title)
     .filter((t): t is string => Boolean(t));
@@ -187,11 +208,11 @@ async function resolveSheetTab(spreadsheetId: string, preferredTab: string, acce
   const preferred = preferredTab.trim();
   if (preferred) {
     const exactMatch = titles.find((t) => t.trim().toLowerCase() === preferred.toLowerCase());
-    if (exactMatch) return exactMatch;
+    if (exactMatch) return { tab: exactMatch, spreadsheetTitle };
 
     if (preferred.toLowerCase() === QR_INVITE_TAB) {
       const legacy = titles.find((t) => t.trim().toLowerCase() === 'qr+invite');
-      if (legacy) return legacy;
+      if (legacy) return { tab: legacy, spreadsheetTitle };
     }
 
     // Auto-create the requested tab if it does not exist yet
@@ -210,15 +231,14 @@ async function resolveSheetTab(spreadsheetId: string, preferredTab: string, acce
       },
     );
     if (createRes.ok) {
-      return preferred;
+      return { tab: preferred, spreadsheetTitle };
     }
-    // Fallback to first existing tab if addSheet failed
-    return titles[0];
+    return { tab: titles[0], spreadsheetTitle };
   }
 
   const exactTab = titles.find((t) => t.trim().toLowerCase() === 'qr_invite');
   const legacyTab = titles.find((t) => t.trim().toLowerCase() === 'qr+invite');
-  return exactTab ?? legacyTab ?? titles[0];
+  return { tab: exactTab ?? legacyTab ?? titles[0], spreadsheetTitle };
 }
 
 function normalizeSheetBool(raw: unknown): boolean {
@@ -258,6 +278,63 @@ function extractHistoryTimestampIso(raw: string): string | null {
   return null;
 }
 
+function rsvpCellRank(raw: string): number {
+  const s = raw.trim().toLowerCase();
+  if (!s || s === 'not_invited' || s === 'not invited') return 0;
+  if (s === 'failed') return 1;
+  if (s === 'practice') return 2;
+  if (s === 'sent') return 3;
+  if (s === 'delivered') return 4;
+  if (s === 'read') return 5;
+  if (s === 'yes' || s === 'no' || s === 'y' || s === 'n' || s === 'attending' || s === 'confirmed') return 6;
+  return 2;
+}
+
+function statusTimestampRank(raw: string): number {
+  const s = raw.trim().toLowerCase();
+  if (!s || s === 'no' || s === 'not sent' || s === 'not_sent' || s === 'false' || s === '-') return 0;
+  if (s === 'failed') return 1;
+  if (s.startsWith('practice')) return 2;
+  return 3;
+}
+
+function pickMonotonicStatusCell(existingCell: string, expectedCell: string): string | null {
+  const cur = existingCell.trim();
+  const next = expectedCell.trim();
+  if (cur === next) return null;
+  const curRank = statusTimestampRank(cur);
+  const nextRank = statusTimestampRank(next);
+  if (nextRank < curRank) return null;
+  if (nextRank === curRank && curRank >= 2) {
+    const curIso = extractHistoryTimestampIso(cur);
+    const nextIso = extractHistoryTimestampIso(next);
+    if (curIso && nextIso && Date.parse(curIso) > Date.parse(nextIso)) {
+      return null;
+    }
+  }
+  return expectedCell;
+}
+
+function pickMonotonicRsvpCell(existingCell: string, expectedCell: string): string | null {
+  const cur = existingCell.trim();
+  const next = expectedCell.trim();
+  if (cur.toLowerCase() === next.toLowerCase() && cur === next) return null;
+  const curRank = rsvpCellRank(cur);
+  const nextRank = rsvpCellRank(next);
+  if (nextRank < curRank) return null;
+  return expectedCell;
+}
+
+function pickMonotonicReminderCell(existingCell: string, expectedCell: string): string | null {
+  const cur = existingCell.trim();
+  const next = expectedCell.trim();
+  if (cur === next) return null;
+  if (!next && cur) return null;
+  const waveCount = (v: string) => (v.match(/#\d+/g) ?? []).length || (statusTimestampRank(v) >= 2 ? 1 : 0);
+  if (waveCount(next) < waveCount(cur)) return null;
+  return expectedCell;
+}
+
 export async function syncGoogleSheetForEvent(
   db: Database.Database,
   event: EventRow,
@@ -275,13 +352,19 @@ export async function syncGoogleSheetForEvent(
   rejected: number;
   markedInvited: number;
   tab: string;
+  sheetName: string;
 }> {
   const sheetId = extractSpreadsheetId(event.sheet_id);
   if (!sheetId) {
     throw new Error('No Google Sheet ID is configured for this event.');
   }
 
-  const tab = await resolveSheetTab(sheetId, event.sheet_tab || QR_INVITE_TAB, accessToken);
+  const { tab, spreadsheetTitle } = await resolveSheetTabAndTitle(
+    sheetId,
+    event.sheet_tab || QR_INVITE_TAB,
+    accessToken,
+  );
+  const resolvedSheetName = spreadsheetTitle || event.sheet_name || '';
   const encodedTab = encodeURIComponent(`'${tab}'`);
 
   const valuesRes = await fetch(
@@ -656,34 +739,50 @@ export async function syncGoogleSheetForEvent(
       return idx != null ? String(rowArr[idx] ?? '').trim() : '';
     };
 
-    const anyCellDiffers =
-      getCellStr('Invite status (RSVP)') !== expectedRsvp.trim() ||
-      getCellStr('QR sent') !== expectedQrSent.trim() ||
-      getCellStr('Pass ID') !== expectedPassId.trim() ||
-      normalizeSheetBool(getCellStr('Checked in')) !== expectedCheckedIn ||
-      getCellStr('Check-in time') !== expectedCheckInTime.trim() ||
-      getCellStr('Checked in by') !== expectedCheckedInBy.trim() ||
-      getCellStr('Reminder Sent') !== expectedReminder.trim() ||
-      getCellStr('Check-in Welcome') !== expectedCheckinWelcome.trim() ||
-      getCellStr('Thank-you Sent') !== expectedThankyou.trim() ||
-      getCellStr('Invite Sent') !== expectedInviteSent.trim();
+    // Monotonic non-downgrading cell updates (never touch Remarks or other custom columns)
+    const updatesForRow: Array<[string, unknown]> = [];
 
-    if (guest.needs_sheet_sync !== 1 && !anyCellDiffers) continue;
+    const nextRsvp = pickMonotonicRsvpCell(getCellStr('Invite status (RSVP)'), expectedRsvp);
+    if (nextRsvp !== null) updatesForRow.push(['Invite status (RSVP)', nextRsvp]);
 
-    const colValues: Array<[string, unknown]> = [
-      ['Invite status (RSVP)', expectedRsvp],
-      ['QR sent', expectedQrSent],
-      ['Pass ID', expectedPassId],
-      ['Checked in', expectedCheckedIn],
-      ['Check-in time', expectedCheckInTime],
-      ['Checked in by', expectedCheckedInBy],
-      ['Reminder Sent', expectedReminder],
-      ['Check-in Welcome', expectedCheckinWelcome],
-      ['Thank-you Sent', expectedThankyou],
-      ['Invite Sent', expectedInviteSent],
-    ];
+    const nextQr = pickMonotonicStatusCell(getCellStr('QR sent'), expectedQrSent);
+    if (nextQr !== null) updatesForRow.push(['QR sent', nextQr]);
 
-    for (const [headerName, val] of colValues) {
+    const existingPassCell = getCellStr('Pass ID');
+    if (expectedPassId.trim() && existingPassCell !== expectedPassId.trim()) {
+      updatesForRow.push(['Pass ID', expectedPassId]);
+    }
+
+    const existingCheckedIn = normalizeSheetBool(getCellStr('Checked in'));
+    if (expectedCheckedIn && !existingCheckedIn) {
+      updatesForRow.push(['Checked in', true]);
+    }
+    if (expectedCheckedIn || !existingCheckedIn) {
+      const curTime = getCellStr('Check-in time');
+      if (expectedCheckInTime.trim() && curTime !== expectedCheckInTime.trim()) {
+        updatesForRow.push(['Check-in time', expectedCheckInTime]);
+      }
+      const curBy = getCellStr('Checked in by');
+      if (expectedCheckedInBy.trim() && curBy !== expectedCheckedInBy.trim()) {
+        updatesForRow.push(['Checked in by', expectedCheckedInBy]);
+      }
+    }
+
+    const nextRem = pickMonotonicReminderCell(getCellStr('Reminder Sent'), expectedReminder);
+    if (nextRem !== null) updatesForRow.push(['Reminder Sent', nextRem]);
+
+    const nextCw = pickMonotonicStatusCell(getCellStr('Check-in Welcome'), expectedCheckinWelcome);
+    if (nextCw !== null) updatesForRow.push(['Check-in Welcome', nextCw]);
+
+    const nextTy = pickMonotonicStatusCell(getCellStr('Thank-you Sent'), expectedThankyou);
+    if (nextTy !== null) updatesForRow.push(['Thank-you Sent', nextTy]);
+
+    const nextInv = pickMonotonicStatusCell(getCellStr('Invite Sent'), expectedInviteSent);
+    if (nextInv !== null) updatesForRow.push(['Invite Sent', nextInv]);
+
+    if (updatesForRow.length === 0) continue;
+
+    for (const [headerName, val] of updatesForRow) {
       const colIdx = mirrorColMap.get(headerName);
       if (colIdx == null) continue;
       const a1 = `${colIndexToA1(colIdx)}${sheetRowNum}`;
@@ -782,9 +881,17 @@ export async function syncGoogleSheetForEvent(
   }
 
   db.prepare('UPDATE guests SET needs_sheet_sync = 0 WHERE event_id = ?').run(event.id);
+  db.prepare('DELETE FROM sheet_write_queue WHERE event_id = ?').run(event.id);
   db.prepare(
-    'UPDATE events SET sheet_tab = ?, sheet_last_sync_at = ?, sheet_last_error = ?, updated_at = ? WHERE id = ?',
-  ).run(tab, now, '', now, event.id);
+    `UPDATE events
+     SET sheet_tab = ?,
+         sheet_name = CASE WHEN ? != '' THEN ? ELSE sheet_name END,
+         sheet_last_sync_at = ?,
+         sheet_last_error = '',
+         sheet_permission_lost = 0,
+         updated_at = ?
+     WHERE id = ?`,
+  ).run(tab, resolvedSheetName, resolvedSheetName, now, now, event.id);
 
   if (imported > 0 || mirrored > 0 || removedUntouched > 0 || appendedToSheet > 0 || markedInvited > 0) {
     logActivity(
@@ -794,6 +901,8 @@ export async function syncGoogleSheetForEvent(
       'sheets_sync',
       `Synced "${tab}": ${imported} imported, ${mirrored} updated, ${appendedToSheet} added to sheet, ${removedUntouched} untouched removed, ${skippedDeleted} deleted skipped${markedInvited > 0 ? `, ${markedInvited} marked already invited (history only)` : ''}.`,
     );
+  } else {
+    notifyCloudDirty(db);
   }
 
   return {
@@ -806,30 +915,38 @@ export async function syncGoogleSheetForEvent(
     rejected,
     markedInvited,
     tab,
+    sheetName: resolvedSheetName,
   };
 }
 
-/**
- * Directly pushes dirty guest rows to a configured Apps Script Web App URL
- * so updates appear in Google Sheets without waiting for a 1-minute script trigger.
- */
-export async function pushUpdatesToAppsScript(
+export async function pushUpdatesToAppsScriptDetailed(
   db: Database.Database,
   event: EventRow,
   options?: { pushAll?: boolean },
-): Promise<number> {
+): Promise<{ ok: boolean; count: number; error?: string; guestIds: number[] }> {
   const url = (event.apps_script_url ?? '').trim();
   const token = (event.bridge_token ?? '').trim();
-  if (!url || !token) return 0;
+  if (!url || !token) {
+    return { ok: false, count: 0, error: 'Apps Script Web App URL is not configured.', guestIds: [] };
+  }
 
   const dirty = (
     options?.pushAll
       ? db.prepare('SELECT * FROM guests WHERE event_id = ? AND sheet_excluded = 0 ORDER BY id ASC LIMIT 2000').all(event.id)
       : db
-          .prepare('SELECT * FROM guests WHERE event_id = ? AND sheet_excluded = 0 AND needs_sheet_sync = 1 ORDER BY id ASC LIMIT 250')
+          .prepare(
+            `SELECT DISTINCT g.*
+             FROM guests g
+             LEFT JOIN sheet_write_queue q ON q.event_id = g.event_id AND q.guest_id = g.id
+             WHERE g.event_id = ?
+               AND g.sheet_excluded = 0
+               AND (g.needs_sheet_sync = 1 OR q.id IS NOT NULL)
+             ORDER BY g.id ASC
+             LIMIT 250`,
+          )
           .all(event.id)
   ) as GuestRow[];
-  if (dirty.length === 0) return 0;
+  if (dirty.length === 0) return { ok: true, count: 0, guestIds: [] };
 
   const updates = dirty.map((g) => ({
     passId: g.pass_id,
@@ -847,54 +964,393 @@ export async function pushUpdatesToAppsScript(
     inviteSent: formatInviteSentCell(g),
   }));
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      action: 'sync_updates',
-      bridgeToken: token,
-      eventSlug: event.slug,
-      updates,
-    }),
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!res.ok) return 0;
-  const text = await res.text();
-  // Apps Script returns JSON { ok: true } when our handler succeeded
   try {
-    const parsed = JSON.parse(text) as { ok?: boolean };
-    if (!parsed.ok) return 0;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'sync_updates',
+        bridgeToken: token,
+        eventSlug: event.slug,
+        updates,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      return {
+        ok: false,
+        count: 0,
+        error: `Apps Script HTTP ${res.status}: ${text.slice(0, 160)}`,
+        guestIds: dirty.map((g) => g.id),
+      };
+    }
+    let parsed: { ok?: boolean; error?: string } = {};
+    try {
+      parsed = JSON.parse(text) as { ok?: boolean; error?: string };
+    } catch {
+      return { ok: false, count: 0, error: 'Apps Script returned invalid JSON response.', guestIds: dirty.map((g) => g.id) };
+    }
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        count: 0,
+        error: parsed.error || 'Apps Script rejected update push.',
+        guestIds: dirty.map((g) => g.id),
+      };
+    }
+
+    const now = nowUtcIso();
+    const ids = dirty.map((g) => g.id);
+    const placeholders = ids.map(() => '?').join(',');
+    db.prepare(`UPDATE guests SET needs_sheet_sync = 0 WHERE id IN (${placeholders})`).run(...ids);
+    db.prepare(`DELETE FROM sheet_write_queue WHERE event_id = ? AND guest_id IN (${placeholders})`).run(
+      event.id,
+      ...ids,
+    );
+    db.prepare(
+      'UPDATE events SET sheet_last_sync_at = ?, sheet_last_error = ?, sheet_permission_lost = 0, updated_at = ? WHERE id = ?',
+    ).run(now, '', now, event.id);
+    notifyCloudDirty(db);
+    return { ok: true, count: dirty.length, guestIds: ids };
+  } catch (err) {
+    return {
+      ok: false,
+      count: 0,
+      error: err instanceof Error ? err.message : 'Network error reaching Google Apps Script',
+      guestIds: dirty.map((g) => g.id),
+    };
+  }
+}
+
+/**
+ * Directly pushes dirty guest rows to a configured Apps Script Web App URL
+ * so updates appear in Google Sheets without waiting for a 1-minute script trigger.
+ */
+export async function pushUpdatesToAppsScript(
+  db: Database.Database,
+  event: EventRow,
+  options?: { pushAll?: boolean },
+): Promise<number> {
+  const res = await pushUpdatesToAppsScriptDetailed(db, event, options);
+  return res.ok ? res.count : 0;
+}
+
+export function enqueueSheetWrite(
+  db: Database.Database,
+  eventId: number,
+  guestId: number | null,
+  reason = 'update',
+): void {
+  const now = nowUtcIso();
+  try {
+    const ev = db
+      .prepare('SELECT id, sheet_id, apps_script_url FROM events WHERE id = ?')
+      .get(eventId) as { id: number; sheet_id: string; apps_script_url: string } | undefined;
+    if (!ev) return;
+
+    if (guestId != null) {
+      db.prepare('UPDATE guests SET needs_sheet_sync = 1 WHERE id = ? AND event_id = ?').run(guestId, eventId);
+    }
+
+    // Queue write if the event has a sheet configured (or already has queue entries)
+    if (ev.sheet_id.trim() || ev.apps_script_url.trim()) {
+      if (guestId != null) {
+        db.prepare(
+          `INSERT INTO sheet_write_queue (event_id, guest_id, reason, attempts, last_error, next_retry_at, created_at, updated_at)
+           VALUES (?, ?, ?, 0, '', NULL, ?, ?)
+           ON CONFLICT(event_id, guest_id) DO UPDATE SET
+             reason = excluded.reason,
+             next_retry_at = NULL,
+             updated_at = excluded.updated_at`,
+        ).run(eventId, guestId, reason, now, now);
+      }
+      notifyCloudDirty(db);
+    }
   } catch {
-    return 0;
+    // Non-fatal if DB closed during shutdown
+  }
+}
+
+export function enqueueAllGuestsForSheet(
+  db: Database.Database,
+  eventId: number,
+  reason = 'manual_write_all',
+): number {
+  const now = nowUtcIso();
+  const guests = db
+    .prepare('SELECT id FROM guests WHERE event_id = ? AND sheet_excluded = 0')
+    .all(eventId) as Array<{ id: number }>;
+
+  const tx = db.transaction(() => {
+    db.prepare('UPDATE guests SET needs_sheet_sync = 1 WHERE event_id = ? AND sheet_excluded = 0').run(eventId);
+    const stmt = db.prepare(
+      `INSERT INTO sheet_write_queue (event_id, guest_id, reason, attempts, last_error, next_retry_at, created_at, updated_at)
+       VALUES (?, ?, ?, 0, '', NULL, ?, ?)
+       ON CONFLICT(event_id, guest_id) DO UPDATE SET
+         reason = excluded.reason,
+         next_retry_at = NULL,
+         updated_at = excluded.updated_at`,
+    );
+    for (const g of guests) {
+      stmt.run(eventId, g.id, reason, now, now);
+    }
+  });
+  tx();
+  notifyCloudDirty(db);
+  return guests.length;
+}
+
+export interface EventSheetStatus {
+  connected: boolean;
+  viaOAuth: boolean;
+  viaAppsScript: boolean;
+  sessionTokenActive: boolean;
+  sheetId: string;
+  sheetTab: string;
+  sheetName: string;
+  autoSync: boolean;
+  lastWrittenAt: string | null;
+  lastWrittenIst: string;
+  pendingCount: number;
+  oldestPendingAt: string | null;
+  permissionLost: boolean;
+  lastError: string;
+  staleOver5Min: boolean;
+  waitingOver5Min: boolean;
+}
+
+export function getEventSheetStatus(db: Database.Database, event: EventRow): EventSheetStatus {
+  const viaOAuth = Boolean(event.sheet_id.trim());
+  const viaAppsScript = Boolean(event.apps_script_url.trim());
+  const connected = viaOAuth || viaAppsScript;
+  const sessionTokenActive = Boolean(getInMemorySheetsToken(event.id));
+
+  const qRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt, MIN(created_at) AS oldest
+       FROM sheet_write_queue
+       WHERE event_id = ?`,
+    )
+    .get(event.id) as { cnt: number; oldest: string | null };
+
+  const dirtyRow = connected
+    ? (db
+        .prepare('SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ? AND sheet_excluded = 0 AND needs_sheet_sync = 1')
+        .get(event.id) as { cnt: number })
+    : { cnt: 0 };
+
+  const pendingCount = connected ? Math.max(qRow.cnt, dirtyRow.cnt) : 0;
+  const oldestPendingAt = qRow.oldest;
+  let staleOver5Min = false;
+  if (connected && pendingCount > 0 && oldestPendingAt) {
+    const ms = Date.parse(oldestPendingAt);
+    if (!Number.isNaN(ms) && Date.now() - ms > 5 * 60 * 1000) {
+      staleOver5Min = true;
+    }
   }
 
-  const ids = dirty.map((g) => g.id);
-  const placeholders = ids.map(() => '?').join(',');
-  db.prepare(`UPDATE guests SET needs_sheet_sync = 0 WHERE id IN (${placeholders})`).run(...ids);
-  db.prepare('UPDATE events SET sheet_last_sync_at = ?, sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
-    nowUtcIso(),
-    '',
-    nowUtcIso(),
-    event.id,
-  );
-  return dirty.length;
+  return {
+    connected,
+    viaOAuth,
+    viaAppsScript,
+    sessionTokenActive,
+    sheetId: event.sheet_id,
+    sheetTab: event.sheet_tab,
+    sheetName: event.sheet_name || (viaOAuth ? `Sheet ${event.sheet_id.slice(0, 8)}...` : viaAppsScript ? 'Apps Script Bridge' : ''),
+    autoSync: event.sheet_auto_sync === 1,
+    lastWrittenAt: event.sheet_last_sync_at,
+    lastWrittenIst: formatIst(event.sheet_last_sync_at),
+    pendingCount,
+    oldestPendingAt,
+    permissionLost: event.sheet_permission_lost === 1,
+    lastError: event.sheet_last_error,
+    staleOver5Min,
+    waitingOver5Min: staleOver5Min,
+  };
+}
+
+export async function processSheetWriteQueueForEvent(
+  db: Database.Database,
+  event: EventRow,
+  passIdSecret: string,
+  options?: { forceRetry?: boolean; actor?: string },
+): Promise<{ ok: boolean; written: number; pending: number; error?: string }> {
+  const now = nowUtcIso();
+  const dueClause = options?.forceRetry ? '' : 'AND (next_retry_at IS NULL OR next_retry_at <= ?)';
+  const dueArgs: unknown[] = options?.forceRetry ? [event.id] : [event.id, now];
+
+  const queueCountRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM sheet_write_queue WHERE event_id = ? ${dueClause}`)
+    .get(...dueArgs) as { cnt: number };
+
+  const dirtyCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ? AND sheet_excluded = 0 AND needs_sheet_sync = 1')
+    .get(event.id) as { cnt: number };
+
+  if (queueCountRow.cnt === 0 && dirtyCountRow.cnt === 0) {
+    return { ok: true, written: 0, pending: 0 };
+  }
+
+  const totalPending = Math.max(queueCountRow.cnt, dirtyCountRow.cnt);
+  const token = getInMemorySheetsToken(event.id);
+  const appsUrl = event.apps_script_url.trim();
+
+  if (token && event.sheet_id.trim() && passIdSecret) {
+    try {
+      const res = await syncGoogleSheetForEvent(db, event, token, passIdSecret, options?.actor || 'sheet-queue');
+      return { ok: true, written: res.mirrored + res.appendedToSheet, pending: 0 };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Sheets write failed';
+      const permLost = isGoogleAuthOrPermError(msg) ? 1 : 0;
+      const backoffRow = db
+        .prepare('SELECT MAX(attempts) AS max_att FROM sheet_write_queue WHERE event_id = ?')
+        .get(event.id) as { max_att: number | null };
+      const nextAttempt = (backoffRow?.max_att ?? 0) + 1;
+      const backoffMs = Math.min(300_000, 15_000 * Math.pow(2, Math.min(nextAttempt - 1, 4)));
+      const nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
+
+      db.prepare(
+        `UPDATE sheet_write_queue
+         SET attempts = attempts + 1,
+             last_error = ?,
+             next_retry_at = ?,
+             updated_at = ?
+         WHERE event_id = ?`,
+      ).run(msg.slice(0, 300), nextRetryAt, now, event.id);
+
+      db.prepare(
+        `UPDATE events
+         SET sheet_last_error = ?,
+             sheet_permission_lost = CASE WHEN ? = 1 THEN 1 ELSE sheet_permission_lost END,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(msg.slice(0, 300), permLost, now, event.id);
+
+      if (permLost) {
+        clearInMemorySheetsToken(event.id);
+      }
+      notifyCloudDirty(db);
+      return { ok: false, written: 0, pending: totalPending, error: msg };
+    }
+  }
+
+  if (appsUrl && event.bridge_token.trim()) {
+    const pushRes = await pushUpdatesToAppsScriptDetailed(db, event);
+    if (pushRes.ok) {
+      const remaining = (
+        db.prepare('SELECT COUNT(*) AS cnt FROM sheet_write_queue WHERE event_id = ?').get(event.id) as { cnt: number }
+      ).cnt;
+      return { ok: true, written: pushRes.count, pending: remaining };
+    }
+    const errMsg = pushRes.error || 'Apps Script write failed';
+    const backoffRow = db
+      .prepare('SELECT MAX(attempts) AS max_att FROM sheet_write_queue WHERE event_id = ?')
+      .get(event.id) as { max_att: number | null };
+    const nextAttempt = (backoffRow?.max_att ?? 0) + 1;
+    const backoffMs = Math.min(300_000, 15_000 * Math.pow(2, Math.min(nextAttempt - 1, 4)));
+    const nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
+
+    db.prepare(
+      `UPDATE sheet_write_queue
+       SET attempts = attempts + 1,
+           last_error = ?,
+           next_retry_at = ?,
+           updated_at = ?
+       WHERE event_id = ?`,
+    ).run(errMsg.slice(0, 300), nextRetryAt, now, event.id);
+    db.prepare('UPDATE events SET sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
+      errMsg.slice(0, 300),
+      now,
+      event.id,
+    );
+    notifyCloudDirty(db);
+    return { ok: false, written: 0, pending: totalPending, error: errMsg };
+  }
+
+  // Sheet is connected in DB (e.g. sheet_id saved across restart) but neither browser OAuth token nor Apps Script URL is active yet.
+  // Keep everything safely in queue until a sheet write channel becomes reachable!
+  if (event.sheet_id.trim()) {
+    const waitingMsg =
+      'Google Sheet authorization needed in browser (or configure Apps Script URL) to flush queued changes.';
+    db.prepare(
+      `UPDATE sheet_write_queue
+       SET last_error = ?,
+           updated_at = ?
+       WHERE event_id = ?`,
+    ).run(waitingMsg, now, event.id);
+    return { ok: false, written: 0, pending: totalPending, error: waitingMsg };
+  }
+
+  return { ok: false, written: 0, pending: totalPending, error: 'No Google Sheet connected.' };
+}
+
+export async function processAllSheetWriteQueues(
+  db: Database.Database,
+  passIdSecret: string,
+): Promise<void> {
+  const eventsWithPending = db
+    .prepare(
+      `SELECT DISTINCT e.*
+       FROM events e
+       WHERE (e.sheet_id != '' OR e.apps_script_url != '')
+         AND (
+           EXISTS (SELECT 1 FROM sheet_write_queue q WHERE q.event_id = e.id)
+           OR EXISTS (SELECT 1 FROM guests g WHERE g.event_id = e.id AND g.sheet_excluded = 0 AND g.needs_sheet_sync = 1)
+         )`,
+    )
+    .all() as EventRow[];
+
+  for (const ev of eventsWithPending) {
+    await processSheetWriteQueueForEvent(db, ev, passIdSecret).catch(() => {});
+  }
+}
+
+export async function reconcileSheetsAfterStartup(
+  db: Database.Database,
+  passIdSecret: string,
+): Promise<void> {
+  const connectedEvents = db
+    .prepare("SELECT * FROM events WHERE sheet_id != '' OR apps_script_url != ''")
+    .all() as EventRow[];
+  const now = nowUtcIso();
+
+  for (const ev of connectedEvents) {
+    const dirtyGuests = db
+      .prepare('SELECT id FROM guests WHERE event_id = ? AND sheet_excluded = 0 AND needs_sheet_sync = 1')
+      .all(ev.id) as Array<{ id: number }>;
+    for (const g of dirtyGuests) {
+      db.prepare(
+        `INSERT INTO sheet_write_queue (event_id, guest_id, reason, attempts, last_error, next_retry_at, created_at, updated_at)
+         VALUES (?, ?, 'startup_reconcile', 0, '', NULL, ?, ?)
+         ON CONFLICT(event_id, guest_id) DO NOTHING`,
+      ).run(ev.id, g.id, now, now);
+    }
+  }
+  await processAllSheetWriteQueues(db, passIdSecret);
 }
 
 let registeredPassIdSecret = '';
 const immediateSyncTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
 /**
- * Debounced trigger (900ms) so sending QR passes, invites, reminders, or checking in guests
- * immediately reflects in Google Sheets (via active OAuth token and/or Apps Script Web App).
+ * Debounced trigger (600ms) so sending QR passes, invites, reminders, or checking in guests
+ * immediately reflects in Google Sheets (via active OAuth token and/or Apps Script Web App),
+ * while persistently queueing changes if Google cannot be reached.
  */
 export function scheduleImmediateSheetSync(
   db: Database.Database,
   eventId: number,
   passIdSecret?: string,
+  guestId?: number | null,
+  reason = 'update',
 ): void {
+  if (guestId !== undefined) {
+    enqueueSheetWrite(db, eventId, guestId, reason);
+  }
+
   const effectiveSecret = passIdSecret || registeredPassIdSecret;
   if (!effectiveSecret && !getInMemorySheetsToken(eventId)) {
-    // Still allow Apps Script push if configured even without registeredPassIdSecret
     const ev = db.prepare('SELECT apps_script_url FROM events WHERE id = ?').get(eventId) as
       | { apps_script_url: string }
       | undefined;
@@ -909,26 +1365,11 @@ export function scheduleImmediateSheetSync(
     try {
       const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
       if (!ev) return;
-
-      const token = getInMemorySheetsToken(eventId);
-      if (token && ev.sheet_id.trim() && effectiveSecret) {
-        try {
-          await syncGoogleSheetForEvent(db, ev, token, effectiveSecret, 'auto-sync');
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Google Sheets sync failed';
-          db.prepare('UPDATE events SET sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
-            msg.slice(0, 300),
-            nowUtcIso(),
-            ev.id,
-          );
-        }
-      } else if (ev.apps_script_url.trim()) {
-        await pushUpdatesToAppsScript(db, ev).catch(() => 0);
-      }
+      await processSheetWriteQueueForEvent(db, ev, effectiveSecret, { forceRetry: true, actor: 'auto-sync' });
     } catch {
-      // Non-fatal background sync
+      // Non-fatal background sync (items remain safely queued)
     }
-  }, 900);
+  }, 600);
 
   if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
     (timer as unknown as { unref: () => void }).unref();
@@ -938,40 +1379,50 @@ export function scheduleImmediateSheetSync(
 
 let sheetsTimerStarted = false;
 let sheetsBusy = false;
+let sheetPollTick = 0;
 
 export function startSheetsBackgroundPoller(db: Database.Database, passIdSecret: string): void {
   registeredPassIdSecret = passIdSecret;
   if (sheetsTimerStarted) return;
   sheetsTimerStarted = true;
 
-  // Regular sync about every half minute (30s)
+  // Flush queued writes every 10s (well within 1 minute) + run full auto-sync every 30s
   setInterval(async () => {
     if (sheetsBusy) return;
     sheetsBusy = true;
+    sheetPollTick++;
     try {
-      const autoEvents = db
-        .prepare("SELECT * FROM events WHERE sheet_auto_sync = 1 AND (sheet_id != '' OR apps_script_url != '')")
-        .all() as EventRow[];
+      await processAllSheetWriteQueues(db, passIdSecret);
 
-      for (const ev of autoEvents) {
-        const token = getInMemorySheetsToken(ev.id);
-        if (token && ev.sheet_id.trim()) {
-          try {
-            await syncGoogleSheetForEvent(db, ev, token, passIdSecret, 'sheets-mirror');
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Google Sheets sync paused';
-            db.prepare('UPDATE events SET sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
-              msg.slice(0, 300),
-              nowUtcIso(),
-              ev.id,
-            );
+      if (sheetPollTick % 3 === 0) {
+        const autoEvents = db
+          .prepare("SELECT * FROM events WHERE sheet_auto_sync = 1 AND (sheet_id != '' OR apps_script_url != '')")
+          .all() as EventRow[];
+
+        for (const ev of autoEvents) {
+          const token = getInMemorySheetsToken(ev.id);
+          if (token && ev.sheet_id.trim()) {
+            try {
+              await syncGoogleSheetForEvent(db, ev, token, passIdSecret, 'sheets-mirror');
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'Google Sheets sync paused';
+              const permLost = isGoogleAuthOrPermError(msg) ? 1 : 0;
+              db.prepare(
+                `UPDATE events
+                 SET sheet_last_error = ?,
+                     sheet_permission_lost = CASE WHEN ? = 1 THEN 1 ELSE sheet_permission_lost END,
+                     updated_at = ?
+                 WHERE id = ?`,
+              ).run(msg.slice(0, 300), permLost, nowUtcIso(), ev.id);
+              if (permLost) clearInMemorySheetsToken(ev.id);
+            }
+          } else if (ev.apps_script_url.trim()) {
+            await pushUpdatesToAppsScriptDetailed(db, ev).catch(() => {});
           }
-        } else if (ev.apps_script_url.trim()) {
-          await pushUpdatesToAppsScript(db, ev).catch(() => 0);
         }
       }
     } finally {
       sheetsBusy = false;
     }
-  }, 30_000);
+  }, 10_000);
 }

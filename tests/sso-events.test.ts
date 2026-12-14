@@ -17,6 +17,13 @@ import {
   signCheckinNote,
 } from '../src/server/bridgeScript.ts';
 import {
+  attachCloudBackupAdapter,
+  flushCloudBackup,
+  restoreCloudOnStartup,
+  type CloudBackupAdapter,
+  type CloudBackupPayload,
+} from '../src/server/cloudBackup.ts';
+import {
   DEFAULT_SCANNER_PIN,
   claimCheckinMsgForGuest,
   claimPassForYes,
@@ -24,6 +31,7 @@ import {
   ensureDefaultEvent,
   generateUniquePassIdForEvent,
   getDefaultEventPayload,
+  getEnvSecretStrict,
   isGuestDeletedTombstone,
   performAtomicCheckIn,
   rememberDeletedGuest,
@@ -45,8 +53,10 @@ import {
 } from '../src/server/domain.ts';
 import { renderPassPngBuffer } from '../src/server/passRenderer.ts';
 import {
+  enqueueSheetWrite,
   extractSpreadsheetId,
   formatInviteSentCell,
+  processSheetWriteQueueForEvent,
   pushUpdatesToAppsScript,
   syncGoogleSheetForEvent,
 } from '../src/server/sheets.ts';
@@ -3505,3 +3515,495 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
     }
   });
 });
+
+describe('Production hardening: allowlist RBAC, cloud restart restore, multi-live QR arbitration, sheet write queue', () => {
+  it('enforces server-side allowlist, owner role management, viewer read-only restrictions, and actor tracking', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+
+    const tokenUsers: Record<string, { uid: string; email: string; email_verified: boolean }> = {
+      'tok-owner': { uid: 'u-owner', email: 'owner@ssohospitals.org', email_verified: true },
+      'tok-org': { uid: 'u-org', email: 'organiser@ssohospitals.org', email_verified: true },
+      'tok-viewer': { uid: 'u-viewer', email: 'viewer@ssohospitals.org', email_verified: true },
+      'tok-stranger': { uid: 'u-stranger', email: 'stranger@gmail.com', email_verified: true },
+    };
+
+    registerAppRoutes(app, db, {
+      passIdSecret: 'test-rbac-secret',
+      webhookToken: 'test-rbac-webhook',
+      requireFirebaseAuth: true,
+      enforceAllowlist: true,
+      verifyIdTokenOverride: async (tok) => {
+        const found = tokenUsers[tok];
+        if (!found) throw new Error('Invalid token');
+        return found;
+      },
+    });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, rsvp, pass_status, pass_at, checked_in_at, checked_in_by, created_at, updated_at)
+         VALUES (?, 'Dr. Shared Guest', '919820111222', '9820111222', 'SSO1112shared', 'sent', 'yes', 'sent', ?, ?, 'Gate 1', ?, ?)`,
+      ).run(evId, now, now, now, now);
+      const guestRow = db.prepare('SELECT id FROM guests WHERE pass_id = ?').get('SSO1112shared') as { id: number };
+
+      // 1. Unauthenticated request -> 401
+      const noAuthRes = await fetch(`${apiBase}/api/organiser/me`);
+      expect(noAuthRes.status).toBe(401);
+
+      // 2. First verified Google account bootstraps as owner
+      const ownerMeRes = await fetch(`${apiBase}/api/organiser/me`, {
+        headers: { Authorization: 'Bearer tok-owner' },
+      });
+      expect(ownerMeRes.status).toBe(200);
+      const ownerMe = (await ownerMeRes.json()) as { email: string; role: string };
+      expect(ownerMe.email).toBe('owner@ssohospitals.org');
+      expect(ownerMe.role).toBe('owner');
+
+      // 3. Stranger not on allowlist -> 403 Not authorised across all /api/organiser routes and returns no data
+      for (const route of ['/api/organiser/me', '/api/organiser/events', `/api/organiser/events/${evId}/guests`]) {
+        const res = await fetch(`${apiBase}${route}`, {
+          headers: { Authorization: 'Bearer tok-stranger' },
+        });
+        expect(res.status).toBe(403);
+        const body = (await res.json()) as { error: string; events?: unknown; guests?: unknown };
+        expect(body.error).toBe('Not authorised');
+        expect(body.events).toBeUndefined();
+        expect(body.guests).toBeUndefined();
+      }
+
+      // 4. Owner adds an organiser and a viewer
+      const addOrgRes = await fetch(`${apiBase}/api/organiser/allowlist`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-owner' },
+        body: JSON.stringify({ email: 'organiser@ssohospitals.org', role: 'organiser' }),
+      });
+      expect(addOrgRes.status).toBe(201);
+
+      const addViewerRes = await fetch(`${apiBase}/api/organiser/allowlist`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-owner' },
+        body: JSON.stringify({ email: 'viewer@ssohospitals.org', role: 'viewer' }),
+      });
+      expect(addViewerRes.status).toBe(201);
+
+      // 5. Viewer sees identical events & guest list (Invite, Yes/No, QR sent, Checked in)
+      const ownerGuestsRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests`, {
+        headers: { Authorization: 'Bearer tok-owner' },
+      });
+      const viewerGuestsRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests`, {
+        headers: { Authorization: 'Bearer tok-viewer' },
+      });
+      expect(viewerGuestsRes.status).toBe(200);
+      const ownerGuests = (await ownerGuestsRes.json()) as { guests: Array<Record<string, unknown>> };
+      const viewerGuests = (await viewerGuestsRes.json()) as { guests: Array<Record<string, unknown>> };
+      expect(viewerGuests.guests).toHaveLength(1);
+      expect(viewerGuests.guests[0].inviteStatus).toBe(ownerGuests.guests[0].inviteStatus);
+      expect(viewerGuests.guests[0].rsvp).toBe(ownerGuests.guests[0].rsvp);
+      expect(viewerGuests.guests[0].passStatus).toBe(ownerGuests.guests[0].passStatus);
+      expect(viewerGuests.guests[0].passIst).toBe(ownerGuests.guests[0].passIst);
+      expect(viewerGuests.guests[0].checkedInAt).toBe(ownerGuests.guests[0].checkedInAt);
+
+      // 6. Server refuses ALL Send, Edit, Import, Delete, and Allowlist actions for Viewer (403)
+      const viewerForbiddenCalls: Array<{ path: string; method: string; body?: unknown }> = [
+        { path: `/api/organiser/events/${evId}`, method: 'PATCH', body: { name: 'Hacked' } },
+        { path: `/api/organiser/events/${evId}/guests`, method: 'POST', body: { name: 'V', phone: '9820111999' } },
+        { path: `/api/organiser/events/${evId}/guests/${guestRow.id}`, method: 'PATCH', body: { name: 'Edited' } },
+        { path: `/api/organiser/events/${evId}/guests/${guestRow.id}`, method: 'DELETE' },
+        { path: `/api/organiser/events/${evId}/guests/commit-import`, method: 'POST', body: { rows: [] } },
+        { path: `/api/organiser/events/${evId}/batches`, method: 'POST', body: { kind: 'invite', scope: 'pending' } },
+        {
+          path: `/api/organiser/events/${evId}/send-personalised-invite`,
+          method: 'POST',
+          body: { guestIds: [guestRow.id], templateName: 'vip_tpl' },
+        },
+        { path: '/api/organiser/allowlist', method: 'POST', body: { email: 'evil@gmail.com', role: 'owner' } },
+      ];
+      for (const call of viewerForbiddenCalls) {
+        const res = await fetch(`${apiBase}${call.path}`, {
+          method: call.method,
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-viewer' },
+          body: call.body ? JSON.stringify(call.body) : undefined,
+        });
+        expect(res.status).toBe(403);
+      }
+
+      // 7. Organiser CAN edit/send, cannot manage allowlist (owner-only), and Activity log + batch track actor email
+      const orgAllowRes = await fetch(`${apiBase}/api/organiser/allowlist`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-org' },
+        body: JSON.stringify({ email: 'another@ssohospitals.org', role: 'viewer' }),
+      });
+      expect(orgAllowRes.status).toBe(403);
+
+      const addByOrgRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-org' },
+        body: JSON.stringify({ name: 'Dr. Created By Org', phone: '9820111333' }),
+      });
+      expect(addByOrgRes.status).toBe(201);
+
+      const sendPersByOrg = await fetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-org' },
+        body: JSON.stringify({
+          guestIds: [guestRow.id],
+          templateName: 'vip_invite',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name',
+          headerMode: 'invite_image',
+        }),
+      });
+      expect(sendPersByOrg.status).toBe(200);
+
+      const actRows = db
+        .prepare("SELECT action, actor FROM activity_logs WHERE actor = 'organiser@ssohospitals.org'")
+        .all() as Array<{ action: string; actor: string }>;
+      expect(actRows.some((r) => r.action === 'guest_added')).toBe(true);
+      expect(actRows.some((r) => r.action === 'personalised_invite_sent')).toBe(true);
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('refuses silently creating PASS_ID_SECRET / WEBHOOK_TOKEN and restores full state on server restart', async () => {
+    delete process.env['TEST_MISSING_ENV_SECRET_XYZ'];
+    expect(getEnvSecretStrict('TEST_MISSING_ENV_SECRET_XYZ')).toBe('');
+
+    // Verify missing secrets surface via /api/health and fail guest Pass ID creation cleanly with 503
+    const brokenDb = createDatabase(':memory:');
+    const brokenApp = express();
+    brokenApp.use(express.json());
+    registerAppRoutes(brokenApp, brokenDb, { passIdSecret: '', webhookToken: '' });
+    const brokenServer = http.createServer(brokenApp);
+    await new Promise<void>((resolve) => brokenServer.listen(0, '127.0.0.1', resolve));
+    const brokenPort = (brokenServer.address() as { port: number }).port;
+    try {
+      const evId = seedTestEvent(brokenDb, 'live');
+      const healthRes = await fetch(`http://127.0.0.1:${brokenPort}/api/health`);
+      const healthJson = (await healthRes.json()) as { ok: boolean; missingSecrets: string[] };
+      expect(healthJson.ok).toBe(false);
+      expect(healthJson.missingSecrets).toEqual(['PASS_ID_SECRET', 'WEBHOOK_TOKEN']);
+
+      const addFailRes = await fetch(`http://127.0.0.1:${brokenPort}/api/organiser/events/${evId}/guests`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Dr. No Secret', phone: '9820444555' }),
+      });
+      expect(addFailRes.status).toBe(503);
+    } finally {
+      brokenDb.close();
+      await new Promise<void>((resolve) => brokenServer.close(() => resolve()));
+    }
+
+    // Full server restart restore via CloudBackupAdapter
+    let persistedSnapshot: CloudBackupPayload | null = null;
+    const adapter: CloudBackupAdapter = {
+      saveSnapshot: async (snap) => {
+        persistedSnapshot = JSON.parse(JSON.stringify(snap)) as CloudBackupPayload;
+      },
+      loadSnapshot: async () => (persistedSnapshot ? (JSON.parse(JSON.stringify(persistedSnapshot)) as CloudBackupPayload) : null),
+    };
+
+    const db1 = createDatabase(':memory:');
+    attachCloudBackupAdapter(db1, adapter, { debounceMs: 10 });
+    const evId = seedTestEvent(db1, 'live');
+    const now = new Date().toISOString();
+    db1
+      .prepare(
+        `UPDATE events
+         SET sheet_id = 'sheet-persist-1', sheet_tab = 'Guests', sheet_name = 'Launch Guest Sheet', bridge_token = 'bridge-fixed-tok', sheet_auto_sync = 1
+         WHERE id = ?`,
+      )
+      .run(evId);
+    const guestId = Number(
+      db1
+        .prepare(
+          `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, rsvp, pass_status, checked_in_at, checked_in_by, created_at, updated_at)
+           VALUES (?, 'Dr. Restart Survivor', '919820999111', '9820999111', 'SSO9991keep', 'sent', 'yes', 'sent', ?, 'Main Desk', ?, ?)`,
+        )
+        .run(evId, now, now, now).lastInsertRowid,
+    );
+    db1
+      .prepare('INSERT INTO allowlist (email, role, added_by, created_at) VALUES (?, ?, ?, ?)')
+      .run('owner@sso.org', 'owner', 'bootstrap', now);
+    db1
+      .prepare(
+        `INSERT INTO message_logs (event_id, guest_id, guest_name, phone, kind, template_name, provider_message_id, status, created_at, updated_at)
+         VALUES (?, ?, 'Dr. Restart Survivor', '919820999111', 'pass', 'sso_pass', 'wamid-123', 'delivered', ?, ?)`,
+      )
+      .run(evId, guestId, now, now);
+    db1
+      .prepare(
+        `INSERT INTO webhook_events (event_hash, event_id, raw_payload, status, note, sender_last4, reply_text, matched_guest, action_taken, created_at, processed_at)
+         VALUES ('hash-restart-1', ?, '{"from":"919820999111","text":"Yes"}', 'processed', '', '9111', 'Yes', 'Dr. Restart Survivor', 'qr_sent', ?, ?)`,
+      )
+      .run(evId, now, now);
+    db1
+      .prepare('INSERT INTO activity_logs (event_id, actor, action, details, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(evId, 'owner@sso.org', 'qr_sent', 'Sent QR pass SSO9991keep', now);
+    db1
+      .prepare(
+        `INSERT INTO needs_attention_replies (phone, phone_last10, intent, reply_text, kind, candidate_event_ids_json, resolved, created_at)
+         VALUES ('919820000999', '9820000999', 'yes', 'Yes', 'unmatched', '[]', 0, ?)`,
+      )
+      .run(now);
+    enqueueSheetWrite(db1, evId, guestId, 'rsvp_yes');
+
+    await flushCloudBackup(db1, adapter);
+    expect(persistedSnapshot).not.toBeNull();
+    db1.close();
+
+    // Cold start DB with empty schema -> restoreCloudOnStartup restores EVERYTHING automatically
+    const db2 = createDatabase(':memory:');
+    ensureDefaultEvent(db2); // simulate default pristine event before restore
+    const restoreRes = await restoreCloudOnStartup(db2, adapter);
+    expect(restoreRes.restoredEvents).toBeGreaterThanOrEqual(1);
+    expect(restoreRes.restoredGuests).toBe(1);
+
+    const restoredEv = db2.prepare("SELECT * FROM events WHERE sheet_id = 'sheet-persist-1'").get() as EventRow | undefined;
+    expect(restoredEv).toBeDefined();
+    expect(restoredEv!.sheet_name).toBe('Launch Guest Sheet');
+    expect(restoredEv!.bridge_token).toBe('bridge-fixed-tok');
+
+    const restoredGuest = db2.prepare('SELECT * FROM guests WHERE pass_id = ?').get('SSO9991keep') as GuestRow | undefined;
+    expect(restoredGuest).toBeDefined();
+    expect(restoredGuest!.invite_status).toBe('sent');
+    expect(restoredGuest!.rsvp).toBe('yes');
+    expect(restoredGuest!.pass_status).toBe('sent');
+    expect(restoredGuest!.checked_in_by).toBe('Main Desk');
+
+    expect((db2.prepare('SELECT COUNT(*) AS c FROM message_logs').get() as { c: number }).c).toBe(1);
+    expect((db2.prepare('SELECT COUNT(*) AS c FROM webhook_events').get() as { c: number }).c).toBe(1);
+    expect((db2.prepare('SELECT COUNT(*) AS c FROM activity_logs WHERE action = ?').get('qr_sent') as { c: number }).c).toBe(1);
+    expect((db2.prepare('SELECT COUNT(*) AS c FROM allowlist WHERE email = ?').get('owner@sso.org') as { c: number }).c).toBe(1);
+    expect((db2.prepare('SELECT COUNT(*) AS c FROM needs_attention_replies WHERE resolved = 0').get() as { c: number }).c).toBe(1);
+    expect((db2.prepare('SELECT COUNT(*) AS c FROM sheet_write_queue').get() as { c: number }).c).toBe(1);
+    db2.close();
+  });
+
+  it('sends strictly one QR pass on Yes from a guest invited by the previous tool, and handles duplicate-phone across two Live events & unmatched replies', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-multi-live-secret', webhookToken: 'test-wh' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evA = seedTestEvent(db, 'live');
+      const evB = seedTestEvent(db, 'live');
+      db.prepare('UPDATE events SET practice_mode = 1, name = ? WHERE id = ?').run('Event A', evA);
+      db.prepare('UPDATE events SET practice_mode = 1, name = ? WHERE id = ?').run('Event B', evB);
+      const now = new Date().toISOString();
+
+      // Case 1: Imported guest from previous tool (invite_status='not_invited', rsvp='', pass_status='not_sent')
+      const prevGuestId = Number(
+        db
+          .prepare(
+            `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, pass_status, created_at, updated_at)
+             VALUES (?, 'Dr. Previous Tool', '919820100001', '9820100001', 'SSO1001prev', 'not_invited', 'not_sent', ?, ?)`,
+          )
+          .run(evA, now, now).lastInsertRowid,
+      );
+
+      const whPrev = recordIncomingWebhook(db, { sender: '919820100001', button: { text: 'Yes' }, id: 'w-prev-1' });
+      await processWebhookEvent(db, whPrev.webhookId, apiBase);
+
+      // Second duplicate Yes from same guest must NOT send a second QR pass
+      const whPrev2 = recordIncomingWebhook(db, { sender: '919820100001', button: { text: 'YES' }, id: 'w-prev-2' });
+      await processWebhookEvent(db, whPrev2.webhookId, apiBase);
+
+      const prevAfter = db.prepare('SELECT rsvp, pass_status FROM guests WHERE id = ?').get(prevGuestId) as GuestRow;
+      expect(prevAfter.rsvp).toBe('yes');
+      expect(prevAfter.pass_status).toBe('practice');
+      expect(
+        (db.prepare("SELECT COUNT(*) AS c FROM message_logs WHERE guest_id = ? AND kind = 'pass'").get(prevGuestId) as { c: number }).c,
+      ).toBe(1);
+
+      // Case 2A: Same phone in two Live events, Event B invited more recently -> picks Event B automatically
+      const gSharedOlder = Number(
+        db
+          .prepare(
+            `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, invite_at, pass_status, created_at, updated_at)
+             VALUES (?, 'Dr. Multi Newer', '919820100002', '9820100002', 'SSO1002evA', 'sent', '2026-12-10T10:00:00.000Z', 'not_sent', ?, ?)`,
+          )
+          .run(evA, now, now).lastInsertRowid,
+      );
+      const gSharedNewer = Number(
+        db
+          .prepare(
+            `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, invite_at, pass_status, created_at, updated_at)
+             VALUES (?, 'Dr. Multi Newer', '919820100002', '9820100002', 'SSO1002evB', 'sent', '2026-12-12T10:00:00.000Z', 'not_sent', ?, ?)`,
+          )
+          .run(evB, now, now).lastInsertRowid,
+      );
+
+      const whMultiNew = recordIncomingWebhook(db, { sender: '919820100002', button: { text: 'Yes' }, id: 'w-multi-new' });
+      await processWebhookEvent(db, whMultiNew.webhookId, apiBase);
+
+      const gOlderAfter = db.prepare('SELECT rsvp, pass_status FROM guests WHERE id = ?').get(gSharedOlder) as GuestRow;
+      const gNewerAfter = db.prepare('SELECT rsvp, pass_status FROM guests WHERE id = ?').get(gSharedNewer) as GuestRow;
+      expect(gOlderAfter.pass_status).toBe('not_sent');
+      expect(gNewerAfter.rsvp).toBe('yes');
+      expect(gNewerAfter.pass_status).toBe('practice');
+
+      // Case 2B: Same phone in two Live events with no way to break tie (both have no invite_at) -> Needs attention ambiguous_live with Send QR per event
+      const gTieA = Number(
+        db
+          .prepare(
+            `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, pass_status, created_at, updated_at)
+             VALUES (?, 'Dr. Tie Guest', '919820100003', '9820100003', 'SSO1003evA', 'not_invited', 'not_sent', ?, ?)`,
+          )
+          .run(evA, now, now).lastInsertRowid,
+      );
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, pass_status, created_at, updated_at)
+         VALUES (?, 'Dr. Tie Guest', '919820100003', '9820100003', 'SSO1003evB', 'not_invited', 'not_sent', ?, ?)`,
+      ).run(evB, now, now);
+
+      const whTie = recordIncomingWebhook(db, { sender: '919820100003', button: { text: 'Yes' }, id: 'w-tie' });
+      await processWebhookEvent(db, whTie.webhookId, apiBase);
+
+      // Case 3: Phone matching zero Live events -> Needs attention unmatched
+      const whUnknown = recordIncomingWebhook(db, { sender: '919820999888', button: { text: 'Yes' }, id: 'w-unknown' });
+      await processWebhookEvent(db, whUnknown.webhookId, apiBase);
+
+      const guestsRes = await fetch(`${apiBase}/api/organiser/events/${evA}/guests?page=1&pageSize=10`);
+      expect(guestsRes.status).toBe(200);
+      const guestsJson = (await guestsRes.json()) as {
+        needsAttention: {
+          replies: Array<{ id: number; phone: string; kind: string; candidateEvents: Array<{ id: number; name: string }> }>;
+        };
+      };
+      const tieReply = guestsJson.needsAttention.replies.find((r) => r.phone === '919820100003');
+      const unmatchedReply = guestsJson.needsAttention.replies.find((r) => r.phone === '919820999888');
+      expect(tieReply).toBeDefined();
+      expect(tieReply!.kind).toBe('ambiguous_live');
+      expect(tieReply!.candidateEvents.map((m) => m.id).sort()).toEqual([evA, evB].sort());
+      expect(unmatchedReply).toBeDefined();
+      expect(unmatchedReply!.kind).toBe('unmatched');
+
+      // Send QR for Event A via Needs attention endpoint -> marks resolved & sends strictly 1 pass
+      const resolveRes = await fetch(`${apiBase}/api/organiser/needs-attention/${tieReply!.id}/send-qr`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventId: evA }),
+      });
+      expect(resolveRes.status).toBe(200);
+      const gTieAAfter = db.prepare('SELECT rsvp, pass_status FROM guests WHERE id = ?').get(gTieA) as GuestRow;
+      expect(gTieAAfter.rsvp).toBe('yes');
+      expect(gTieAAfter.pass_status).toBe('practice');
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('logs refused personalised invites in activity_logs and retries failed sheet writes without dropping changes', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-log-queue-secret', webhookToken: 'test-wh' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+    const originalFetch = globalThis.fetch;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      const now = new Date().toISOString();
+      db.prepare(
+        "UPDATE events SET apps_script_url = 'https://script.google.com/macros/s/test/exec', bridge_token = 'bridge-retry-tok' WHERE id = ?",
+      ).run(evId);
+      const guestId = Number(
+        db
+          .prepare(
+            `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, rsvp, pass_status, created_at, updated_at)
+             VALUES (?, 'Dr. Queue Retry', '919820555111', '9820555111', 'SSO5551q', 'sent', 'yes', 'sent', ?, ?)`,
+          )
+          .run(evId, now, now).lastInsertRowid,
+      );
+
+      // 1. Refused personalised invite attempt (missing personal note when guest_name_and_note selected) -> written to activity_logs
+      const refusedRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [guestId],
+          templateName: 'vip_tpl',
+          approvedTemplateNames: ['vip_tpl'],
+          bodyVarsMode: 'guest_name_and_note',
+          personalNote: '',
+        }),
+      });
+      expect(refusedRes.status).toBe(400);
+      const actRefused = db
+        .prepare("SELECT details FROM activity_logs WHERE event_id = ? AND action = 'personalised_invite_refused'")
+        .get(evId) as { details: string } | undefined;
+      expect(actRefused).toBeDefined();
+      expect(actRefused!.details.toLowerCase()).toContain('personal note');
+
+      // 2. Unapproved template check writes personalised_invite_refused too
+      const unapprovedRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [guestId],
+          templateName: 'wrong_template',
+          approvedTemplateNames: ['vip_tpl'],
+          bodyVarsMode: 'guest_name',
+        }),
+      });
+      expect(unapprovedRes.status).toBe(400);
+
+      // 3. Sheet queue preserves change on transient failure and drains cleanly on retry
+      enqueueSheetWrite(db, evId, guestId, 'qr_sent');
+      expect((db.prepare('SELECT COUNT(*) AS c FROM sheet_write_queue WHERE event_id = ?').get(evId) as { c: number }).c).toBe(1);
+
+      let failNext = true;
+      globalThis.fetch = (async () => {
+        if (failNext) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return new Response(JSON.stringify({ ok: true, updatedRows: 1 }), { status: 200 });
+      }) as typeof fetch;
+
+      const evRow1 = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+      const failAttempt = await processSheetWriteQueueForEvent(db, evRow1, 'test-log-queue-secret', { forceRetry: true });
+      expect(failAttempt.ok).toBe(false);
+      // Queue item MUST still be there with incremented attempts
+      const qAfterFail = db
+        .prepare('SELECT attempts, last_error FROM sheet_write_queue WHERE event_id = ? AND guest_id = ?')
+        .get(evId, guestId) as { attempts: number; last_error: string } | undefined;
+      expect(qAfterFail).toBeDefined();
+      expect(qAfterFail!.attempts).toBe(1);
+
+      failNext = false;
+      const evRow2 = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+      const retryAttempt = await processSheetWriteQueueForEvent(db, evRow2, 'test-log-queue-secret', { forceRetry: true });
+      expect(retryAttempt.ok).toBe(true);
+      expect(retryAttempt.pending).toBe(0);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM sheet_write_queue WHERE event_id = ?').get(evId) as { c: number }).c).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+

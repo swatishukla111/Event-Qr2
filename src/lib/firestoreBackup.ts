@@ -20,10 +20,25 @@ import {
 
 const CHUNK_SIZE = 250;
 const MAX_CHUNKS = 100;
+const WORKSPACE_DOC_ID = '__workspace__';
 
 interface SnapshotEventEntry {
   event: Record<string, unknown>;
   guests: Array<Record<string, unknown>>;
+  deletedGuests?: Array<Record<string, unknown>>;
+  rejectedImports?: Array<Record<string, unknown>>;
+  messageLogs?: Array<Record<string, unknown>>;
+  sheetWriteQueue?: Array<Record<string, unknown>>;
+}
+
+interface WorkspaceSnapshotResponse {
+  version?: number;
+  events?: SnapshotEventEntry[];
+  webhookEvents?: Array<Record<string, unknown>>;
+  activityLogs?: Array<Record<string, unknown>>;
+  allowlist?: Array<Record<string, unknown>>;
+  needsAttentionReplies?: Array<Record<string, unknown>>;
+  settings?: Record<string, string>;
 }
 
 // Per-session in-memory hashes to skip unchanged Firestore writes and preserve free-tier quota
@@ -57,11 +72,13 @@ function fastHash(input: string): string {
 }
 
 function sanitizeDocId(raw: string): string {
-  return raw
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 80) || 'event';
+  return (
+    raw
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 80) || 'event'
+  );
 }
 
 function sanitizePlainValue(val: unknown): unknown {
@@ -84,8 +101,31 @@ function sanitizePlainValue(val: unknown): unknown {
   return String(val);
 }
 
-function buildCompactEventPayload(ev: Record<string, unknown>): Record<string, unknown> {
-  // Exclude volatile/binary fields; keep all structural config, templates & layout
+function buildCompactMessageLog(log: Record<string, unknown>): Record<string, unknown> {
+  return sanitizePlainValue({
+    guestName: String(log.guestName ?? log.guest_name ?? '').slice(0, 120),
+    phone: String(log.phone ?? '').slice(0, 30),
+    kind: String(log.kind ?? 'invite'),
+    templateName: String(log.templateName ?? log.template_name ?? '').slice(0, 120),
+    providerMessageId: String(log.providerMessageId ?? log.provider_message_id ?? '').slice(0, 120),
+    status: String(log.status ?? 'sent'),
+    errorCode: String(log.errorCode ?? log.error_code ?? '').slice(0, 60),
+    errorDetail: String(log.errorDetail ?? log.error_detail ?? '').slice(0, 250),
+    rawResponse: String(log.rawResponse ?? log.raw_response ?? '').slice(0, 250),
+    createdAt: log.createdAt ?? log.created_at ?? '',
+    updatedAt: log.updatedAt ?? log.updated_at ?? '',
+  }) as Record<string, unknown>;
+}
+
+function buildCompactEventPayload(
+  ev: Record<string, unknown>,
+  extras?: {
+    deletedGuests?: Array<Record<string, unknown>>;
+    rejectedImports?: Array<Record<string, unknown>>;
+    messageLogs?: Array<Record<string, unknown>>;
+    sheetWriteQueue?: Array<Record<string, unknown>>;
+  },
+): Record<string, unknown> {
   return sanitizePlainValue({
     slug: ev.slug ?? '',
     name: ev.name ?? '',
@@ -125,9 +165,17 @@ function buildCompactEventPayload(ev: Record<string, unknown>): Record<string, u
     yesPhrases: ev.yesPhrases ?? [],
     noPhrases: ev.noPhrases ?? [],
     sheetId: ev.sheetId ?? '',
+    sheetName: ev.sheetName ?? '',
     sheetTab: ev.sheetTab ?? 'qr_invite',
     sheetAutoSync: ev.sheetAutoSync ?? false,
     appsScriptUrl: ev.appsScriptUrl ?? '',
+    bridgeToken: ev.bridgeToken ?? '',
+    deletedGuests: Array.isArray(extras?.deletedGuests) ? extras.deletedGuests.slice(0, 200) : [],
+    rejectedImports: Array.isArray(extras?.rejectedImports) ? extras.rejectedImports.slice(0, 150) : [],
+    messageLogs: Array.isArray(extras?.messageLogs)
+      ? extras.messageLogs.slice(0, 150).map(buildCompactMessageLog)
+      : [],
+    sheetWriteQueue: Array.isArray(extras?.sheetWriteQueue) ? extras.sheetWriteQueue.slice(0, 250) : [],
     createdAt: ev.createdAt ?? '',
     updatedAt: ev.updatedAt ?? '',
   }) as Record<string, unknown>;
@@ -165,6 +213,25 @@ function buildCompactGuest(g: Record<string, unknown>): Record<string, unknown> 
   }) as Record<string, unknown>;
 }
 
+function buildWorkspaceMetadataPayload(data: WorkspaceSnapshotResponse): Record<string, unknown> {
+  return sanitizePlainValue({
+    kind: 'workspace_extras',
+    version: 2,
+    allowlist: Array.isArray(data.allowlist) ? data.allowlist.slice(0, 100) : [],
+    needsAttentionReplies: Array.isArray(data.needsAttentionReplies)
+      ? data.needsAttentionReplies.slice(0, 150)
+      : [],
+    webhookEvents: Array.isArray(data.webhookEvents)
+      ? data.webhookEvents.slice(0, 200).map((w) => ({
+          ...w,
+          payload_snippet: String(w.payload_snippet ?? '').slice(0, 250),
+        }))
+      : [],
+    activityLogs: Array.isArray(data.activityLogs) ? data.activityLogs.slice(0, 200) : [],
+    settings: data.settings ?? {},
+  }) as Record<string, unknown>;
+}
+
 function isPermissionDeniedError(err: unknown): boolean {
   const code =
     typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
@@ -176,10 +243,25 @@ function isPermissionDeniedError(err: unknown): boolean {
   );
 }
 
+async function reportCloudSyncAck(ok: boolean, error?: string): Promise<void> {
+  try {
+    await apiFetch('/api/organiser/cloud-sync-ack', {
+      method: 'POST',
+      body: JSON.stringify(
+        ok
+          ? { ok: true, savedAt: new Date().toISOString() }
+          : { ok: false, error: (error || 'Firestore backup failed').slice(0, 300) },
+      ),
+    });
+  } catch {
+    // Non-fatal UI telemetry ack
+  }
+}
+
 /**
- * Restores events and guests from Firestore if the server SQLite database started empty or with a pristine seed.
- * Reads from the shared `/shared_events` workspace collection first so every verified organiser sees the same
- * live dashboard, falling back to legacy per-user backups if `/shared_events` is empty or unavailable.
+ * Restores events, guests, message logs, webhook events, activity logs, allowlist & queues from Firestore.
+ * Reads from `/shared_events` first so every allowlisted team member shares the same state, falling back
+ * to legacy per-user backups if `/shared_events` is empty or unavailable.
  */
 export async function restoreFromFirestoreIfNeeded(
   user: User,
@@ -193,7 +275,7 @@ export async function restoreFromFirestoreIfNeeded(
   let eventDocs;
   const sharedEventsPath = 'shared_events';
   try {
-    const sharedQ = query(collection(db, 'shared_events'), limit(50));
+    const sharedQ = query(collection(db, 'shared_events'), limit(60));
     eventDocs = await getDocs(sharedQ);
   } catch (err) {
     if (isPermissionDeniedError(err)) {
@@ -211,7 +293,7 @@ export async function restoreFromFirestoreIfNeeded(
       const legacyQ = query(
         collection(db, 'users', user.uid, 'events'),
         where('ownerId', '==', user.uid),
-        limit(50),
+        limit(60),
       );
       eventDocs = await getDocs(legacyQ);
     } catch (err) {
@@ -224,11 +306,15 @@ export async function restoreFromFirestoreIfNeeded(
   }
 
   const payloadEvents: Array<{
-    slug: string;
-    name: string;
-    payload: Record<string, unknown>;
+    event: Record<string, unknown>;
     guests: Array<Record<string, unknown>>;
+    deletedGuests?: Array<Record<string, unknown>>;
+    rejectedImports?: Array<Record<string, unknown>>;
+    messageLogs?: Array<Record<string, unknown>>;
+    sheetWriteQueue?: Array<Record<string, unknown>>;
   }> = [];
+
+  let workspaceExtras: Record<string, unknown> | null = null;
 
   for (const evDoc of eventDocs.docs) {
     const data = evDoc.data() as {
@@ -238,6 +324,11 @@ export async function restoreFromFirestoreIfNeeded(
       chunkCount?: number;
     };
     if (!data?.slug || !data?.name || !data?.payload) continue;
+
+    if (evDoc.id === WORKSPACE_DOC_ID || data.slug === WORKSPACE_DOC_ID) {
+      workspaceExtras = data.payload;
+      continue;
+    }
 
     const chunkCount = Math.max(0, Math.min(MAX_CHUNKS, Number(data.chunkCount ?? 0)));
     const chunksPath = useSharedCollection
@@ -274,28 +365,58 @@ export async function restoreFromFirestoreIfNeeded(
       }
     }
 
-    const compactPayload = buildCompactEventPayload(data.payload);
+    const rawPayload = data.payload;
+    const deletedGuests = Array.isArray(rawPayload.deletedGuests)
+      ? (rawPayload.deletedGuests as Array<Record<string, unknown>>)
+      : [];
+    const rejectedImports = Array.isArray(rawPayload.rejectedImports)
+      ? (rawPayload.rejectedImports as Array<Record<string, unknown>>)
+      : [];
+    const messageLogs = Array.isArray(rawPayload.messageLogs)
+      ? (rawPayload.messageLogs as Array<Record<string, unknown>>)
+      : [];
+    const sheetWriteQueue = Array.isArray(rawPayload.sheetWriteQueue)
+      ? (rawPayload.sheetWriteQueue as Array<Record<string, unknown>>)
+      : [];
+
+    const compactPayload = buildCompactEventPayload(rawPayload, {
+      deletedGuests,
+      rejectedImports,
+      messageLogs,
+      sheetWriteQueue,
+    });
     const prefix = useSharedCollection ? 'shared' : 'personal';
     lastEventPayloadHash.set(`${prefix}:${evDoc.id}`, fastHash(JSON.stringify({ payload: compactPayload, chunkCount })));
     lastChunkCountBySlug.set(`${prefix}:${evDoc.id}`, chunkCount);
 
     payloadEvents.push({
-      slug: data.slug,
-      name: data.name,
-      payload: compactPayload,
+      event: compactPayload,
       guests: allGuests,
+      deletedGuests,
+      rejectedImports,
+      messageLogs,
+      sheetWriteQueue,
     });
   }
 
-  if (payloadEvents.length === 0) {
+  if (payloadEvents.length === 0 && !workspaceExtras) {
     return { restoredEvents: 0, restoredGuests: 0 };
   }
 
   const res = await apiFetch('/api/organiser/restore-backup', {
     method: 'POST',
     body: JSON.stringify({
+      version: 2,
       events: payloadEvents,
       replacePristineDefault: Boolean(options.replacePristineDefault),
+      allowlist: Array.isArray(workspaceExtras?.allowlist) ? workspaceExtras?.allowlist : [],
+      needsAttentionReplies: Array.isArray(workspaceExtras?.needsAttentionReplies)
+        ? workspaceExtras?.needsAttentionReplies
+        : [],
+      webhookEvents: Array.isArray(workspaceExtras?.webhookEvents) ? workspaceExtras?.webhookEvents : [],
+      activityLogs: Array.isArray(workspaceExtras?.activityLogs) ? workspaceExtras?.activityLogs : [],
+      settings:
+        workspaceExtras?.settings && typeof workspaceExtras.settings === 'object' ? workspaceExtras.settings : {},
     }),
   });
   if (!res.ok) {
@@ -407,7 +528,7 @@ async function writeEventToTarget(
 async function runBackupPass(user: User): Promise<void> {
   const res = await apiFetch('/api/organiser/backup-snapshot');
   if (!res.ok) return;
-  const data = (await res.json()) as { events?: SnapshotEventEntry[] };
+  const data = (await res.json()) as WorkspaceSnapshotResponse;
   const entries = Array.isArray(data.events) ? data.events : [];
   if (entries.length === 0) return;
 
@@ -420,7 +541,7 @@ async function runBackupPass(user: User): Promise<void> {
     const ev = entry.event;
     const slug = sanitizeDocId(String(ev.slug ?? '')).slice(0, 80);
     const name = String(ev.name ?? '').trim().slice(0, 200);
-    if (!slug || !name) continue;
+    if (!slug || !name || slug === WORKSPACE_DOC_ID) continue;
 
     const guests = Array.isArray(entry.guests) ? entry.guests.map(buildCompactGuest) : [];
     const chunks: Array<Array<Record<string, unknown>>> = [];
@@ -428,7 +549,12 @@ async function runBackupPass(user: User): Promise<void> {
       chunks.push(guests.slice(i, i + CHUNK_SIZE));
     }
     const chunkCount = chunks.length;
-    const compactPayload = buildCompactEventPayload(ev);
+    const compactPayload = buildCompactEventPayload(ev, {
+      deletedGuests: entry.deletedGuests,
+      rejectedImports: entry.rejectedImports,
+      messageLogs: entry.messageLogs,
+      sheetWriteQueue: entry.sheetWriteQueue,
+    });
     const evHash = fastHash(JSON.stringify({ payload: compactPayload, chunkCount }));
 
     if (sharedBackupAvailable) {
@@ -446,11 +572,52 @@ async function runBackupPass(user: User): Promise<void> {
 
     await writeEventToTarget(user, 'personal', slug, name, compactPayload, chunks, evHash);
   }
+
+  const workspacePayload = buildWorkspaceMetadataPayload(data);
+  const wsHash = fastHash(JSON.stringify(workspacePayload));
+  if (sharedBackupAvailable) {
+    try {
+      await writeEventToTarget(
+        user,
+        'shared',
+        WORKSPACE_DOC_ID,
+        'Workspace Metadata',
+        workspacePayload,
+        [],
+        wsHash,
+      );
+      await reportCloudSyncAck(true);
+      return;
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        sharedBackupAvailable = false;
+      } else {
+        await reportCloudSyncAck(false, err instanceof Error ? err.message : String(err));
+        throw err;
+      }
+    }
+  }
+
+  try {
+    await writeEventToTarget(
+      user,
+      'personal',
+      WORKSPACE_DOC_ID,
+      'Workspace Metadata',
+      workspacePayload,
+      [],
+      wsHash,
+    );
+    await reportCloudSyncAck(true);
+  } catch (err) {
+    await reportCloudSyncAck(false, err instanceof Error ? err.message : String(err));
+    throw err;
+  }
 }
 
 /**
- * Incrementally backs up all events and chunked guest lists from the server to Firestore free tier.
- * Queues one follow-up pass if mutations happen while an upload is in flight so rapid edits are never dropped.
+ * Incrementally backs up all events, guest chunks, message logs, webhook events, activity logs,
+ * allowlist, and sheet queue entries from the server to Firestore free tier.
  */
 export async function backupSnapshotToFirestore(user: User): Promise<void> {
   if (!user.uid || !user.emailVerified) return;
@@ -480,6 +647,7 @@ export async function backupSnapshotToFirestore(user: User): Promise<void> {
 export async function deleteEventBackupFromFirestore(user: User, rawSlug: string): Promise<void> {
   if (!user.uid || !user.emailVerified || !rawSlug.trim()) return;
   const slug = sanitizeDocId(rawSlug).slice(0, 80);
+  if (slug === WORKSPACE_DOC_ID) return;
 
   if (activeBackupPromise) {
     backupQueued = false;
@@ -496,7 +664,6 @@ export async function deleteEventBackupFromFirestore(user: User, rawSlug: string
     }
   }
 
-  // Delete from shared workspace collection when permitted
   if (sharedBackupAvailable) {
     const sharedChunksPath = `shared_events/${slug}/chunks`;
     try {
@@ -519,7 +686,6 @@ export async function deleteEventBackupFromFirestore(user: User, rawSlug: string
     }
   }
 
-  // Clean up per-user path as well so old personal backups never resurrect the deleted event
   const legacyChunksPath = `users/${user.uid}/events/${slug}/chunks`;
   try {
     while (true) {

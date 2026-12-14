@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import {
   claimPassForYes,
   logActivity,
+  notifyCloudDirty,
   parseEventPassLayout,
   type EventRow,
   type GuestRow,
@@ -15,7 +16,7 @@ import {
   matchReplyIntent,
 } from './domain.ts';
 import { renderOrLoadPassPng } from './passRenderer.ts';
-import { scheduleImmediateSheetSync } from './sheets.ts';
+import { enqueueSheetWrite, scheduleImmediateSheetSync } from './sheets.ts';
 import { formatIst, getIstDayUtcBounds, nowUtcIso } from './time.ts';
 import { fetchTubelightDeliveryStatus, sendWhatsAppTemplate, type TemplateBodyVarsMode } from './tubelight.ts';
 
@@ -265,6 +266,7 @@ function scheduleDeliveryReportFollowUp(
                updated_at = ?
            WHERE id = ?`,
         ).run(friendlyErr, (dlr.errorDetail || friendlyErr).slice(0, 300), now, guestId);
+        scheduleImmediateSheetSync(db, eventId, undefined, guestId, 'dlr_failed');
         logActivity(
           db,
           eventId,
@@ -282,7 +284,9 @@ function scheduleDeliveryReportFollowUp(
                updated_at = ?
            WHERE id = ?`,
         ).run(dlr.status, dlr.status, `Delivery report: ${dlr.status}`, now, guestId);
+        scheduleImmediateSheetSync(db, eventId, undefined, guestId, 'dlr_update');
       }
+      notifyCloudDirty(db);
     } catch {
       // ignore transient follow-up check error
     }
@@ -338,6 +342,7 @@ export async function sendPassToGuest(
            WHERE id = ?`,
         ).run(reason.slice(0, 300), reason.slice(0, 300), now, guest.id);
 
+        scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'pass_blocked');
         logActivity(
           db,
           event.id,
@@ -406,7 +411,8 @@ export async function sendPassToGuest(
         );
       }
 
-      scheduleImmediateSheetSync(db, event.id);
+      scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'pass_sent');
+      notifyCloudDirty(db);
       return { ok: true, practice: result.practice };
     }
 
@@ -451,7 +457,7 @@ export async function sendPassToGuest(
       ).run(result.friendlyError ?? 'QR pass send failed', result.rawSnippet.slice(0, 300), now, guest.id);
     }
 
-    scheduleImmediateSheetSync(db, event.id);
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'pass_failed');
     return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unexpected pass send error';
@@ -460,9 +466,11 @@ export async function sendPassToGuest(
        SET pass_status = 'failed',
            last_error = ?,
            last_result = ?,
+           needs_sheet_sync = 1,
            updated_at = ?
        WHERE id = ?`,
     ).run(msg.slice(0, 300), msg.slice(0, 300), now, guest.id);
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'pass_error');
     logActivity(db, event.id, actor, 'pass_failed', `QR pass error for "${guest.name}": ${msg.slice(0, 200)}`);
     return { ok: false, error: msg };
   }
@@ -507,6 +515,8 @@ export async function applyGuestRsvpDecision(
      WHERE id = ?`,
   ).run(intent, now, now, guest.id);
 
+  enqueueSheetWrite(db, event.id, guest.id, intent === 'yes' ? 'rsvp_yes' : 'rsvp_no');
+
   logActivity(
     db,
     event.id,
@@ -516,7 +526,7 @@ export async function applyGuestRsvpDecision(
   );
 
   if (intent === 'no') {
-    scheduleImmediateSheetSync(db, event.id);
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'rsvp_no');
     return {
       rsvp: 'no',
       passClaimed: false,
@@ -526,7 +536,7 @@ export async function applyGuestRsvpDecision(
   }
 
   if (!options.ignoreQrOnYesSetting && event.qr_on_yes !== 1) {
-    scheduleImmediateSheetSync(db, event.id);
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'rsvp_yes_no_auto_qr');
     return {
       rsvp: 'yes',
       passClaimed: false,
@@ -537,6 +547,7 @@ export async function applyGuestRsvpDecision(
 
   const claimed = claimPassForYes(db, guest.id, now);
   if (!claimed) {
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'rsvp_yes_already_sent');
     return {
       rsvp: 'yes',
       passClaimed: false,
@@ -583,6 +594,7 @@ export interface PersonalisedInviteSendOptions {
   customHeaderImageUrl?: string;
   personalNote?: string;
   autoTriggerQr?: boolean;
+  actor?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -619,7 +631,8 @@ export async function sendInviteToGuest(
              updated_at = ?
          WHERE id = ?`,
       ).run(reason, reason, now, guest.id);
-      scheduleImmediateSheetSync(db, event.id);
+      scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'invite_failed');
+      notifyCloudDirty(db);
       return { ok: false, error: reason };
     }
     headerUrl = buildPersonalInviteImageUrl(baseUrl, event);
@@ -642,7 +655,8 @@ export async function sendInviteToGuest(
              updated_at = ?
          WHERE id = ?`,
       ).run(reason.slice(0, 300), reason.slice(0, 300), now, guest.id);
-      scheduleImmediateSheetSync(db, event.id);
+      scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'invite_failed');
+      notifyCloudDirty(db);
       return { ok: false, error: reason };
     }
     headerUrl = buildGuestPassImageUrl(baseUrl, guest.pass_id);
@@ -664,7 +678,8 @@ export async function sendInviteToGuest(
                updated_at = ?
            WHERE id = ?`,
         ).run(reason.slice(0, 300), reason.slice(0, 300), now, guest.id);
-        scheduleImmediateSheetSync(db, event.id);
+        scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'invite_failed');
+        notifyCloudDirty(db);
         return { ok: false, error: reason };
       }
     }
@@ -740,7 +755,8 @@ export async function sendInviteToGuest(
         // Non-fatal: pass will still be rendered on demand if pre-warm fails
       }
     }
-    scheduleImmediateSheetSync(db, event.id);
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'invite_sent');
+    notifyCloudDirty(db);
     return { ok: true };
   }
 
@@ -753,7 +769,8 @@ export async function sendInviteToGuest(
          updated_at = ?
      WHERE id = ?`,
   ).run(result.friendlyError ?? 'Invite send failed', result.rawSnippet.slice(0, 300), now, guest.id);
-  scheduleImmediateSheetSync(db, event.id);
+  scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'invite_failed');
+  notifyCloudDirty(db);
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
 }
 
@@ -811,7 +828,7 @@ export async function sendPersonalisedInviteForGuest(
   const passRes = await sendPassToGuest(db, event, freshGuest, baseUrl, {
     isAutomaticYes: true,
     attemptNumber: 0,
-    actor: 'personalised_invite',
+    actor: options.actor || 'personalised_invite',
     fetchImpl: options.fetchImpl,
   });
 
@@ -823,6 +840,7 @@ export async function sendPersonalisedInviteForGuest(
            updated_at = ?
        WHERE id = ?`,
     ).run(claimedAt, nowUtcIso(), freshGuest.id);
+    notifyCloudDirty(db);
     return { ok: true, qrTriggered: true };
   }
 
@@ -902,7 +920,8 @@ export async function sendReminderToGuest(
            updated_at = ?
        WHERE id = ?`,
     ).run(result.practice ? 'practice' : 'sent', now, wave, now, result.rawSnippet.slice(0, 300), now, guest.id);
-    scheduleImmediateSheetSync(db, event.id);
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'reminder_sent');
+    notifyCloudDirty(db);
     return { ok: true };
   }
 
@@ -915,7 +934,8 @@ export async function sendReminderToGuest(
          updated_at = ?
      WHERE id = ?`,
   ).run(result.friendlyError ?? 'Reminder send failed', result.rawSnippet.slice(0, 300), now, guest.id);
-  scheduleImmediateSheetSync(db, event.id);
+  scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'reminder_failed');
+  notifyCloudDirty(db);
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
 }
 
@@ -967,7 +987,8 @@ export async function sendCheckinMessageToGuest(
            updated_at = ?
        WHERE id = ?`,
     ).run(result.practice ? 'practice' : 'sent', now, result.rawSnippet.slice(0, 300), now, guest.id);
-    scheduleImmediateSheetSync(db, event.id);
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'checkin_msg_sent');
+    notifyCloudDirty(db);
     return { ok: true };
   }
 
@@ -980,7 +1001,8 @@ export async function sendCheckinMessageToGuest(
          updated_at = ?
      WHERE id = ?`,
   ).run(result.friendlyError ?? 'Check-in message failed', result.rawSnippet.slice(0, 300), now, guest.id);
-  scheduleImmediateSheetSync(db, event.id);
+  scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'checkin_msg_failed');
+  notifyCloudDirty(db);
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
 }
 
@@ -1032,7 +1054,8 @@ export async function sendThankyouToGuest(
            updated_at = ?
        WHERE id = ?`,
     ).run(result.practice ? 'practice' : 'sent', now, result.rawSnippet.slice(0, 300), now, guest.id);
-    scheduleImmediateSheetSync(db, event.id);
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'thankyou_sent');
+    notifyCloudDirty(db);
     return { ok: true };
   }
 
@@ -1045,7 +1068,8 @@ export async function sendThankyouToGuest(
          updated_at = ?
      WHERE id = ?`,
   ).run(result.friendlyError ?? 'Thank-you message failed', result.rawSnippet.slice(0, 300), now, guest.id);
-  scheduleImmediateSheetSync(db, event.id);
+  scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'thankyou_failed');
+  notifyCloudDirty(db);
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
 }
 
@@ -1217,6 +1241,7 @@ export async function processWebhookEvent(
                WHERE id = ?`,
             ).run(st.status, st.status, `Delivery report: ${st.status}`, now, logRow.guest_id);
           }
+          enqueueSheetWrite(db, logRow.event_id, logRow.guest_id, 'webhook_dlr');
         }
       }
       notes.push(`Delivery ${st.status} for ${st.messageId || st.recipientLast10 || `log #${logRow.id}`}`);
@@ -1262,6 +1287,7 @@ export async function processWebhookEvent(
               `UPDATE guests SET ${col} = ?, last_error = CASE WHEN ? IN ('delivered', 'read') THEN '' ELSE last_error END, last_result = ?, needs_sheet_sync = 1, updated_at = ? WHERE id = ?`,
             ).run(st.status, st.status, `Delivery report: ${st.status}`, now, fg.id);
           }
+          enqueueSheetWrite(db, fg.event_id, fg.id, 'webhook_dlr');
           notes.push(`Delivery ${st.status} matched guest phone ${st.recipientLast10}`);
           actions.push(`Updated delivery status: ${st.status}`);
         }
@@ -1272,6 +1298,7 @@ export async function processWebhookEvent(
   // 2. Handle incoming Yes / No button or text replies
   if (signals.replyTexts.length > 0 && signals.senderPhonesLast10.length > 0) {
     const liveEvents = db.prepare("SELECT * FROM events WHERE status = 'live'").all() as EventRow[];
+    const seenMatchIds = new Set<string>();
     const matchingGuests: Array<{ event: EventRow; guest: GuestRow }> = [];
 
     for (const ev of liveEvents) {
@@ -1280,49 +1307,108 @@ export async function processWebhookEvent(
           .prepare('SELECT * FROM guests WHERE event_id = ? AND phone_last10 = ?')
           .all(ev.id, last10) as GuestRow[];
         for (const g of rows) {
+          const uniq = `${ev.id}|${g.id}`;
+          if (seenMatchIds.has(uniq)) continue;
+          seenMatchIds.add(uniq);
           matchingGuests.push({ event: ev, guest: g });
         }
       }
     }
 
-    const distinctPhones = new Set(matchingGuests.map((m) => m.guest.phone));
+    const resolveIntentForEvent = (ev?: EventRow): 'yes' | 'no' | null => {
+      let yesPhrases = DEFAULT_YES_PHRASES;
+      let noPhrases = DEFAULT_NO_PHRASES;
+      if (ev) {
+        try {
+          yesPhrases = JSON.parse(ev.yes_phrases_json) as string[];
+          noPhrases = JSON.parse(ev.no_phrases_json) as string[];
+        } catch {
+          // fallback defaults
+        }
+      }
+      return matchReplyIntent(signals.replyTexts, yesPhrases, noPhrases);
+    };
+
+    let resolvedMatch: { event: EventRow; guest: GuestRow } | null = null;
+    if (matchingGuests.length === 1) {
+      resolvedMatch = matchingGuests[0];
+    } else if (matchingGuests.length > 1) {
+      // Same phone in >1 Live events: choose the Live event whose invite was sent most recently if uniquely determinable
+      const withInviteMs = matchingGuests
+        .map((m) => ({
+          match: m,
+          inviteMs: m.guest.invite_at ? Date.parse(m.guest.invite_at) : NaN,
+        }))
+        .filter((item) => Number.isFinite(item.inviteMs));
+
+      if (withInviteMs.length > 0) {
+        const maxInviteMs = Math.max(...withInviteMs.map((item) => item.inviteMs));
+        const newest = withInviteMs.filter((item) => item.inviteMs === maxInviteMs);
+        if (newest.length === 1) {
+          resolvedMatch = newest[0].match;
+          notes.push(`Matched most recently invited live event "${resolvedMatch.event.name}"`);
+        }
+      }
+    }
+
     if (matchingGuests.length === 0) {
-      notes.push(`No live-event guest matched phone ${signals.senderPhonesLast10.join(', ')}`);
-      actions.push('No live guest matched');
+      const phone10 = signals.senderPhonesLast10[0] ?? '';
+      const intentGuess = resolveIntentForEvent(undefined) ?? '';
+      db.prepare(
+        `INSERT INTO needs_attention_replies
+         (phone, phone_last10, reply_text, intent, kind, candidate_event_ids_json, resolved, created_at)
+         VALUES (?, ?, ?, ?, 'unmatched', '[]', 0, ?)`,
+      ).run(phone10.length === 10 ? `91${phone10}` : phone10, phone10, signals.replyTexts[0] ?? '', intentGuess, now);
+      notes.push(`No live-event guest matched phone ${signals.senderPhonesLast10.join(', ')} — listed under Needs attention`);
+      actions.push('Added to Needs attention (unmatched)');
       logActivity(
         db,
         null,
         'webhook',
         'webhook_unmatched',
-        `Incoming reply did not match any live guest (${signals.senderPhonesLast10.join(', ')})`,
+        `Incoming reply "${signals.replyTexts[0]?.slice(0, 60)}" did not match any live guest (${signals.senderPhonesLast10.join(', ')}) — added to Needs attention.`,
       );
-    } else if (distinctPhones.size > 1 || matchingGuests.length > 1) {
+      notifyCloudDirty(db);
+    } else if (!resolvedMatch) {
+      const candidateEventIds = [...new Set(matchingGuests.map((m) => m.event.id))];
+      let intentGuess = resolveIntentForEvent(undefined) ?? '';
+      if (!intentGuess) {
+        for (const m of matchingGuests) {
+          const hit = resolveIntentForEvent(m.event);
+          if (hit) {
+            intentGuess = hit;
+            break;
+          }
+        }
+      }
+      const phoneRaw = matchingGuests[0].guest.phone;
+      const phone10 = matchingGuests[0].guest.phone_last10;
+      db.prepare(
+        `INSERT INTO needs_attention_replies
+         (phone, phone_last10, reply_text, intent, kind, candidate_event_ids_json, resolved, created_at)
+         VALUES (?, ?, ?, ?, 'ambiguous_live', ?, 0, ?)`,
+      ).run(phoneRaw, phone10, signals.replyTexts[0] ?? '', intentGuess, JSON.stringify(candidateEventIds), now);
+
       matchedGuest = matchingGuests.map((m) => m.guest.name).slice(0, 2).join(', ');
-      notes.push(`Ambiguous match: ${matchingGuests.length} guests matched ${signals.senderPhonesLast10.join(', ')}`);
-      actions.push('Skipped ambiguous phone match');
+      notes.push(
+        `Ambiguous match across ${candidateEventIds.length} live event(s) for ${phone10} — listed under Needs attention`,
+      );
+      actions.push('Added to Needs attention (multiple live events)');
       logActivity(
         db,
         null,
         'webhook',
-        'webhook_ambiguous',
-        `Ambiguous incoming reply matched ${matchingGuests.length} guests (${signals.senderPhonesLast10.join(', ')}); skipped`,
+        'webhook_ambiguous_needs_attention',
+        `Incoming reply matched ${matchingGuests.length} guests across live event(s) [${candidateEventIds.join(', ')}] (${signals.senderPhonesLast10.join(', ')}) — listed under Needs attention.`,
       );
+      notifyCloudDirty(db);
     } else {
-      const { event, guest } = matchingGuests[0];
+      const { event, guest } = resolvedMatch;
       matchedEventId = event.id;
       matchedGuest = guest.name;
       senderLast4 = guest.phone.slice(-4);
 
-      let yesPhrases = DEFAULT_YES_PHRASES;
-      let noPhrases = DEFAULT_NO_PHRASES;
-      try {
-        yesPhrases = JSON.parse(event.yes_phrases_json) as string[];
-        noPhrases = JSON.parse(event.no_phrases_json) as string[];
-      } catch {
-        // fallback defaults
-      }
-
-      const intent = matchReplyIntent(signals.replyTexts, yesPhrases, noPhrases);
+      const intent = resolveIntentForEvent(event);
       if (intent) {
         const rsvpRes = await applyGuestRsvpDecision(db, event, guest, intent, baseUrl, {
           actor: 'webhook',
@@ -1366,6 +1452,7 @@ export async function processWebhookEvent(
     nowUtcIso(),
     webhookId,
   );
+  notifyCloudDirty(db);
   if (matchedEventId) {
     scheduleImmediateSheetSync(db, matchedEventId);
   }
@@ -1400,6 +1487,7 @@ export async function processNextRunningBatch(
         status: string;
         guest_ids_json: string;
         meta_json?: string;
+        started_by?: string;
         total_count: number;
         processed_count: number;
         sent_count: number;
@@ -1427,6 +1515,7 @@ export async function processNextRunningBatch(
       batchMeta = {};
     }
   }
+  const batchActor = batch.started_by?.trim() || 'batch';
 
   const guestIds = JSON.parse(batch.guest_ids_json) as number[];
   const concurrency = Math.max(1, Math.min(8, event.send_concurrency || 2));
@@ -1446,12 +1535,15 @@ export async function processNextRunningBatch(
       return sendInviteToGuest(db, event, guest, baseUrl);
     }
     if (batch.kind === 'invite_personal') {
-      return sendPersonalisedInviteForGuest(db, event, guest, baseUrl, batchMeta);
+      return sendPersonalisedInviteForGuest(db, event, guest, baseUrl, {
+        ...batchMeta,
+        actor: batchMeta.actor || batchActor,
+      });
     }
     if (batch.kind === 'pass') {
       return sendPassToGuest(db, event, guest, baseUrl, {
         isAutomaticYes: false,
-        actor: 'batch',
+        actor: batchActor,
       });
     }
     if (batch.kind === 'reminder' || batch.kind === 'reminder_1') {

@@ -61,9 +61,11 @@ export interface EventRow {
   no_phrases_json: string;
   sheet_id: string;
   sheet_tab: string;
+  sheet_name: string;
   sheet_auto_sync: number;
   sheet_last_sync_at: string | null;
   sheet_last_error: string;
+  sheet_permission_lost: number;
   apps_script_url: string;
   bridge_token: string;
   created_at: string;
@@ -181,9 +183,11 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       no_phrases_json TEXT NOT NULL,
       sheet_id TEXT NOT NULL DEFAULT '',
       sheet_tab TEXT NOT NULL DEFAULT 'qr_invite',
+      sheet_name TEXT NOT NULL DEFAULT '',
       sheet_auto_sync INTEGER NOT NULL DEFAULT 0,
       sheet_last_sync_at TEXT,
       sheet_last_error TEXT NOT NULL DEFAULT '',
+      sheet_permission_lost INTEGER NOT NULL DEFAULT 0,
       apps_script_url TEXT NOT NULL DEFAULT '',
       bridge_token TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
@@ -349,6 +353,38 @@ export function createDatabase(dbFilePath?: string): Database.Database {
     );
 
     CREATE INDEX IF NOT EXISTS idx_pin_attempts_lookup ON pin_attempts(device_key, event_id, failed_at);
+
+    CREATE TABLE IF NOT EXISTS needs_attention_replies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      phone TEXT NOT NULL,
+      phone_last10 TEXT NOT NULL,
+      intent TEXT NOT NULL DEFAULT '',
+      reply_text TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL,
+      candidate_event_ids_json TEXT NOT NULL DEFAULT '[]',
+      resolved INTEGER NOT NULL DEFAULT 0,
+      resolved_event_id INTEGER,
+      resolved_by TEXT NOT NULL DEFAULT '',
+      resolved_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_needs_attn_open ON needs_attention_replies(resolved, id DESC);
+
+    CREATE TABLE IF NOT EXISTS sheet_write_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      guest_id INTEGER REFERENCES guests(id) ON DELETE CASCADE,
+      reason TEXT NOT NULL DEFAULT 'update',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      next_retry_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(event_id, guest_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_sheet_queue_due ON sheet_write_queue(event_id, next_retry_at);
   `);
 
   // Idempotent column migrations for existing databases
@@ -411,6 +447,12 @@ export function createDatabase(dbFilePath?: string): Database.Database {
   }
   if (!eventCols.has('personal_invite_image_mime')) {
     db.exec('ALTER TABLE events ADD COLUMN personal_invite_image_mime TEXT');
+  }
+  if (!eventCols.has('sheet_name')) {
+    db.exec("ALTER TABLE events ADD COLUMN sheet_name TEXT NOT NULL DEFAULT ''");
+  }
+  if (!eventCols.has('sheet_permission_lost')) {
+    db.exec('ALTER TABLE events ADD COLUMN sheet_permission_lost INTEGER NOT NULL DEFAULT 0');
   }
 
   const batchCols = new Set(
@@ -508,6 +550,10 @@ export function getDb(): Database.Database {
   return _singletonDb;
 }
 
+export function getEnvSecretStrict(envName: string): string {
+  return process.env[envName]?.trim() || '';
+}
+
 export function getOrCreateSecret(db: Database.Database, key: string, envName: string, bytes = 32): string {
   const fromEnv = process.env[envName]?.trim();
   if (fromEnv) return fromEnv;
@@ -518,6 +564,33 @@ export function getOrCreateSecret(db: Database.Database, key: string, envName: s
   const generated = crypto.randomBytes(bytes).toString('hex');
   db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run(key, generated, nowUtcIso());
   return generated;
+}
+
+const cloudDirtyHooks = new WeakMap<Database.Database, () => void>();
+
+export function registerCloudDirtyHook(db: Database.Database, hook: () => void): void {
+  cloudDirtyHooks.set(db, hook);
+}
+
+export function notifyCloudDirty(db: Database.Database): void {
+  const now = nowUtcIso();
+  try {
+    db.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES ('cloud_last_dirty_at', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(now, now);
+    const curRow = db.prepare("SELECT value FROM settings WHERE key = 'cloud_unsaved_count'").get() as
+      | { value: string }
+      | undefined;
+    const nextCount = (Number.parseInt(curRow?.value ?? '0', 10) || 0) + 1;
+    db.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES ('cloud_unsaved_count', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(String(nextCount), now);
+  } catch {
+    // ignore if db closed
+  }
+  cloudDirtyHooks.get(db)?.();
 }
 
 function deriveCipherKey(db: Database.Database): Buffer {
@@ -555,6 +628,7 @@ export function logActivity(
   db.prepare(
     'INSERT INTO activity_logs (event_id, actor, action, details, created_at) VALUES (?, ?, ?, ?, ?)',
   ).run(eventId, actor, action, details, nowUtcIso());
+  notifyCloudDirty(db);
 }
 
 export function generateUniquePassIdForEvent(
@@ -720,7 +794,11 @@ export function performAtomicCheckIn(
     };
   });
 
-  return tx.immediate();
+  const result = tx.immediate();
+  if (result.outcome === 'welcome') {
+    notifyCloudDirty(db);
+  }
+  return result;
 }
 
 export function makeUniqueEventSlug(db: Database.Database, rawName: string): string {

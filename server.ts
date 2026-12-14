@@ -3,9 +3,10 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import { ensureDefaultEvent, getDb, getOrCreateSecret } from './src/server/db.ts';
+import { ensureDefaultEvent, getDb, getEnvSecretStrict } from './src/server/db.ts';
+import { restoreCloudOnStartup } from './src/server/cloudBackup.ts';
 import { registerAppRoutes } from './src/server/routes.ts';
-import { startSheetsBackgroundPoller } from './src/server/sheets.ts';
+import { reconcileSheetsAfterStartup, startSheetsBackgroundPoller } from './src/server/sheets.ts';
 import { getPublicBaseUrl, startBackgroundWorkers } from './src/server/workers.ts';
 
 async function startServer() {
@@ -15,11 +16,32 @@ async function startServer() {
 
   const port = Number(process.env['PORT'] || 3000);
   const db = getDb();
-  const passIdSecret = getOrCreateSecret(db, 'pass_id_secret', 'PASS_ID_SECRET', 32);
-  const webhookToken = getOrCreateSecret(db, 'webhook_token', 'WEBHOOK_TOKEN', 24);
-  ensureDefaultEvent(db);
 
-  registerAppRoutes(app, db, { passIdSecret, webhookToken, localPort: port, requireFirebaseAuth: true });
+  const passIdSecret = getEnvSecretStrict('PASS_ID_SECRET');
+  const webhookToken = getEnvSecretStrict('WEBHOOK_TOKEN');
+  const missingSecrets: string[] = [];
+  if (!passIdSecret) missingSecrets.push('PASS_ID_SECRET');
+  if (!webhookToken) missingSecrets.push('WEBHOOK_TOKEN');
+
+  if (missingSecrets.length > 0) {
+    console.error(
+      `[CONFIGURATION ERROR] Missing required environment secret(s): ${missingSecrets.join(', ')}. ` +
+        'Set them in your environment settings (.env or Cloud Run variables). New Pass ID allocation and webhook ingestion will be blocked until configured.',
+    );
+  }
+
+  // Restore any registered server cloud backup before registering live endpoints or background workers
+  await restoreCloudOnStartup(db);
+  ensureDefaultEvent(db);
+  await reconcileSheetsAfterStartup(db, passIdSecret);
+
+  registerAppRoutes(app, db, {
+    passIdSecret,
+    webhookToken,
+    localPort: port,
+    requireFirebaseAuth: true,
+    enforceAllowlist: true,
+  });
 
   startBackgroundWorkers(db, () => getPublicBaseUrl());
   startSheetsBackgroundPoller(db, passIdSecret);
