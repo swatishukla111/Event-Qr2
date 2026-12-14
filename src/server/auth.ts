@@ -28,6 +28,23 @@ export interface OrganiserMiddlewareOptions {
   verifyIdTokenOverride?: (token: string) => Promise<{ uid: string; email?: string; email_verified?: boolean }>;
 }
 
+/**
+ * Accounts that are always owners with full rights. They can never be locked out, even when the tool
+ * restarts with an empty organiser list or another account signs in first.
+ * OWNER_EMAIL (one or more emails separated by commas) adds to this list.
+ */
+const BUILT_IN_OWNER_EMAILS = ['shuklaswati20031@gmail.com'];
+
+export function isPermanentOwnerEmail(email: string): boolean {
+  const wanted = email.trim().toLowerCase();
+  if (!wanted) return false;
+  const fromEnv = (process.env['OWNER_EMAIL'] ?? '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return BUILT_IN_OWNER_EMAILS.includes(wanted) || fromEnv.includes(wanted);
+}
+
 let cachedFirebaseProjectId: string | null | undefined;
 
 function getConfiguredFirebaseProjectId(): string | null {
@@ -84,6 +101,20 @@ export function createOrganiserMiddleware(db: Database.Database, options: Organi
         }
 
         const email = decoded.email.toLowerCase();
+
+        // A permanent owner always gets in with full rights
+        if (isPermanentOwnerEmail(email)) {
+          const nowOwner = nowUtcIso();
+          db.prepare(
+            `INSERT INTO allowlist (email, role, added_by, created_at) VALUES (?, 'owner', 'permanent_owner', ?)
+             ON CONFLICT(email) DO UPDATE SET role = 'owner'`,
+          ).run(email, nowOwner);
+          db.prepare(
+            `INSERT INTO settings (key, value, updated_at) VALUES ('allowlist_bootstrapped', '1', ?)
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+          ).run(nowOwner);
+        }
+
         let entry = db
           .prepare('SELECT email, role FROM allowlist WHERE LOWER(email) = ?')
           .get(email) as { email: string; role: string } | undefined;
