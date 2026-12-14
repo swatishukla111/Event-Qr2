@@ -108,7 +108,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
     {
       num: '04',
       title: 'Google Sheet (connected by default for the Andheri event)',
-      body: 'The Andheri event is already connected to its Google Sheet, tab "Sheet1", and stays connected after a restart or a new publish. Sign in here with a Google account that can edit that sheet. Changes are written to the sheet while an organiser has this dashboard open (and for about 50 minutes after); otherwise they wait in a queue and are written the next time someone opens it. For other events, paste the sheet link under Run Event → Google Sheets. The Apps Script below is optional: add it only if the sheet must update at all times with nobody signed in.',
+      body: 'The Andheri event is already connected to its Google Sheet, tab "Sheet1". Sign in here with a Google account that can edit that sheet. Changes are written to the sheet while an organiser has this dashboard open (and for about 50 minutes after); otherwise they wait in a queue and are written the next time someone opens it. For other events, paste the sheet link under Run Event → Google Sheets. The Apps Script below is optional: add it only if the sheet must update at all times with nobody signed in.',
     },
     {
       num: '05',
@@ -144,53 +144,45 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
 
   const savedPlaces = [
     {
-      title: 'This tool’s own working copy',
-      body: 'Kept on the server while it is running. It is cleared whenever the server restarts or a new version is published, so it is never the only copy.',
-    },
-    {
-      title: 'Cloud backup (Google Firestore)',
-      body: `The permanent copy. Each event is saved under shared_events → ${eventSlug} (event settings, message history) with its guests in the "chunks" folder below it; the organiser list and workspace settings are saved under shared_events → workspace-metadata. The bar at the top of the dashboard shows "Last saved to cloud" with the time. After a restart the tool restores itself from here.`,
+      title: 'Cloud copy',
+      body: 'The safe, permanent copy of every event, guest, reply, QR pass and check-in. The bar at the top of the dashboard shows "Last saved to cloud" with the time. Everyone on the organiser list sees the same saved data.',
     },
     {
       title: 'Google Sheet',
       body: 'A readable copy for the team: name, phone, Invite status (RSVP), QR sent, Pass ID, check-in and reminder columns. The Remarks column and any other columns are never changed by this tool.',
     },
   ];
+
   const saveMoments = [
     {
-      when: 'Every time you open the dashboard',
-      what: 'Look at the bar at the top. "Last saved to cloud" should show a recent time with no red warning, and "Sheet" should say connected. Saving happens by itself while the dashboard is open.',
+      when: 'When you open the dashboard',
+      what: 'Look at the bar at the top. "Last saved to cloud" should show a recent time with no red warning, and "Sheet" should say connected.',
     },
     {
-      when: 'Right after loading or importing guests',
-      what: 'Press "Save to cloud now", wait for the time to change, then press "Write everything to sheet now" so the Google Sheet gets every guest.',
+      when: 'After adding or importing guests',
+      what: 'Press "Save to cloud now" and wait for the time to change. Then press "Write everything to sheet now" so the Google Sheet gets every guest.',
     },
     {
-      when: 'After sending invitations or a reminder wave',
-      what: 'Wait until the sending bar finishes, then press "Save to cloud now". The sheet updates by itself; if it shows "changes waiting" for more than 5 minutes, press "Write everything to sheet now".',
+      when: 'After sending invitations or a reminder',
+      what: 'Wait until sending finishes, then press "Save to cloud now". The sheet updates by itself; if it shows "changes waiting" for more than 5 minutes, press "Write everything to sheet now".',
     },
     {
-      when: 'Before publishing a new version from AI Studio',
-      what: 'Always press "Save to cloud now" first and wait for a time with no warning. Publishing restarts the tool and clears its working copy, so anything not saved to cloud is lost.',
-    },
-    {
-      when: 'After publishing or any restart',
-      what: 'Sign in again and check the guest numbers at the top are the same as before. If they show zero, wait a minute and refresh — the tool restores itself from the cloud.',
-    },
-    {
-      when: 'Before closing the dashboard for the day',
-      what: 'Press "Save to cloud now" and check "0 change(s) waiting" for the sheet. Replies still arrive and QR passes still go out while the dashboard is closed; the sheet catches up the next time someone opens it.',
+      when: 'Before you close the dashboard',
+      what: 'Press "Save to cloud now" and check the sheet shows "0 change(s) waiting". Replies still come in and QR passes still go out while the dashboard is closed.',
     },
     {
       when: 'The evening before the event',
-      what: 'Press both buttons, then open the Door Scanner on the reception phone, enter the PIN, and test one pass (or type a Pass ID in the scanner search box). Undo that test check-in from the guest list afterwards.',
+      what: 'Press both buttons. Then open the Door Scanner on the reception phone, enter the PIN and test one pass (or type a Pass ID in the scanner search box). Undo that test check-in from the guest list afterwards.',
     },
     {
       when: 'On event day',
-      what: 'Keep one organiser dashboard open on a laptop the whole day so cloud saves and sheet updates keep running. Press "Save to cloud now" once when the doors close.',
+      what: 'Keep one dashboard open on a laptop the whole day so saving and sheet updates keep running. Press "Save to cloud now" once when the doors close.',
+    },
+    {
+      when: 'If you see a red warning',
+      what: 'Press the same button once more. If the warning stays, do not close the dashboard — tell the event owner straight away.',
     },
   ];
-
   const headerRowTabDelimited = SHEET_HEADER_COLUMNS.join('\t');
 
   return (
@@ -221,11 +213,10 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
           <p className="font-label text-xs text-[#4e0e96] mb-1">Saving</p>
           <h2 className="text-2xl text-[#2e2145]">Where your data is saved</h2>
           <p className="text-sm text-[#4a3a68] mt-1">
-            Before publishing a new version, press <strong>Save to cloud now</strong> at the top of the dashboard and wait until
-            &ldquo;Last saved to cloud&rdquo; shows a time with no warning.
+            Your work is saved in two places. Saving happens by itself while the dashboard is open; the checklist below says when to press the buttons yourself.
           </p>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {savedPlaces.map((place) => (
             <div key={place.title} className="p-4 rounded-2xl bg-[#f6f7f9] border border-[#e0e4ea]">
               <h3 className="text-sm font-semibold text-[#2e2145] mb-1.5">{place.title}</h3>
