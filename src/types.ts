@@ -189,7 +189,16 @@ export interface PaginationInfo {
 
 export interface SendBatchItem {
   id: number;
-  kind: 'invite' | 'pass' | 'reminder' | 'reminder_1' | 'reminder_2' | 'reminder_3' | 'checkin_msg' | 'thankyou';
+  kind:
+    | 'invite'
+    | 'invite_personal'
+    | 'pass'
+    | 'reminder'
+    | 'reminder_1'
+    | 'reminder_2'
+    | 'reminder_3'
+    | 'checkin_msg'
+    | 'thankyou';
   status: 'running' | 'stopped' | 'paused_cap' | 'completed';
   totalCount: number;
   processedCount: number;

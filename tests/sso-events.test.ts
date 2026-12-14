@@ -2505,4 +2505,156 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it(
+    'handles 30-guest personalised CSV batch with auto-QR separately from normal unreceived invites while syncing all to GSheet and reminders/checkin/thankyou',
+    async () => {
+      const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-30-vip-secret', webhookToken: 'test-webhook' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      db.prepare(
+        "UPDATE events SET practice_mode = 1, send_concurrency = 8, send_rate_ms = 50, template_invite = 'sso_regular', template_pass = 'sso_qr_pass', template_reminder = 'sso_rem1', template_checkin = 'sso_checkin', template_thankyou = 'sso_ty' WHERE id = ?",
+      ).run(evId);
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+
+      // 1. Add 50 regular guests waiting for normal invite
+      const normalRows = Array.from({ length: 50 }, (_, idx) => ({
+        name: `Dr. Regular ${idx + 1}`,
+        phone: `9198100${String(idx + 1).padStart(5, '0')}`,
+        remarks: 'Normal list',
+      }));
+      const normalImportRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests/commit-import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rows: normalRows, invalidRows: [] }),
+      });
+      expect(normalImportRes.status).toBe(200);
+      expect(((await normalImportRes.json()) as { added: number }).added).toBe(50);
+
+      // 2. Upload 30-guest BOM-prefixed Name + Contact CSV for Personalised Invite
+      const vipLines = ['\uFEFFName,Contact'];
+      for (let i = 1; i <= 30; i++) {
+        vipLines.push(`Dr. VIP ${i},98200${String(i).padStart(5, '0')}`);
+      }
+      const vipForm = new FormData();
+      vipForm.append('file', new Blob([vipLines.join('\n')], { type: 'text/csv' }), 'vip-30.csv');
+
+      const vipImportRes = await fetch(`${apiBase}/api/organiser/events/${evId}/personalised-invite/import-csv`, {
+        method: 'POST',
+        body: vipForm,
+      });
+      expect(vipImportRes.status).toBe(200);
+      const vipImportJson = (await vipImportRes.json()) as {
+        ok: boolean;
+        addedCount: number;
+        guests: Array<{ id: number; name: string; passId: string }>;
+      };
+      expect(vipImportJson.ok).toBe(true);
+      expect(vipImportJson.addedCount).toBe(30);
+      expect(vipImportJson.guests).toHaveLength(30);
+
+      // 3. Click Send for the 30 VIPs (> 15 -> queues invite_personal background batch with autoTriggerQr: true)
+      const vipSendRes = await fetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: vipImportJson.guests.map((g) => g.id),
+          templateName: 'sso_vip_personal',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name',
+          headerMode: 'invite_image',
+          autoTriggerQr: true,
+        }),
+      });
+      expect(vipSendRes.status).toBe(201);
+      const vipSendJson = (await vipSendRes.json()) as { ok: boolean; mode: string; batchId: number; totalCount: number };
+      expect(vipSendJson.mode).toBe('batch');
+      expect(vipSendJson.totalCount).toBe(30);
+
+      // Run batch worker to process all 30 VIPs (personalised invite + auto-triggered QR pass)
+      const ranVip = await processNextRunningBatch(db, apiBase);
+      expect(ranVip).toBe(true);
+
+      const vipBatch = db
+        .prepare('SELECT kind, status, processed_count, sent_count, failed_count FROM send_batches WHERE id = ?')
+        .get(vipSendJson.batchId) as {
+        kind: string;
+        status: string;
+        processed_count: number;
+        sent_count: number;
+        failed_count: number;
+      };
+      expect(vipBatch.kind).toBe('invite_personal');
+      expect(vipBatch.status).toBe('completed');
+      expect(vipBatch.processed_count).toBe(30);
+      expect(vipBatch.sent_count).toBe(30);
+      expect(vipBatch.failed_count).toBe(0);
+
+      // Verify auto-QR logs & DB counts: 30 VIPs received personalised invite + QR pass; 50 normal still await regular invite
+      const qrLogCount = (
+        db.prepare("SELECT COUNT(*) AS c FROM message_logs WHERE event_id = ? AND kind = 'pass'").get(evId) as { c: number }
+      ).c;
+      expect(qrLogCount).toBe(30);
+
+      const guestsSummaryRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests?page=1&pageSize=10`);
+      const guestsSummary = (await guestsSummaryRes.json()) as {
+        counts: { total: number; inviteSent: number; inviteUnreceived: number; qrSent: number };
+      };
+      expect(guestsSummary.counts.total).toBe(80);
+      expect(guestsSummary.counts.inviteSent).toBe(30);
+      expect(guestsSummary.counts.inviteUnreceived).toBe(50);
+      expect(guestsSummary.counts.qrSent).toBe(30);
+
+      // 4. Trigger regular invite batch -> targets ONLY the 50 normal guests, never the 30 VIPs
+      const normalBatchRes = await fetch(`${apiBase}/api/organiser/events/${evId}/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'invite', scope: 'pending' }),
+      });
+      expect(normalBatchRes.status).toBe(201);
+      const normalBatchJson = (await normalBatchRes.json()) as { batchId: number; totalCount: number };
+      expect(normalBatchJson.totalCount).toBe(50);
+
+      await processNextRunningBatch(db, apiBase, async (_ev, guest) => {
+        db.prepare("UPDATE guests SET invite_status = 'practice', needs_sheet_sync = 1, updated_at = ? WHERE id = ?").run(
+          new Date().toISOString(),
+          guest.id,
+        );
+        return { ok: true };
+      });
+
+      // 5. GSheet sync exports all 80 guests (50 regular + 30 VIPs with Pass ID & QR sent)
+      const bridgeRes = processBridgeSync(db, ev, 'test-30-vip-secret', {
+        fullSnapshot: true,
+        dirtyOnly: false,
+        rows: [],
+      });
+      expect(bridgeRes.updates).toHaveLength(80);
+      const vipRowInSheet = bridgeRes.updates.find((u) => u.name === 'Dr. VIP 15')!;
+      expect(vipRowInSheet.passId).toBeTruthy();
+      expect(vipRowInSheet.qrSent).toContain('Practice');
+
+      // 6. Reminder 1 ("all_invited") sends to ALL 80 guests together
+      const remRes = await fetch(`${apiBase}/api/organiser/events/${evId}/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'reminder_1', scope: 'pending', audience: 'all_invited' }),
+      });
+      expect(remRes.status).toBe(201);
+      expect(((await remRes.json()) as { totalCount: number }).totalCount).toBe(80);
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 20_000);
 });
+

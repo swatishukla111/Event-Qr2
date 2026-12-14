@@ -1892,7 +1892,7 @@ export function registerAppRoutes(
           }
         }
       } else {
-        const text = req.file.buffer.toString('utf8');
+        const text = req.file.buffer.toString('utf8').replace(/^\uFEFF/, '');
         const parsed = Papa.parse<string[]>(text, { skipEmptyLines: true });
         const rows = parsed.data;
         if (rows.length > 0) {
@@ -1921,7 +1921,7 @@ export function registerAppRoutes(
       return { rawPairs };
     }
 
-    const csvText = String(req.body?.csvText ?? '').trim();
+    const csvText = String(req.body?.csvText ?? '').replace(/^\uFEFF/, '').trim();
     if (csvText) {
       const parsed = Papa.parse<string[]>(csvText, { skipEmptyLines: true });
       const rows = parsed.data;

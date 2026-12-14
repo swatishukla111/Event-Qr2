@@ -303,6 +303,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [piError, setPiError] = useState('');
   const [piResult, setPiResult] = useState<{
     mode: 'immediate' | 'batch';
+    batchId?: number;
     totalCount: number;
     sentCount?: number;
     failedCount?: number;
@@ -525,8 +526,25 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   }, [currentEvent, showSetupWizard, navTab, loadGuests, loadWebhookStatus]);
 
   // Poll when a batch is running or a pass is awaiting delivery confirmation
+  const wasBatchRunningRef = useRef(false);
   useEffect(() => {
     const hasRunning = batches.some((b) => b.status === 'running');
+    if (wasBatchRunningRef.current && !hasRunning) {
+      // Batch just finished (e.g., 30-guest personalised invite + auto-QR): push updates to connected Google Sheet
+      const token = getCachedSheetsAccessToken();
+      const hasAppsScript = Boolean(currentEvent?.appsScriptUrl?.trim());
+      if (currentEvent && ((currentEvent.sheetId.trim() && token) || hasAppsScript)) {
+        const headers: Record<string, string> = {};
+        if (token) headers['X-Google-Access-Token'] = token;
+        void apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/sync`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ autoEnableSync: true, ...(token ? { googleAccessToken: token } : {}) }),
+        }).catch(() => {});
+      }
+    }
+    wasBatchRunningRef.current = hasRunning;
+
     const hasPendingPass = guests.some((g) => ['sent', 'claiming', 'retry_wait'].includes(g.passStatus));
     if ((!hasRunning && !hasPendingPass) || !currentEvent) return;
     const intervalMs = hasRunning ? 4000 : 12000;
@@ -1100,6 +1118,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     setPiAddPhone('');
     setPiAddRemarks('');
     setPersonalInviteOpen(true);
+    if (organiser.tubelightConfigured && tlTemplates.length === 0 && !tlTemplatesLoading) {
+      void handleLoadTubelightTemplates();
+    }
   };
 
   useEffect(() => {
@@ -1265,6 +1286,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       if (!res.ok) throw new Error(data.error || 'Could not send personalised invites.');
       setPiResult({
         mode: data.mode === 'batch' ? 'batch' : 'immediate',
+        batchId: typeof data.batchId === 'number' ? data.batchId : undefined,
         totalCount: Number(data.totalCount ?? piSelectedGuests.length),
         sentCount: data.sentCount,
         failedCount: data.failedCount,
@@ -1841,6 +1863,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const scannerUrl = `${window.location.origin}/scan/${currentEvent.slug}`;
   const usbKioskUrl = `${window.location.origin}/scan/${currentEvent.slug}?mode=usb`;
   const activeInviteBatch = batches.find((b) => b.kind === 'invite' && b.status !== 'completed' && b.status !== 'stopped');
+  const activePersonalInviteBatch = batches.find(
+    (b) => b.kind === 'invite_personal' && b.status !== 'completed' && b.status !== 'stopped',
+  );
   const activePassBatch = batches.find((b) => b.kind === 'pass' && b.status !== 'completed' && b.status !== 'stopped');
   const activeReminderBatch = batches.find(
     (b) => (b.kind === 'reminder' || b.kind.startsWith('reminder_')) && b.status !== 'completed' && b.status !== 'stopped',
@@ -2310,6 +2335,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span>Import CSV / Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openPersonalInviteModal()}
+                    className="px-3.5 py-1.5 rounded-full bg-[#6d28d9] hover:bg-[#5b21b6] text-white text-[11px] font-label inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Personalised invite (CSV)</span>
                   </button>
                   <button
                     type="button"
@@ -2800,6 +2833,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   >
                     Unreceived Invites ({pendingInviteCount})
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => openPersonalInviteModal()}
+                    className="px-3 py-1.5 rounded-full bg-[#6d28d9] hover:bg-[#5b21b6] text-white text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Send className="w-3 h-3" />
+                    <span>Personalised invite (CSV)</span>
+                  </button>
                   {pendingInviteCount > 0 && (
                     <button
                       type="button"
@@ -2932,48 +2973,58 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         </p>
                       )}
 
-                      {activeInviteBatch && (
-                        <div className="p-2.5 rounded-xl bg-[#f4efff] space-y-1.5">
-                          <div className="flex justify-between text-[11px] font-medium text-[#2e2145]">
-                            <span className="capitalize">
-                              {activeInviteBatch.status === 'paused_cap' ? 'Daily limit paused' : activeInviteBatch.status.replace('_', ' ')}
-                            </span>
-                            <span className="font-mono-num">
-                              {activeInviteBatch.processedCount} / {activeInviteBatch.totalCount}
-                            </span>
-                          </div>
-                          <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
-                            <div
-                              className="h-full bg-[#4e0e96]"
-                              style={{
-                                width: `${Math.round((activeInviteBatch.processedCount / Math.max(1, activeInviteBatch.totalCount)) * 100)}%`,
-                              }}
-                            />
-                          </div>
-                          <div className="flex items-center justify-between gap-2">
-                            {activeInviteBatch.status === 'paused_cap' && (
-                              <span className="text-[11px] text-[#d24a00]">
-                                {activeInviteBatch.deferredCount} left
-                              </span>
-                            )}
-                            {activeInviteBatch.status === 'running' ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleBatchControl(activeInviteBatch.id, 'stop')}
-                                className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
-                              >
-                                Stop
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => void handleBatchControl(activeInviteBatch.id, 'resume')}
-                                className="px-3 py-1 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer"
-                              >
-                                Resume batch
-                              </button>
-                            )}
-                          </div>
+                      {(activeInviteBatch || activePersonalInviteBatch) && (
+                        <div className="space-y-1.5">
+                          {[
+                            { label: 'Regular invite', batch: activeInviteBatch },
+                            { label: 'Personalised invite', batch: activePersonalInviteBatch },
+                          ]
+                            .filter((item): item is { label: string; batch: SendBatchItem } => Boolean(item.batch))
+                            .map(({ label, batch }) => (
+                              <div key={batch.id} className="p-2.5 rounded-xl bg-[#f4efff] space-y-1.5">
+                                <div className="flex justify-between text-[11px] font-medium text-[#2e2145]">
+                                  <span>
+                                    {label}:{' '}
+                                    {batch.status === 'paused_cap'
+                                      ? 'Daily limit paused'
+                                      : batch.status.replace('_', ' ')}
+                                  </span>
+                                  <span className="font-mono-num">
+                                    {batch.processedCount} / {batch.totalCount}
+                                  </span>
+                                </div>
+                                <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
+                                  <div
+                                    className="h-full bg-[#4e0e96]"
+                                    style={{
+                                      width: `${Math.round((batch.processedCount / Math.max(1, batch.totalCount)) * 100)}%`,
+                                    }}
+                                  />
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  {batch.status === 'paused_cap' && (
+                                    <span className="text-[11px] text-[#d24a00]">{batch.deferredCount} left</span>
+                                  )}
+                                  {batch.status === 'running' ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleBatchControl(batch.id, 'stop')}
+                                      className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
+                                    >
+                                      Stop
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleBatchControl(batch.id, 'resume')}
+                                      className="px-3 py-1 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer"
+                                    >
+                                      Resume batch
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
                         </div>
                       )}
 
@@ -3015,7 +3066,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         onClick={() => openPersonalInviteModal()}
                         className="w-full px-3 py-2 rounded-full border border-[#4e0e96] bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] font-label text-xs cursor-pointer"
                       >
-                        Send personalised invite (few guests)
+                        Send personalised invite (CSV / VIP)
                       </button>
                       {pendingInviteCount > 0 && (
                         <button
@@ -6319,14 +6370,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         </div>
       )}
 
-      {/* SEND PERSONALISED INVITE MODAL (FEW GUESTS, SAME QR SCANNER PASS ID) */}
+      {/* SEND PERSONALISED INVITE MODAL (CSV / SELECTED GUESTS, SAME QR SCANNER PASS ID) */}
       {personalInviteOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="sso-panel max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden">
             <div className="p-6 border-b border-[#e0e4ea] flex items-center justify-between gap-3">
               <div>
-                <p className="font-label text-xs text-[#4e0e96]">Custom template · Same door scanner Pass ID</p>
-                <h2 className="text-2xl text-[#2e2145]">Send personalised invite (few guests)</h2>
+                <p className="font-label text-xs text-[#4e0e96]">Separate VIP / Personalised list · Same GSheet &amp; Pass ID</p>
+                <h2 className="text-2xl text-[#2e2145]">Send personalised invite (CSV / VIP)</h2>
               </div>
               <button
                 type="button"
@@ -6338,13 +6389,20 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             </div>
 
             <form onSubmit={handleSendPersonalisedInviteSubmit} className="p-6 overflow-y-auto space-y-5">
-              <div className="p-3.5 rounded-xl bg-[#f4efff] border border-[#cdb4f4] text-xs text-[#2e2145] space-y-1">
+              <div className="p-3.5 rounded-xl bg-[#f4efff] border border-[#cdb4f4] text-xs text-[#2e2145] space-y-1.5">
                 <p>
-                  Upload a Name &amp; Contact CSV (or pick/add guests below), choose your personalised WhatsApp template, and click Send.
+                  Upload your separate <span className="font-semibold">Name &amp; Contact CSV</span> (e.g. 30 VIP guests), choose your personalised WhatsApp template, and click <span className="font-semibold">Send</span>.
                 </p>
                 <p className="text-[#4a3a68]">
-                  New contacts save automatically into the <span className="font-semibold">same connected Google Sheet</span> with their own <span className="font-semibold">Pass ID</span>, QR Pass can auto-trigger right on Send (or on Yes), and Reminders, Check-in &amp; Thank-you include them with everyone else.
+                  Their names, phone numbers &amp; Pass IDs sync into the <span className="font-semibold">same connected Google Sheet</span>, QR Passes auto-trigger, they are marked invited so <span className="font-semibold">Send invite to unreceived</span> only goes to your remaining regular guests, and Reminders, Check-in &amp; Thank-you include everyone.
                 </p>
+                {currentEvent && (currentEvent.sheetId || currentEvent.appsScriptUrl) && (
+                  <p className={`text-[11px] font-medium ${sheetsTokenReady || currentEvent.appsScriptUrl ? 'text-[#297a31]' : 'text-[#d24a00]'}`}>
+                    {sheetsTokenReady || currentEvent.appsScriptUrl
+                      ? 'Google Sheet auto-sync active — new CSV rows & QR statuses push automatically.'
+                      : 'Google Sheet link saved — click Connect Sheet in the top bar once in this browser session so new CSV rows push immediately.'}
+                  </p>
+                )}
               </div>
 
               {/* 1. Recipients: Search across 20k+ guests + selected chips + inline add */}
@@ -6523,28 +6581,59 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </div>
 
                 {tlTemplates.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-[#656c78]">Quick pick:</span>
-                    {tlTemplates.slice(0, 12).map((tpl) => (
-                      <button
-                        key={`pi-${tpl.name}:${tpl.language}`}
-                        type="button"
-                        onClick={() => {
+                  <div className="space-y-2">
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">
+                        Select approved Tubelight template
+                      </label>
+                      <select
+                        value={
+                          tlTemplates.some((t) => t.name === piTemplateName) ? piTemplateName : ''
+                        }
+                        onChange={(e) => {
+                          const tpl = tlTemplates.find((t) => t.name === e.target.value);
+                          if (!tpl) return;
                           setPiTemplateName(tpl.name);
                           setPiLanguage(tpl.language);
                           if (tpl.bodyParamCount === 0) setPiBodyVarsMode('none');
-                          else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2) setPiBodyVarsMode('guest_name_and_note');
+                          else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2)
+                            setPiBodyVarsMode('guest_name_and_note');
                           else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
                         }}
-                        className={`px-2.5 py-1 rounded-full text-[11px] font-mono-num border cursor-pointer ${
-                          piTemplateName === tpl.name
-                            ? 'bg-[#4e0e96] text-white border-[#4e0e96]'
-                            : 'bg-white text-[#4e0e96] border-[#e0e4ea] hover:bg-[#f4efff]'
-                        }`}
+                        className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
                       >
-                        {tpl.name}
-                      </button>
-                    ))}
+                        <option value="">-- Choose an approved Tubelight template --</option>
+                        {tlTemplates.map((tpl) => (
+                          <option key={`pi-opt-${tpl.name}:${tpl.language}`} value={tpl.name}>
+                            {tpl.name} ({tpl.language}
+                            {tpl.bodyParamCount != null ? ` · ${tpl.bodyParamCount} var` : ''})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-[#656c78]">Quick pick:</span>
+                      {tlTemplates.slice(0, 12).map((tpl) => (
+                        <button
+                          key={`pi-${tpl.name}:${tpl.language}`}
+                          type="button"
+                          onClick={() => {
+                            setPiTemplateName(tpl.name);
+                            setPiLanguage(tpl.language);
+                            if (tpl.bodyParamCount === 0) setPiBodyVarsMode('none');
+                            else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2) setPiBodyVarsMode('guest_name_and_note');
+                            else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
+                          }}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-mono-num border cursor-pointer ${
+                            piTemplateName === tpl.name
+                              ? 'bg-[#4e0e96] text-white border-[#4e0e96]'
+                              : 'bg-white text-[#4e0e96] border-[#e0e4ea] hover:bg-[#f4efff]'
+                          }`}
+                        >
+                          {tpl.name}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -6689,28 +6778,70 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
 
               {piError && <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2.5 rounded-xl">{piError}</p>}
 
-              {piResult && (
-                <div className="p-3.5 rounded-xl bg-[#edf9ee] border border-[#297a31]/30 text-xs text-[#2e2145] space-y-1">
-                  {piResult.mode === 'batch' ? (
-                    <p className="font-semibold text-[#297a31]">
-                      Queued background personalised invite batch for {piResult.totalCount} guest(s). They are saved to your Google Sheet and included in Reminders, Check-in &amp; Thank-you.
-                    </p>
-                  ) : (
-                    <p className="font-semibold text-[#297a31]">
-                      Sent {piResult.sentCount ?? 0} of {piResult.totalCount} personalised invite(s)
-                      {Number(piResult.qrSentCount ?? 0) > 0 ? ` and auto-triggered ${piResult.qrSentCount} QR Pass(es)` : ''}
-                      {piResult.failedCount ? ` (${piResult.failedCount} failed)` : ''}. Saved to Google Sheet, ready for door QR scanning, and included in Reminders / Check-in / Thank-you.
-                    </p>
-                  )}
-                  {piResult.errors && piResult.errors.length > 0 && (
-                    <ul className="list-disc list-inside text-[#ce0035] mt-1">
-                      {piResult.errors.map((er, idx) => (
-                        <li key={idx}>{er}</li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
+              {piResult && (() => {
+                const trackedBatch = piResult.batchId
+                  ? batches.find((b) => b.id === piResult.batchId)
+                  : activePersonalInviteBatch;
+                return (
+                  <div className="p-3.5 rounded-xl bg-[#edf9ee] border border-[#297a31]/30 text-xs text-[#2e2145] space-y-2">
+                    {piResult.mode === 'batch' ? (
+                      <>
+                        <p className="font-semibold text-[#297a31]">
+                          {trackedBatch?.status === 'completed'
+                            ? `Completed ${trackedBatch.sentCount} of ${trackedBatch.totalCount} personalised invite(s)${trackedBatch.failedCount ? ` (${trackedBatch.failedCount} failed)` : ''}. Synced to Google Sheet and included in Reminders, Check-in & Thank-you.`
+                            : trackedBatch
+                              ? `Sending personalised invites in background: ${trackedBatch.processedCount} / ${trackedBatch.totalCount} processed (${trackedBatch.sentCount} sent)...`
+                              : `Queued background personalised invite batch for ${piResult.totalCount} guest(s). Saved to your Google Sheet and included in Reminders, Check-in & Thank-you.`}
+                        </p>
+                        {trackedBatch && trackedBatch.status !== 'completed' && (
+                          <div className="space-y-1.5">
+                            <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
+                              <div
+                                className="h-full bg-[#4e0e96]"
+                                style={{
+                                  width: `${Math.round((trackedBatch.processedCount / Math.max(1, trackedBatch.totalCount)) * 100)}%`,
+                                }}
+                              />
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {trackedBatch.status === 'running' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleBatchControl(trackedBatch.id, 'stop')}
+                                  className="px-3 py-1 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer"
+                                >
+                                  Stop
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleBatchControl(trackedBatch.id, 'resume')}
+                                  className="px-3 py-1 rounded-full bg-[#4e0e96] text-white text-[11px] font-label cursor-pointer"
+                                >
+                                  Resume batch
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <p className="font-semibold text-[#297a31]">
+                        Sent {piResult.sentCount ?? 0} of {piResult.totalCount} personalised invite(s)
+                        {Number(piResult.qrSentCount ?? 0) > 0 ? ` and auto-triggered ${piResult.qrSentCount} QR Pass(es)` : ''}
+                        {piResult.failedCount ? ` (${piResult.failedCount} failed)` : ''}. Saved to Google Sheet, ready for door QR scanning, and included in Reminders / Check-in / Thank-you.
+                      </p>
+                    )}
+                    {piResult.errors && piResult.errors.length > 0 && (
+                      <ul className="list-disc list-inside text-[#ce0035] mt-1">
+                        {piResult.errors.map((er, idx) => (
+                          <li key={idx}>{er}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="flex justify-end gap-3 pt-2 border-t border-[#e0e4ea]">
                 <button
