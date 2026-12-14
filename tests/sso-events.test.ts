@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import ExcelJS from 'exceljs';
 import express from 'express';
 import { describe, expect, it } from 'vitest';
 import { registerAppRoutes } from '../src/server/routes.ts';
@@ -45,6 +46,7 @@ import {
 import { renderPassPngBuffer } from '../src/server/passRenderer.ts';
 import {
   extractSpreadsheetId,
+  formatInviteSentCell,
   pushUpdatesToAppsScript,
   syncGoogleSheetForEvent,
 } from '../src/server/sheets.ts';
@@ -55,6 +57,8 @@ import {
   isLimitOrQuotaError,
   parseTubelightFailure,
   resolveTemplateBodyParams,
+  saveTubelightCredentials,
+  sendWhatsAppTemplate,
 } from '../src/server/tubelight.ts';
 import {
   applyGuestRsvpDecision,
@@ -826,9 +830,10 @@ describe('SSO Events Core Guarantees', () => {
       expect(code).toContain("TAB_NAME: \"qr_invite\"");
       expect(code).toContain("'Name', 'Phone Number', 'Invite status (RSVP)', 'QR sent'");
       expect(code).toContain("'Pass ID', 'Checked in', 'Check-in time', 'Checked in by'");
-      expect(code).toContain("'Reminder Sent', 'Remarks', 'Check-in Welcome', 'Thank-you Sent'");
+      expect(code).toContain("'Reminder Sent', 'Remarks', 'Check-in Welcome', 'Thank-you Sent', 'Invite Sent'");
       expect(code).toContain('CHECKIN_WELCOME: 10');
       expect(code).toContain('THANKYOU_SENT: 11');
+      expect(code).toContain('INVITE_SENT: 12');
       expect(code).toContain('LockService.getScriptLock()');
       expect(code).toContain('CacheService.getScriptCache()');
       expect(code).toContain('300');
@@ -1143,15 +1148,17 @@ describe('SSO Events Core Guarantees', () => {
         passId: string;
         checkinWelcome: string;
         thankyouSent: string;
+        inviteSent: string;
       }>;
       expect(pushedUpdates?.[0]?.passId).toBe('SSO4455abc');
       expect(pushedUpdates?.[0]?.qrSent).toBeTruthy();
       expect(pushedUpdates?.[0]?.checkinWelcome).toBeTruthy();
       expect(pushedUpdates?.[0]?.thankyouSent).toBeTruthy();
+      expect(pushedUpdates?.[0]?.inviteSent).toBe('Yes');
 
       let updatedHeaderRow: string[] = [];
       // Now simulate Google Sheets REST API where Pass ID is already in sheet, needs_sheet_sync is 0,
-      // and legacy 10-column sheet is missing Check-in Welcome / Thank-you Sent headers & values
+      // and legacy 10-column sheet is missing Check-in Welcome / Thank-you Sent / Invite Sent headers & values
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
         if (url.includes('fields=sheets.properties.title')) {
@@ -1196,13 +1203,15 @@ describe('SSO Events Core Guarantees', () => {
 
       const syncOut = await syncGoogleSheetForEvent(db, ev, 'fake-oauth-token', 'secret-1', 'test@sso.org');
       expect(syncOut.mirrored).toBe(1);
-      expect(updatedHeaderRow.slice(-2)).toEqual(['Check-in Welcome', 'Thank-you Sent']);
+      expect(updatedHeaderRow.slice(-3)).toEqual(['Check-in Welcome', 'Thank-you Sent', 'Invite Sent']);
       const qrCellUpdate = capturedSheetBatch.find((c) => c.range === "'qr_invite'!D2");
       const welcomeCellUpdate = capturedSheetBatch.find((c) => c.range === "'qr_invite'!K2");
       const thankyouCellUpdate = capturedSheetBatch.find((c) => c.range === "'qr_invite'!L2");
+      const inviteSentCellUpdate = capturedSheetBatch.find((c) => c.range === "'qr_invite'!M2");
       expect(qrCellUpdate?.values?.[0]?.[0]).toBeTruthy();
       expect(welcomeCellUpdate?.values?.[0]?.[0]).toBeTruthy();
       expect(thankyouCellUpdate?.values?.[0]?.[0]).toBeTruthy();
+      expect(inviteSentCellUpdate?.values?.[0]?.[0]).toBe('Yes');
     } finally {
       globalThis.fetch = originalFetch;
       db.close();
@@ -2656,5 +2665,419 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 20_000);
+
+  it('preserves invited history on previous Google Sheet sync, supports .xlsx previous-tool uploads, and supports markAsInvited in commit-import', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-prev-sheet-secret', webhookToken: 'test-webhook' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+    const originalFetch = globalThis.fetch;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      const now = new Date().toISOString();
+      db.prepare("UPDATE events SET sheet_id = 'sheet-prev-123', sheet_tab = 'qr_invite' WHERE id = ?").run(evId);
+
+      // Seed one previously-imported row that accidentally landed as not_invited (e.g. synced without checkbox earlier)
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, sheet_row_index, created_at, updated_at)
+         VALUES (?, 'Dr. Already Synced Uninvited', '919820700001', '9820700001', 'SSO7001aaa', 'not_invited', 2, ?, ?)`,
+      ).run(evId, now, now);
+
+      let sheetBatchUpdates: Array<{ range: string; values: unknown[][] }> = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('fields=sheets.properties.title')) {
+          return new Response(JSON.stringify({ sheets: [{ properties: { title: 'qr_invite' } }] }), { status: 200 });
+        }
+        if (url.includes('/values/') && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              values: [
+                [
+                  'Name',
+                  'Phone Number',
+                  'Invite status (RSVP)',
+                  'QR sent',
+                  'Pass ID',
+                  'Checked in',
+                  'Check-in time',
+                  'Checked in by',
+                  'Reminder Sent',
+                  'Remarks',
+                ],
+                ['Dr. Already Synced Uninvited', '919820700001', '', '', 'SSO7001aaa', 'FALSE', '', '', '', ''],
+                ['Dr. Prev Blank Row', '919820700002', '', '', 'SSO7002bbb', 'FALSE', '', '', '', 'Prior sheet'],
+                ['Dr. Prev Said Yes QR', '919820700003', 'Yes', '11 Dec 2026 15:30', 'SSO7003ccc', 'TRUE', '12 Dec 2026 09:45', 'Desk A', 'Yes', 'VIP'],
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes(':batchUpdate')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { data: Array<{ range: string; values: unknown[][] }> };
+          sheetBatchUpdates = parsed.data;
+          return new Response(JSON.stringify({ totalUpdatedCells: parsed.data.length }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch;
+
+      // Sync via API with assumeAllInvited: true -> upgrades existing uninvited row + imports new rows with history intact
+      const syncRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/sheets/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Google-Access-Token': 'mock-oauth-token',
+        },
+        body: JSON.stringify({ assumeAllInvited: true }),
+      });
+      expect(syncRes.status).toBe(200);
+      const syncJson = (await syncRes.json()) as { ok: boolean; imported: number; markedInvited: number };
+      expect(syncJson.ok).toBe(true);
+      expect(syncJson.imported).toBe(2);
+      expect(syncJson.markedInvited).toBe(3);
+
+      const g1 = db.prepare('SELECT invite_status FROM guests WHERE pass_id = ?').get('SSO7001aaa') as GuestRow;
+      const g2 = db.prepare('SELECT invite_status, rsvp, pass_status FROM guests WHERE pass_id = ?').get('SSO7002bbb') as GuestRow;
+      const g3 = db.prepare('SELECT invite_status, rsvp, pass_status, pass_claimed_for_rsvp_at, checked_in_at, checked_in_by, reminder_count FROM guests WHERE pass_id = ?').get('SSO7003ccc') as GuestRow;
+
+      expect(g1.invite_status).toBe('sent');
+      expect(g2.invite_status).toBe('sent');
+      expect(g2.rsvp).toBe('');
+      expect(g3.invite_status).toBe('sent');
+      expect(g3.rsvp).toBe('yes');
+      expect(g3.pass_status).toBe('sent');
+      expect(g3.pass_claimed_for_rsvp_at).toBeTruthy();
+      expect(g3.checked_in_at).toBe('2026-12-12T04:15:00.000Z'); // 12 Dec 2026 09:45 IST
+      expect(g3.checked_in_by).toBe('Desk A');
+      expect(g3.reminder_count).toBe(1);
+      // QR pass must NOT be re-triggered automatically
+      expect(claimPassForYes(db, (db.prepare('SELECT id FROM guests WHERE pass_id = ?').get('SSO7003ccc') as { id: number }).id, '')).toBe(false);
+      // Batch update reflected 'sent' back on blank rows instead of wiping 'Yes'
+      expect(sheetBatchUpdates.some((u) => u.range === "'qr_invite'!C2" && u.values[0][0] === 'sent')).toBe(true);
+      expect(sheetBatchUpdates.some((u) => u.range === "'qr_invite'!C4" && u.values[0][0] === 'No')).toBe(false);
+
+      // Zero WhatsApp messages logged during previous-sheet sync
+      expect((db.prepare('SELECT COUNT(*) AS c FROM message_logs').get() as { c: number }).c).toBe(0);
+
+      // 2. Test .xlsx file upload on /guests/import-previous with ExcelJS
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Previous');
+      ws.addRow(['Name', 'Phone', 'Pass ID', 'Invite sent at', 'RSVP', 'QR pass sent at']);
+      ws.addRow(['Dr. Excel Blank Invite', '919820700004', 'SSO7004ddd', '', '', '']);
+      ws.addRow([
+        'Dr. Excel With Date',
+        '919820700005',
+        'SSO7005eee',
+        new Date(Date.UTC(2026, 11, 11, 10, 0, 0)), // wall-clock IST date stored by ExcelJS
+        'Yes',
+        new Date(Date.UTC(2026, 11, 11, 10, 5, 0)),
+      ]);
+      const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
+
+      const form = new FormData();
+      form.append('file', new Blob([xlsxBuf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'previous.xlsx');
+      form.append('assumeAllInvited', 'true');
+
+      const prevXlsxRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/guests/import-previous`, {
+        method: 'POST',
+        body: form,
+      });
+      expect(prevXlsxRes.status).toBe(200);
+      const prevXlsxJson = (await prevXlsxRes.json()) as {
+        ok: boolean;
+        summary: { imported: number; invitesSent: number; saidYes: number; qrPassesSent: number };
+        eventCounts: { inviteUnreceived: number };
+      };
+      expect(prevXlsxJson.ok).toBe(true);
+      expect(prevXlsxJson.summary.imported).toBe(2);
+      expect(prevXlsxJson.summary.invitesSent).toBe(2);
+      expect(prevXlsxJson.summary.saidYes).toBe(1);
+      expect(prevXlsxJson.summary.qrPassesSent).toBe(1);
+      expect(prevXlsxJson.eventCounts.inviteUnreceived).toBe(0);
+
+      const g5 = db.prepare('SELECT invite_at, pass_at FROM guests WHERE pass_id = ?').get('SSO7005eee') as GuestRow;
+      expect(g5.invite_at).toBe('2026-12-11T04:30:00.000Z');
+      expect(g5.pass_at).toBe('2026-12-11T04:35:00.000Z');
+
+      // 3. Test regular commit-import with markAsInvited: true
+      const commitRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/guests/commit-import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: [{ name: 'Dr. Regular Already Invited', phone: '919820700006', remarks: 'Previous list' }],
+          invalidRows: [],
+          markAsInvited: true,
+        }),
+      });
+      expect(commitRes.status).toBe(200);
+      const commitJson = (await commitRes.json()) as { added: number; markAsInvited: boolean };
+      expect(commitJson.added).toBe(1);
+      expect(commitJson.markAsInvited).toBe(true);
+
+      const g6 = db.prepare('SELECT invite_status FROM guests WHERE phone = ?').get('919820700006') as GuestRow;
+      expect(g6.invite_status).toBe('sent');
+      expect((db.prepare('SELECT COUNT(*) AS c FROM message_logs').get() as { c: number }).c).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('guards 0-variable sso_andheri_invite_ver4 against guest_name mismatch and delivers invite without QR when autoTriggerQr is false', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-ver4-secret', webhookToken: 'test-webhook' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+    const originalFetch = globalThis.fetch;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      saveTubelightCredentials(db, 'testuser', 'testpass');
+
+      const sentPayloads: Array<{ template_name: string; body_params: string[]; header_params: string[] }> = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/authentication/login')) {
+          return new Response(JSON.stringify({ accessToken: 'mock-tl-token' }), { status: 200 });
+        }
+        if (url.includes('/retreive/template')) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  name: 'sso_andheri_invite_ver4',
+                  language: 'en',
+                  status: 'APPROVED',
+                  components: [
+                    { type: 'HEADER', format: 'IMAGE' },
+                    { type: 'BODY', text: 'You are cordially invited to SSO Andheri inauguration. Reply Yes to confirm.' },
+                  ],
+                },
+                {
+                  name: 'sso_andheri_pass_attendance_confirm_v3',
+                  language: 'en',
+                  status: 'APPROVED',
+                  components: [
+                    { type: 'HEADER', format: 'IMAGE' },
+                    { type: 'BODY', text: 'Dear {{1}}, here is your QR entry pass.' },
+                  ],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/whatsapp/api/v1/bulk/send')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+            message: { template_name: string; body_params: string[]; header_params: string[] };
+          };
+          sentPayloads.push(parsed.message);
+          return new Response(JSON.stringify({ status: 'success', request_id: 'wamid_ver4_ok' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch;
+
+      // Even if bodyVarsMode='guest_name' is accidentally passed for 0-var sso_andheri_invite_ver4,
+      // sendWhatsAppTemplate enforces body_params=[] matching Tubelight's approved template spec
+      const tplRes = await sendWhatsAppTemplate(db, {
+        toPhone: '919820777001',
+        guestName: 'Dr. VIP Ver4',
+        templateName: 'sso_andheri_invite_ver4',
+        language: 'en',
+        headerImageUrl: 'https://events.example.org/api/public/events/sso-andheri/invite-image.png',
+        practiceMode: false,
+        bodyVarsMode: 'guest_name',
+      });
+      expect(tplRes.ok).toBe(true);
+      expect(sentPayloads).toHaveLength(1);
+      expect(sentPayloads[0].template_name).toBe('sso_andheri_invite_ver4');
+      expect(sentPayloads[0].body_params).toEqual([]);
+
+      // Also verify /send-personalised-invite with templateName=sso_andheri_invite_ver4 & omitted bodyVarsMode
+      // sends ONLY the invite (no QR) when autoTriggerQr is false and does not overwrite pass_status
+      db.prepare('UPDATE events SET practice_mode = 1 WHERE id = ?').run(evId);
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, created_at, updated_at)
+         VALUES (?, 'Dr. Personal Invite Only', '919820777002', '9820777002', 'SSO7772abc', ?, ?)`,
+      ).run(evId, now, now);
+      const gRow = db.prepare('SELECT id FROM guests WHERE pass_id = ?').get('SSO7772abc') as { id: number };
+
+      const persRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [gRow.id],
+          templateName: 'sso_andheri_invite_ver4',
+          headerMode: 'invite_image',
+          autoTriggerQr: false,
+        }),
+      });
+      expect(persRes.status).toBe(200);
+      const persJson = (await persRes.json()) as { sentCount: number; qrSentCount: number };
+      expect(persJson.sentCount).toBe(1);
+      expect(persJson.qrSentCount).toBe(0);
+
+      const gAfter = db.prepare('SELECT invite_status, pass_status FROM guests WHERE id = ?').get(gRow.id) as GuestRow;
+      expect(gAfter.invite_status).toBe('practice');
+      expect(gAfter.pass_status).toBe('not_sent');
+    } finally {
+      globalThis.fetch = originalFetch;
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('adds and mirrors Invite Sent (Yes with IST / No / Failed / Practice) column in Google Sheets and respects explicit Invite Sent on sync', async () => {
+    const db = createDatabase(':memory:');
+    const originalFetch = globalThis.fetch;
+    try {
+      const evId = seedTestEvent(db, 'live');
+      const now = '2026-12-14T10:00:00.000Z';
+      db.prepare("UPDATE events SET sheet_id = 'sheet-invite-col-1', sheet_tab = 'qr_invite' WHERE id = ?").run(evId);
+
+      // Seed 4 guests covering all Invite Sent states
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, invite_at, rsvp, sheet_row_index, needs_sheet_sync, created_at, updated_at)
+         VALUES
+         (?, 'Dr. Rsvp Yes', '919820810001', '9820810001', 'SSO8101aaa', 'sent', ?, 'yes', 2, 1, ?, ?),
+         (?, 'Dr. Not Invited Yet', '919820810002', '9820810002', 'SSO8102bbb', 'not_invited', NULL, '', 3, 1, ?, ?),
+         (?, 'Dr. Failed Invite', '919820810003', '9820810003', 'SSO8103ccc', 'failed', NULL, '', 4, 1, ?, ?),
+         (?, 'Dr. Practice Invite', '919820810004', '9820810004', 'SSO8104ddd', 'practice', ?, '', 5, 1, ?, ?)`,
+      ).run(evId, now, now, now, evId, now, now, evId, now, now, evId, now, now, now);
+
+      const gRows = db.prepare('SELECT * FROM guests WHERE event_id = ? ORDER BY id ASC').all(evId) as GuestRow[];
+      expect(formatInviteSentCell(gRows[0])).toBe('Yes (14 Dec 2026, 15:30)');
+      expect(formatInviteSentCell(gRows[1])).toBe('No');
+      expect(formatInviteSentCell(gRows[2])).toBe('Failed');
+      expect(formatInviteSentCell(gRows[3])).toBe('Practice (14 Dec 2026, 15:30)');
+
+      let capturedHeadersPut: string[] = [];
+      let capturedBatch: Array<{ range: string; values: unknown[][] }> = [];
+      let whatsappSends = 0;
+
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('tubelight')) {
+          whatsappSends++;
+          return new Response(JSON.stringify({}), { status: 500 });
+        }
+        if (url.includes('fields=sheets.properties.title')) {
+          return new Response(JSON.stringify({ sheets: [{ properties: { title: 'qr_invite' } }] }), { status: 200 });
+        }
+        if (url.includes('/values/') && init?.method === 'PUT') {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as { values?: string[][] };
+          capturedHeadersPut = parsed.values?.[0] ?? [];
+          return new Response(JSON.stringify({ updatedCells: capturedHeadersPut.length }), { status: 200 });
+        }
+        if (url.includes('/values/') && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              values: [
+                [
+                  'Name',
+                  'Phone Number',
+                  'Invite status (RSVP)',
+                  'QR sent',
+                  'Pass ID',
+                  'Checked in',
+                  'Check-in time',
+                  'Checked in by',
+                  'Reminder Sent',
+                  'Remarks',
+                  'Check-in Welcome',
+                  'Thank-you Sent',
+                ],
+                ['Dr. Rsvp Yes', '919820810001', 'Yes', '', 'SSO8101aaa', 'FALSE', '', '', '', '', '', ''],
+                ['Dr. Not Invited Yet', '919820810002', '', '', 'SSO8102bbb', 'FALSE', '', '', '', '', '', ''],
+                ['Dr. Failed Invite', '919820810003', '', '', 'SSO8103ccc', 'FALSE', '', '', '', '', '', ''],
+                ['Dr. Practice Invite', '919820810004', '', '', 'SSO8104ddd', 'FALSE', '', '', '', '', '', ''],
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes(':batchUpdate')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { data: Array<{ range: string; values: unknown[][] }> };
+          capturedBatch = parsed.data;
+          return new Response(JSON.stringify({ totalUpdatedCells: parsed.data.length }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch;
+
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+      const sync1 = await syncGoogleSheetForEvent(db, ev, 'mock-oauth', 'secret-1', 'test@sso.org');
+      expect(sync1.mirrored).toBe(4);
+      expect(capturedHeadersPut[12]).toBe('Invite Sent');
+      expect(capturedBatch.find((c) => c.range === "'qr_invite'!M2")?.values?.[0]?.[0]).toBe('Yes (14 Dec 2026, 15:30)');
+      expect(capturedBatch.find((c) => c.range === "'qr_invite'!M3")?.values?.[0]?.[0]).toBe('No');
+      expect(capturedBatch.find((c) => c.range === "'qr_invite'!M4")?.values?.[0]?.[0]).toBe('Failed');
+      expect(capturedBatch.find((c) => c.range === "'qr_invite'!M5")?.values?.[0]?.[0]).toBe('Practice (14 Dec 2026, 15:30)');
+
+      // Now simulate adding 2 new rows directly in Google Sheets with Invite Sent = Yes vs No (no WhatsApp sent)
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('fields=sheets.properties.title')) {
+          return new Response(JSON.stringify({ sheets: [{ properties: { title: 'qr_invite' } }] }), { status: 200 });
+        }
+        if (url.includes('/values/') && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              values: [
+                [
+                  'Name',
+                  'Phone Number',
+                  'Invite status (RSVP)',
+                  'QR sent',
+                  'Pass ID',
+                  'Checked in',
+                  'Check-in time',
+                  'Checked in by',
+                  'Reminder Sent',
+                  'Remarks',
+                  'Check-in Welcome',
+                  'Thank-you Sent',
+                  'Invite Sent',
+                ],
+                ['Dr. Sheet Marked Sent', '919820810005', '', '', 'SSO8105eee', 'FALSE', '', '', '', '', '', '', 'Yes (14 Dec 2026, 16:00)'],
+                ['Dr. Sheet Marked Not', '919820810006', 'Yes', '', 'SSO8106fff', 'FALSE', '', '', '', '', '', '', 'No'],
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes(':batchUpdate')) {
+          return new Response(JSON.stringify({ totalUpdatedCells: 0 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch;
+
+      const sync2 = await syncGoogleSheetForEvent(db, ev, 'mock-oauth', 'secret-1', 'test@sso.org');
+      expect(sync2.imported).toBe(2);
+      const markedSent = db.prepare('SELECT invite_status, invite_at FROM guests WHERE pass_id = ?').get('SSO8105eee') as GuestRow;
+      const markedNot = db.prepare('SELECT invite_status, rsvp FROM guests WHERE pass_id = ?').get('SSO8106fff') as GuestRow;
+      expect(markedSent.invite_status).toBe('sent');
+      expect(markedSent.invite_at).toBeTruthy();
+      expect(markedNot.invite_status).toBe('not_invited');
+      expect(markedNot.rsvp).toBe(''); // Stale Yes in RSVP still safely ignored when Invite Sent is No
+      expect(whatsappSends).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      db.close();
+    }
+  });
 });
+
 

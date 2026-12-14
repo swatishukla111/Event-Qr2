@@ -2062,6 +2062,7 @@ export function registerAppRoutes(
 
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
     const invalidRows = Array.isArray(req.body?.invalidRows) ? req.body.invalidRows : [];
+    const markAsInvited = req.body?.markAsInvited === true || req.body?.markAsInvited === 'true';
     const now = nowUtcIso();
     let added = 0;
 
@@ -2078,8 +2079,8 @@ export function registerAppRoutes(
 
       const insertGuestStmt = db.prepare(
         `INSERT INTO guests
-         (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, needs_sheet_sync, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+         (event_id, name, phone, phone_last10, pass_id, pass_attempt, invite_status, invite_at, last_result, remarks, needs_sheet_sync, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       );
       const insertRejectedStmt = db.prepare(
         'INSERT INTO rejected_imports (event_id, raw_name, raw_phone, reason, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -2109,7 +2110,20 @@ export function registerAppRoutes(
 
         existingKeys.add(key);
         existingPassIds.add(passId);
-        insertGuestStmt.run(id, name, cleaned.phone, cleaned.last10, passId, attempt, String(row?.remarks ?? '').trim(), now, now);
+        insertGuestStmt.run(
+          id,
+          name,
+          cleaned.phone,
+          cleaned.last10,
+          passId,
+          attempt,
+          markAsInvited ? 'sent' : 'not_invited',
+          markAsInvited ? now : null,
+          markAsInvited ? 'Marked as already invited on import (history only)' : '',
+          String(row?.remarks ?? '').trim(),
+          now,
+          now,
+        );
         added++;
       }
 
@@ -2130,18 +2144,45 @@ export function registerAppRoutes(
       id,
       req.organiser!.email,
       'guests_imported',
-      `Imported ${added} guest(s); ${invalidRows.length} rejected row(s) recorded.`,
+      `Imported ${added} guest(s)${markAsInvited ? ' (marked already invited; history only)' : ''}; ${invalidRows.length} rejected row(s) recorded.`,
     );
     scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
-    res.json({ added, rejectedRecorded: invalidRows.length });
+    res.json({ added, rejectedRecorded: invalidRows.length, markAsInvited });
   });
 
-  // One-time (and idempotent re-runnable) history-only import from previous tool CSV
+  function formatExcelCellForLegacyCsv(val: unknown): string {
+    if (val === null || val === undefined) return '';
+    if (val instanceof Date) {
+      if (Number.isNaN(val.getTime())) return '';
+      const yyyy = val.getUTCFullYear();
+      const mm = String(val.getUTCMonth() + 1).padStart(2, '0');
+      const dd = String(val.getUTCDate()).padStart(2, '0');
+      const hh = String(val.getUTCHours()).padStart(2, '0');
+      const min = String(val.getUTCMinutes()).padStart(2, '0');
+      const sec = String(val.getUTCSeconds()).padStart(2, '0');
+      return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec}`;
+    }
+    if (typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      if (Array.isArray(obj.richText)) {
+        return obj.richText.map((part) => String((part as Record<string, unknown>)?.text ?? '')).join('');
+      }
+      if ('result' in obj && obj.result !== undefined) {
+        return formatExcelCellForLegacyCsv(obj.result);
+      }
+      if ('text' in obj && obj.text !== undefined) {
+        return String(obj.text);
+      }
+    }
+    return String(val);
+  }
+
+  // One-time (and idempotent re-runnable) history-only import from previous tool CSV or Excel
   app.post(
     '/api/organiser/events/:id/guests/import-previous',
     requireOrganiser,
     upload.single('file'),
-    (req: OrganiserRequest, res: Response) => {
+    async (req: OrganiserRequest, res: Response) => {
       const id = Number(req.params.id);
       const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
       if (!ev) {
@@ -2149,12 +2190,46 @@ export function registerAppRoutes(
         return;
       }
 
-      const csvText = req.file?.buffer
-        ? req.file.buffer.toString('utf8')
-        : String(req.body?.csvText ?? req.body?.text ?? '');
+      let csvText = '';
+      if (req.file?.buffer) {
+        const ext = (req.file.originalname.split('.').pop() || '').toLowerCase();
+        if (ext === 'xlsx' || ext === 'xls') {
+          try {
+            const workbook = new ExcelJS.Workbook();
+            await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
+            const sheet = workbook.worksheets[0];
+            if (!sheet) {
+              res.status(400).json({ error: 'The uploaded Excel file has no worksheets.' });
+              return;
+            }
+            const colCount = Math.max(sheet.columnCount || 0, 1);
+            const matrix: string[][] = [];
+            sheet.eachRow((row) => {
+              const width = Math.max(colCount, row.cellCount || 0);
+              const vals: string[] = [];
+              for (let c = 1; c <= width; c++) {
+                vals.push(formatExcelCellForLegacyCsv(row.getCell(c).value));
+              }
+              if (vals.some((v) => v.trim())) {
+                matrix.push(vals);
+              }
+            });
+            csvText = Papa.unparse(matrix);
+          } catch (err) {
+            res.status(400).json({
+              error: err instanceof Error ? `Unable to read Excel file: ${err.message}` : 'Unable to read Excel file.',
+            });
+            return;
+          }
+        } else {
+          csvText = req.file.buffer.toString('utf8');
+        }
+      } else {
+        csvText = String(req.body?.csvText ?? req.body?.text ?? '');
+      }
 
       if (!csvText.trim()) {
-        res.status(400).json({ error: 'Please upload a CSV file or paste the CSV contents.' });
+        res.status(400).json({ error: 'Please upload a CSV / Excel file or paste the CSV contents.' });
         return;
       }
 
@@ -2184,7 +2259,7 @@ export function registerAppRoutes(
         });
       } catch (err) {
         res.status(400).json({
-          error: err instanceof Error ? err.message : 'Unable to import CSV from previous tool.',
+          error: err instanceof Error ? err.message : 'Unable to import file from previous tool.',
         });
       }
     },
@@ -2761,10 +2836,11 @@ export function registerAppRoutes(
 
     if (kind === 'invite_personal') {
       templateName = String(req.body?.templateName ?? ev.template_invite_personal ?? '').trim();
-      bodyVarsMode = normalizeBodyVars(
-        req.body?.bodyVarsMode ?? ev.template_invite_personal_body_vars,
-        'guest_name',
-      );
+      const personalFallbackVars =
+        templateName.toLowerCase() === (ev.template_invite || '').trim().toLowerCase()
+          ? normalizeBodyVars(ev.template_invite_body_vars, 'none')
+          : normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name');
+      bodyVarsMode = normalizeBodyVars(req.body?.bodyVarsMode, personalFallbackVars);
       const headerMode = req.body?.headerMode === 'guest_qr_pass'
         ? 'guest_qr_pass'
         : req.body?.headerMode === 'custom_url'
@@ -3084,10 +3160,11 @@ export function registerAppRoutes(
     }
 
     const templateLanguage = String(req.body?.templateLanguage ?? ev.template_language ?? 'en').trim() || 'en';
-    const bodyVarsMode = normalizeBodyVars(
-      req.body?.bodyVarsMode,
-      normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name'),
-    );
+    const personalFallbackVars =
+      templateName.toLowerCase() === (ev.template_invite || '').trim().toLowerCase()
+        ? normalizeBodyVars(ev.template_invite_body_vars, 'none')
+        : normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name');
+    const bodyVarsMode = normalizeBodyVars(req.body?.bodyVarsMode, personalFallbackVars);
     const personalNote = String(req.body?.personalNote ?? '').trim();
     if (bodyVarsMode === 'guest_name_and_note' && !personalNote) {
       res.status(400).json({
@@ -3672,6 +3749,8 @@ export function registerAppRoutes(
       ev.sheet_auto_sync = 1;
     }
 
+    const assumeAllInvited = req.body?.assumeAllInvited === true || req.body?.assumeAllInvited === 'true';
+
     try {
       const outcome = await syncGoogleSheetForEvent(
         db,
@@ -3679,6 +3758,7 @@ export function registerAppRoutes(
         googleAccessToken,
         secrets.passIdSecret,
         req.organiser!.email,
+        { assumeAllInvited },
       );
       res.json({ ok: true, ...outcome });
     } catch (err) {

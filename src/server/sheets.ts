@@ -7,7 +7,7 @@ import {
   type GuestRow,
 } from './db.ts';
 import { cleanGuestName, cleanPhoneNumber } from './domain.ts';
-import { formatIst, nowUtcIso } from './time.ts';
+import { formatIst, nowUtcIso, parseIstTimestampToUtcIso } from './time.ts';
 
 export const QR_INVITE_TAB = 'qr_invite';
 
@@ -24,6 +24,7 @@ export const SHEET_COLUMNS = [
   'Remarks',
   'Check-in Welcome',
   'Thank-you Sent',
+  'Invite Sent',
 ] as const;
 
 const MIRROR_HEADERS = [
@@ -36,6 +37,7 @@ const MIRROR_HEADERS = [
   'Reminder Sent',
   'Check-in Welcome',
   'Thank-you Sent',
+  'Invite Sent',
 ];
 
 export function extractSpreadsheetId(raw: string): string {
@@ -86,6 +88,17 @@ export function formatInviteRsvpCell(guest: GuestRow): string {
   if (guest.rsvp === 'no') return 'No';
   if (guest.invite_status === 'not_invited') return '';
   return guest.invite_status;
+}
+
+export function formatInviteSentCell(guest: GuestRow): string {
+  if (guest.invite_status === 'sent' || guest.invite_status === 'delivered' || guest.invite_status === 'read') {
+    return guest.invite_at ? `Yes (${formatIst(guest.invite_at)})` : 'Yes';
+  }
+  if (guest.invite_status === 'practice') {
+    return guest.invite_at ? `Practice (${formatIst(guest.invite_at)})` : 'Practice';
+  }
+  if (guest.invite_status === 'failed') return 'Failed';
+  return 'No';
 }
 
 export function formatCheckinWelcomeCell(guest: GuestRow): string {
@@ -214,12 +227,44 @@ function normalizeSheetBool(raw: unknown): boolean {
   return s === 'true' || s === 'yes' || s === '1' || s === 'checked in';
 }
 
+function isSheetTruthyHistoryCell(raw: string): boolean {
+  const s = raw.trim().toLowerCase();
+  if (!s) return false;
+  if (s.startsWith('no ') || s.startsWith('no(') || s.startsWith('failed')) return false;
+  return !new Set([
+    '-',
+    'null',
+    'na',
+    'n/a',
+    'no',
+    'false',
+    '0',
+    'not sent',
+    'not_sent',
+    'not invited',
+    'not_invited',
+    'none',
+    'waiting',
+    'pending',
+    'failed',
+  ]).has(s);
+}
+
+function extractHistoryTimestampIso(raw: string): string | null {
+  const direct = parseIstTimestampToUtcIso(raw);
+  if (direct) return direct;
+  const wrapped = raw.match(/\(([^)]+)\)/);
+  if (wrapped) return parseIstTimestampToUtcIso(wrapped[1]);
+  return null;
+}
+
 export async function syncGoogleSheetForEvent(
   db: Database.Database,
   event: EventRow,
   accessToken: string,
   passIdSecret: string,
   actor: string,
+  options?: { assumeAllInvited?: boolean },
 ): Promise<{
   imported: number;
   mirrored: number;
@@ -228,6 +273,7 @@ export async function syncGoogleSheetForEvent(
   skippedDeleted: number;
   skippedDuplicates: number;
   rejected: number;
+  markedInvited: number;
   tab: string;
 }> {
   const sheetId = extractSpreadsheetId(event.sheet_id);
@@ -254,7 +300,7 @@ export async function syncGoogleSheetForEvent(
   const valuesJson = (await valuesRes.json()) as { values?: string[][] };
   let rows = valuesJson.values ?? [];
 
-  // Initialize blank tab automatically with the standard 10 headers so guests mirror immediately
+  // Initialize blank tab automatically with the standard 13 headers so guests mirror immediately
   if (rows.length === 0 || (rows.length === 1 && rows[0].every((c) => !String(c ?? '').trim()))) {
     const initEndA1 = colIndexToA1(SHEET_COLUMNS.length - 1);
     const initRes = await fetch(
@@ -290,11 +336,13 @@ export async function syncGoogleSheetForEvent(
   }
 
   const now = nowUtcIso();
+  const assumeAllInvited = Boolean(options?.assumeAllInvited);
   let imported = 0;
   let skippedDuplicates = 0;
   let skippedDeleted = 0;
   let removedUntouched = 0;
   let rejected = 0;
+  let markedInvited = 0;
 
   // Ensure mirror columns exist in header row (leaving Remarks and any custom columns intact)
   const mirrorColMap = new Map<string, number>();
@@ -303,7 +351,12 @@ export async function syncGoogleSheetForEvent(
   const updatedHeaders = [...headers];
 
   for (const colName of MIRROR_HEADERS) {
-    const existingIdx = updatedHeaders.findIndex((h) => h.toLowerCase() === colName.toLowerCase());
+    const existingIdx = updatedHeaders.findIndex((h) => {
+      const lower = h.toLowerCase();
+      if (lower === colName.toLowerCase()) return true;
+      if (colName === 'Invite Sent' && ['invite send or not', 'invite sent or not'].includes(lower)) return true;
+      return false;
+    });
     if (existingIdx !== -1) {
       mirrorColMap.set(colName, existingIdx);
     } else {
@@ -349,6 +402,13 @@ export async function syncGoogleSheetForEvent(
   }
 
   const passColIdx = mirrorColMap.get('Pass ID');
+  const rsvpColIdx = mirrorColMap.get('Invite status (RSVP)');
+  const inviteSentColIdx = mirrorColMap.get('Invite Sent');
+  const qrSentColIdx = mirrorColMap.get('QR sent');
+  const checkedInColIdx = mirrorColMap.get('Checked in');
+  const checkInTimeColIdx = mirrorColMap.get('Check-in time');
+  const checkedInByColIdx = mirrorColMap.get('Checked in by');
+  const reminderColIdx = mirrorColMap.get('Reminder Sent');
   const seenKeysInSheet = new Set<string>();
   const matchedGuestIds = new Set<number>();
   const rowMapping = new Map<number, GuestRow>();
@@ -379,7 +439,7 @@ export async function syncGoogleSheetForEvent(
 
     const sheetPassId = passColIdx != null ? String(rowArr[passColIdx] ?? '').trim() : '';
     const phoneMatches = existingPhone10Map.get(cleaned.last10) ?? [];
-    const existingGuest =
+    let existingGuest =
       existingKeyMap.get(dupKey) ||
       (sheetPassId ? existingPassMap.get(sheetPassId) : undefined) ||
       (phoneMatches.length === 1 && !matchedGuestIds.has(phoneMatches[0].id) ? phoneMatches[0] : undefined);
@@ -390,6 +450,27 @@ export async function syncGoogleSheetForEvent(
       seenKeysInSheet.add(`${existingGuest.name.trim().toLowerCase()}|${existingGuest.phone_last10}`);
       if (existingGuest.sheet_row_index !== r + 1 || existingGuest.sheet_excluded !== 0) {
         db.prepare('UPDATE guests SET sheet_row_index = ?, sheet_excluded = 0 WHERE id = ?').run(r + 1, existingGuest.id);
+        existingGuest = db.prepare('SELECT * FROM guests WHERE id = ?').get(existingGuest.id) as GuestRow;
+      }
+      const rawInviteSentCell = inviteSentColIdx != null ? String(rowArr[inviteSentColIdx] ?? '').trim() : '';
+      const sheetExplicitInviteSent = isSheetTruthyHistoryCell(rawInviteSentCell);
+      if (
+        (assumeAllInvited && (existingGuest.invite_status === 'not_invited' || existingGuest.invite_status === 'failed')) ||
+        (sheetExplicitInviteSent && existingGuest.invite_status === 'not_invited')
+      ) {
+        const parsedInviteAt = extractHistoryTimestampIso(rawInviteSentCell) ?? now;
+        db.prepare(
+          `UPDATE guests
+           SET invite_status = 'sent',
+               invite_at = COALESCE(invite_at, ?),
+               last_error = CASE WHEN invite_status = 'failed' THEN '' ELSE last_error END,
+               last_result = 'Marked as already invited from previous sheet',
+               needs_sheet_sync = 1,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(parsedInviteAt, now, existingGuest.id);
+        existingGuest = db.prepare('SELECT * FROM guests WHERE id = ?').get(existingGuest.id) as GuestRow;
+        markedInvited++;
       }
       rowMapping.set(r + 1, existingGuest);
       continue;
@@ -401,7 +482,7 @@ export async function syncGoogleSheetForEvent(
       continue;
     }
 
-    // Safety rule: old Yes/No sitting in a new sheet row before any invite is ignored/wiped; never triggers send.
+    // Safety rule: old Yes/No sitting in a new sheet row before any invite is ignored/wiped unless user explicitly imports a previous sheet.
     // Preserve valid existing Pass ID on the sheet row if not already assigned to another guest in this event.
     let passId = '';
     let attempt = 0;
@@ -421,14 +502,99 @@ export async function syncGoogleSheetForEvent(
     }
 
     const rawRemarks = remarksColIdx !== -1 ? String(rowArr[remarksColIdx] ?? '').trim() : '';
+    const rawInviteSentCell = inviteSentColIdx != null ? String(rowArr[inviteSentColIdx] ?? '').trim() : '';
+    const sheetExplicitInviteSent = isSheetTruthyHistoryCell(rawInviteSentCell);
 
-    const insertInfo = db
-      .prepare(
-        `INSERT INTO guests
-         (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, sheet_row_index, needs_sheet_sync, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-      )
-      .run(event.id, rawName, cleaned.phone, cleaned.last10, passId, attempt, rawRemarks, r + 1, now, now);
+    let insertInfo;
+    if (assumeAllInvited || sheetExplicitInviteSent) {
+      const rawRsvpCell = rsvpColIdx != null ? String(rowArr[rsvpColIdx] ?? '').trim() : '';
+      const rawRsvpLower = rawRsvpCell.toLowerCase();
+      const rsvp: '' | 'yes' | 'no' =
+        rawRsvpLower === 'yes' || rawRsvpLower === 'y' || rawRsvpLower === 'attending' || rawRsvpLower === 'confirmed'
+          ? 'yes'
+          : rawRsvpLower === 'no' || rawRsvpLower === 'n' || rawRsvpLower === 'not attending' || rawRsvpLower === 'declined'
+            ? 'no'
+            : '';
+      const rsvpAt = rsvp ? now : null;
+      const inviteStatus =
+        rawRsvpLower === 'read' || rawRsvpLower === 'delivered' || rawRsvpLower === 'practice'
+          ? rawRsvpLower
+          : rawInviteSentCell.trim().toLowerCase().startsWith('practice')
+            ? 'practice'
+            : 'sent';
+      const inviteAt = extractHistoryTimestampIso(rawInviteSentCell) ?? now;
+
+      const rawQrCell = qrSentColIdx != null ? String(rowArr[qrSentColIdx] ?? '').trim() : '';
+      const rawQrLower = rawQrCell.toLowerCase();
+      const passSent = isSheetTruthyHistoryCell(rawQrCell);
+      const passStatus = passSent
+        ? rawQrLower === 'read' || rawQrLower === 'delivered' || rawQrLower === 'practice'
+          ? rawQrLower
+          : 'sent'
+        : 'not_sent';
+      const passAt = passSent ? (extractHistoryTimestampIso(rawQrCell) ?? now) : null;
+      const passClaimedForRsvpAt = rsvp === 'yes' && passSent ? (rsvpAt ?? passAt ?? now) : null;
+
+      const rawReminderCell = reminderColIdx != null ? String(rowArr[reminderColIdx] ?? '').trim() : '';
+      const reminderSent = isSheetTruthyHistoryCell(rawReminderCell);
+      const reminderStatus = reminderSent ? 'sent' : 'not_sent';
+      const reminderAt = reminderSent ? (extractHistoryTimestampIso(rawReminderCell) ?? now) : null;
+
+      const rawCheckedInCell = checkedInColIdx != null ? String(rowArr[checkedInColIdx] ?? '').trim() : '';
+      const rawCheckInTimeCell = checkInTimeColIdx != null ? String(rowArr[checkInTimeColIdx] ?? '').trim() : '';
+      const rawCheckedInByCell = checkedInByColIdx != null ? String(rowArr[checkedInByColIdx] ?? '').trim() : '';
+      const parsedCheckInIso = parseIstTimestampToUtcIso(rawCheckInTimeCell);
+      const checkedIn = Boolean(normalizeSheetBool(rawCheckedInCell) || parsedCheckInIso);
+      const checkedInAt = checkedIn ? (parsedCheckInIso ?? now) : null;
+      const checkedInBy = checkedIn ? (cleanGuestName(rawCheckedInByCell) || null) : null;
+
+      insertInfo = db
+        .prepare(
+          `INSERT INTO guests
+           (event_id, name, phone, phone_last10, pass_id, pass_attempt,
+            rsvp, rsvp_at,
+            invite_status, invite_at,
+            pass_status, pass_at, pass_claimed_for_rsvp_at,
+            reminder_status, reminder_at, reminder_count, reminder_1_at,
+            checked_in_at, checked_in_by,
+            remarks, sheet_row_index, needs_sheet_sync, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        )
+        .run(
+          event.id,
+          rawName,
+          cleaned.phone,
+          cleaned.last10,
+          passId,
+          attempt,
+          rsvp,
+          rsvpAt,
+          inviteStatus,
+          inviteAt,
+          passStatus,
+          passAt,
+          passClaimedForRsvpAt,
+          reminderStatus,
+          reminderAt,
+          reminderSent ? 1 : 0,
+          reminderAt,
+          checkedInAt,
+          checkedInBy,
+          rawRemarks,
+          r + 1,
+          now,
+          now,
+        );
+      markedInvited++;
+    } else {
+      insertInfo = db
+        .prepare(
+          `INSERT INTO guests
+           (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, sheet_row_index, needs_sheet_sync, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        )
+        .run(event.id, rawName, cleaned.phone, cleaned.last10, passId, attempt, rawRemarks, r + 1, now, now);
+    }
 
     const inserted = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(insertInfo.lastInsertRowid)) as GuestRow;
     existingKeyMap.set(dupKey, inserted);
@@ -483,6 +649,7 @@ export async function syncGoogleSheetForEvent(
     const expectedReminder = formatReminderCell(guest);
     const expectedCheckinWelcome = formatCheckinWelcomeCell(guest);
     const expectedThankyou = formatThankyouCell(guest);
+    const expectedInviteSent = formatInviteSentCell(guest);
 
     const getCellStr = (headerName: string) => {
       const idx = mirrorColMap.get(headerName);
@@ -498,7 +665,8 @@ export async function syncGoogleSheetForEvent(
       getCellStr('Checked in by') !== expectedCheckedInBy.trim() ||
       getCellStr('Reminder Sent') !== expectedReminder.trim() ||
       getCellStr('Check-in Welcome') !== expectedCheckinWelcome.trim() ||
-      getCellStr('Thank-you Sent') !== expectedThankyou.trim();
+      getCellStr('Thank-you Sent') !== expectedThankyou.trim() ||
+      getCellStr('Invite Sent') !== expectedInviteSent.trim();
 
     if (guest.needs_sheet_sync !== 1 && !anyCellDiffers) continue;
 
@@ -512,6 +680,7 @@ export async function syncGoogleSheetForEvent(
       ['Reminder Sent', expectedReminder],
       ['Check-in Welcome', expectedCheckinWelcome],
       ['Thank-you Sent', expectedThankyou],
+      ['Invite Sent', expectedInviteSent],
     ];
 
     for (const [headerName, val] of colValues) {
@@ -574,6 +743,7 @@ export async function syncGoogleSheetForEvent(
       setCol('Reminder Sent', formatReminderCell(g));
       setCol('Check-in Welcome', formatCheckinWelcomeCell(g));
       setCol('Thank-you Sent', formatThankyouCell(g));
+      setCol('Invite Sent', formatInviteSentCell(g));
       return out;
     });
 
@@ -616,17 +786,27 @@ export async function syncGoogleSheetForEvent(
     'UPDATE events SET sheet_tab = ?, sheet_last_sync_at = ?, sheet_last_error = ?, updated_at = ? WHERE id = ?',
   ).run(tab, now, '', now, event.id);
 
-  if (imported > 0 || mirrored > 0 || removedUntouched > 0 || appendedToSheet > 0) {
+  if (imported > 0 || mirrored > 0 || removedUntouched > 0 || appendedToSheet > 0 || markedInvited > 0) {
     logActivity(
       db,
       event.id,
       actor,
       'sheets_sync',
-      `Synced "${tab}": ${imported} imported, ${mirrored} updated, ${appendedToSheet} added to sheet, ${removedUntouched} untouched removed, ${skippedDeleted} deleted skipped.`,
+      `Synced "${tab}": ${imported} imported, ${mirrored} updated, ${appendedToSheet} added to sheet, ${removedUntouched} untouched removed, ${skippedDeleted} deleted skipped${markedInvited > 0 ? `, ${markedInvited} marked already invited (history only)` : ''}.`,
     );
   }
 
-  return { imported, mirrored, appendedToSheet, removedUntouched, skippedDeleted, skippedDuplicates, rejected, tab };
+  return {
+    imported,
+    mirrored,
+    appendedToSheet,
+    removedUntouched,
+    skippedDeleted,
+    skippedDuplicates,
+    rejected,
+    markedInvited,
+    tab,
+  };
 }
 
 /**
@@ -664,6 +844,7 @@ export async function pushUpdatesToAppsScript(
     remarks: g.remarks,
     checkinWelcome: formatCheckinWelcomeCell(g),
     thankyouSent: formatThankyouCell(g),
+    inviteSent: formatInviteSentCell(g),
   }));
 
   const res = await fetch(url, {

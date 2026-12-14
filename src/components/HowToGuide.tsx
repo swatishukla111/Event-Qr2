@@ -29,6 +29,7 @@ const SHEET_HEADER_COLUMNS = [
   'Remarks',
   'Check-in Welcome',
   'Thank-you Sent',
+  'Invite Sent',
 ];
 
 export const HowToGuide: React.FC<HowToGuideProps> = ({
@@ -160,7 +161,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
             </p>
             <h2 className="text-2xl text-[#2e2145]">Google Apps Script (`Code.gs`) — Save &amp; Setup Steps</h2>
             <p className="text-sm text-[#4a3a68] mt-1">
-              Pre-configured for your event with all 12 columns (including <strong>Check-in Welcome</strong> and <strong>Thank-you Sent</strong>).
+              Pre-configured for your event with all 13 columns (including <strong>Check-in Welcome</strong>, <strong>Thank-you Sent</strong>, and <strong>Invite Sent</strong>).
             </p>
           </div>
           {eventId && (
@@ -181,7 +182,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="font-semibold text-[#2e2145]">
-                Step A — Sheet tab <code className="font-mono-num text-[#4e0e96]">qr_invite</code> Row 1 columns (12 columns):
+                Step A — Sheet tab <code className="font-mono-num text-[#4e0e96]">qr_invite</code> Row 1 columns (13 columns):
               </p>
               <button
                 type="button"

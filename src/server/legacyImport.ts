@@ -49,6 +49,7 @@ function normalizeHeaderKey(raw: unknown): string {
 function isTruthyHistoryMarker(raw: string): boolean {
   const s = raw.trim().toLowerCase();
   if (!s) return false;
+  if (s.startsWith('no ') || s.startsWith('no(') || s.startsWith('failed')) return false;
   return !new Set([
     '-',
     'null',
@@ -68,12 +69,22 @@ function isTruthyHistoryMarker(raw: string): boolean {
   ]).has(s);
 }
 
+function extractWrappedHistoryIso(raw: string): string | null {
+  const direct = parseIstTimestampToUtcIso(raw);
+  if (direct) return direct;
+  const wrapped = raw.match(/\(([^)]+)\)/);
+  if (wrapped) return parseIstTimestampToUtcIso(wrapped[1]);
+  return null;
+}
+
 function parseExplicitMessageStatus(raw: string): 'read' | 'delivered' | 'sent' | 'practice' | 'failed' | '' {
   const s = raw.trim().toLowerCase();
   if (s === 'read') return 'read';
   if (s === 'delivered') return 'delivered';
-  if (s === 'sent' || s === 'accepted' || s === 'invited' || s === 'yes' || s === 'true' || s === '1') return 'sent';
-  if (s === 'practice') return 'practice';
+  if (s === 'sent' || s === 'accepted' || s === 'invited' || s === 'yes' || s === 'true' || s === '1' || s.startsWith('yes (')) {
+    return 'sent';
+  }
+  if (s === 'practice' || s.startsWith('practice (')) return 'practice';
   if (s === 'failed') return 'failed';
   return '';
 }
@@ -190,11 +201,19 @@ export function importPreviousToolCsv(
     'invite status (rsvp)',
     'invite status rsvp',
     'invite sent',
+    'invite send or not',
+    'invite sent or not',
     'invited',
     'invite',
     'invitation status',
     'invitation sent',
     'invitation sent at',
+  ]);
+  const idxInviteSentOnly = findColumnIndex(headers, [
+    'invite sent',
+    'invite send or not',
+    'invite sent or not',
+    'invited',
   ]);
   const idxRsvp = findColumnIndex(headers, ['rsvp', 'rsvp status']);
   const idxRsvpAt = findColumnIndex(headers, ['rsvp at', 'rsvp time', 'rsvp time ist', 'rsvp time (ist)']);
@@ -282,8 +301,13 @@ export function importPreviousToolCsv(
 
     const rawInviteAt = idxInviteAt !== -1 ? String(rawRow[idxInviteAt] ?? '').trim() : '';
     const rawInviteStatus = idxInviteStatus !== -1 ? String(rawRow[idxInviteStatus] ?? '').trim() : '';
-    const inviteAt = parseIstTimestampToUtcIso(rawInviteAt) ?? parseIstTimestampToUtcIso(rawInviteStatus);
-    const parsedInviteExplicit = parseExplicitMessageStatus(rawInviteStatus);
+    const rawInviteSentOnly = idxInviteSentOnly !== -1 ? String(rawRow[idxInviteSentOnly] ?? '').trim() : '';
+    const inviteAt =
+      extractWrappedHistoryIso(rawInviteAt) ??
+      extractWrappedHistoryIso(rawInviteSentOnly) ??
+      extractWrappedHistoryIso(rawInviteStatus);
+    const parsedInviteExplicit =
+      parseExplicitMessageStatus(rawInviteSentOnly) || parseExplicitMessageStatus(rawInviteStatus);
 
     const rawRsvpDirect = idxRsvp !== -1 ? String(rawRow[idxRsvp] ?? '').trim() : '';
     // Support combined "Invite status (RSVP)" column containing Yes / No when no separate RSVP column is present
@@ -337,6 +361,7 @@ export function importPreviousToolCsv(
       Boolean(inviteAt) ||
       (Boolean(parsedInviteExplicit) && parsedInviteExplicit !== 'failed') ||
       isTruthyHistoryMarker(rawInviteAt) ||
+      isTruthyHistoryMarker(rawInviteSentOnly) ||
       isTruthyHistoryMarker(rawInviteStatus);
     const hasDownstreamActivity = Boolean(rsvp || passSent || reminderSent || checkedIn);
     const inviteSent = Boolean(inviteMarkerTrue || hasDownstreamActivity || options.assumeAllInvited);

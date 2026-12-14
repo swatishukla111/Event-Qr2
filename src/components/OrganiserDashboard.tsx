@@ -106,6 +106,7 @@ interface LegacyImportResult {
       reason: string;
     }>;
   };
+  eventCounts?: GuestCounts;
 }
 
 interface DeliveryLogItem {
@@ -255,8 +256,10 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [importMode, setImportMode] = useState<'paste' | 'file'>('paste');
   const [pasteText, setPasteText] = useState('');
   const [importPreview, setImportPreview] = useState<PreviewImportResult | null>(null);
+  const [importMarkAsInvited, setImportMarkAsInvited] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState('');
+  const [sheetAssumeAllInvited, setSheetAssumeAllInvited] = useState(false);
 
   // One-time "Import from previous tool" modal
   const [legacyImportOpen, setLegacyImportOpen] = useState(false);
@@ -996,14 +999,20 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         body: JSON.stringify({
           rows: importPreview.newRows,
           invalidRows: importPreview.invalidRows,
+          markAsInvited: importMarkAsInvited,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Import failed.');
       setImportOpen(false);
       setImportPreview(null);
+      setImportMarkAsInvited(false);
       setPasteText('');
-      setBannerNotice(`Added ${data.added} guest(s) to the list.`);
+      setBannerNotice(
+        data.markAsInvited
+          ? `Added ${data.added} guest(s) and marked them as already invited (zero WhatsApp messages sent).`
+          : `Added ${data.added} guest(s) to the list.`,
+      );
       await loadGuests();
       flushBackup();
       void silentSheetMirror();
@@ -1098,17 +1107,33 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const openPersonalInviteModal = (preselectedGuests?: GuestItem[]) => {
     if (!currentEvent) return;
     const initial = preselectedGuests && preselectedGuests.length > 0 ? preselectedGuests : [];
+    const initialTpl = (currentEvent.templateInvitePersonal || currentEvent.templateInvite || '').trim();
+    const matchedTpl = tlTemplates.find((t) => t.name.toLowerCase() === initialTpl.toLowerCase());
+    const initialBodyVars: TemplateBodyVars =
+      matchedTpl?.bodyParamCount === 0
+        ? 'none'
+        : matchedTpl?.bodyParamCount != null && matchedTpl.bodyParamCount >= 2
+          ? 'guest_name_and_note'
+          : matchedTpl?.bodyParamCount === 1
+            ? 'guest_name'
+            : currentEvent.templateInvitePersonal
+              ? (currentEvent.templateInvitePersonalBodyVars || 'guest_name')
+              : (currentEvent.templateInviteBodyVars || 'none');
+    const isMainInviteTpl =
+      Boolean(initialTpl) &&
+      initialTpl.toLowerCase() === (currentEvent.templateInvite || '').trim().toLowerCase() &&
+      !currentEvent.templateInvitePersonal;
     setPiSelectedGuests(initial);
     setPiSearch('');
     setPiSearchResults(guests.slice(0, 25));
-    setPiTemplateName(currentEvent.templateInvitePersonal || currentEvent.templateInvite || '');
-    setPiLanguage(currentEvent.templateLanguage || 'en');
-    setPiBodyVarsMode(currentEvent.templateInvitePersonalBodyVars || 'guest_name');
+    setPiTemplateName(initialTpl);
+    setPiLanguage(matchedTpl?.language || currentEvent.templateLanguage || 'en');
+    setPiBodyVarsMode(initialBodyVars);
     setPiPersonalNote('');
     setPiHeaderMode('invite_image');
     setPiCustomHeaderUrl('');
     setPiSaveDefault(false);
-    setPiAutoTriggerQr(Boolean(currentEvent.templatePass?.trim()));
+    setPiAutoTriggerQr(!isMainInviteTpl && Boolean(currentEvent.templatePass?.trim()));
     setPiCsvBusy(false);
     setPiCsvSummary(null);
     setPiTestFeedback(null);
@@ -1122,6 +1147,20 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       void handleLoadTubelightTemplates();
     }
   };
+
+  useEffect(() => {
+    if (!personalInviteOpen || !piTemplateName.trim() || tlTemplates.length === 0) return;
+    const matched = tlTemplates.find((t) => t.name.toLowerCase() === piTemplateName.trim().toLowerCase());
+    if (!matched) return;
+    setPiLanguage(matched.language || 'en');
+    if (matched.bodyParamCount === 0) {
+      setPiBodyVarsMode('none');
+    } else if (matched.bodyParamCount === 1) {
+      setPiBodyVarsMode('guest_name');
+    } else if (matched.bodyParamCount != null && matched.bodyParamCount >= 2) {
+      setPiBodyVarsMode('guest_name_and_note');
+    }
+  }, [personalInviteOpen, piTemplateName, tlTemplates]);
 
   useEffect(() => {
     if (!personalInviteOpen || !currentEvent) return;
@@ -1623,7 +1662,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
 
   const handleConnectAndSyncSheets = async (
     promptAuthIfMissing: boolean,
-    overrides?: { sheetId?: string; sheetTab?: string },
+    overrides?: { sheetId?: string; sheetTab?: string; assumeAllInvited?: boolean },
   ): Promise<{ ok: boolean; error?: string }> => {
     if (!currentEvent) return { ok: false, error: 'No active event.' };
     setSheetsBusy(true);
@@ -1722,7 +1761,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/sync`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ autoEnableSync: true, ...(token ? { googleAccessToken: token } : {}) }),
+        body: JSON.stringify({
+          autoEnableSync: true,
+          ...(token ? { googleAccessToken: token } : {}),
+          ...(overrides?.assumeAllInvited ? { assumeAllInvited: true } : {}),
+        }),
       });
 
       const data = await res.json().catch(() => ({} as Record<string, unknown>));
@@ -1736,15 +1779,19 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       }
 
       if (!res.ok) throw new Error((typeof data.error === 'string' && data.error) || 'Google Sheets sync failed.');
+      const markedCount = Number(data.markedInvited ?? 0);
       const summary =
         data.via === 'apps_script'
           ? `Pushed ${data.mirrored} guest(s) to Google Sheet tab "${data.tab}".`
-          : `Connected & synced "${data.tab}": ${data.imported} imported, ${data.mirrored} updated, ${data.appendedToSheet ?? 0} added to sheet.`;
+          : `Connected & synced "${data.tab}": ${data.imported} imported, ${data.mirrored} updated, ${data.appendedToSheet ?? 0} added to sheet${markedCount > 0 ? `, ${markedCount} marked already invited (no WhatsApp sent)` : ''}.`;
       setSheetsStatusMsg(summary);
       setBannerNotice(summary);
+      if (overrides?.assumeAllInvited) {
+        setSheetAssumeAllInvited(false);
+      }
       await onReloadOrganiser();
       await loadGuests();
-      if (Number(data.imported ?? 0) > 0 || Number(data.removedUntouched ?? 0) > 0) {
+      if (Number(data.imported ?? 0) > 0 || markedCount > 0 || Number(data.removedUntouched ?? 0) > 0) {
         flushBackup();
       }
       return { ok: true };
@@ -2141,6 +2188,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       if (!sheetsTokenReady && !currentEvent.appsScriptUrl) {
                         setSheetUrlInput(currentEvent.sheetId);
                         setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
+                        setSheetAssumeAllInvited(false);
                         setSheetModalError('');
                         setConnectSheetModalOpen(true);
                       } else {
@@ -2173,6 +2221,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     onClick={() => {
                       setSheetUrlInput(currentEvent.sheetId);
                       setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
+                      setSheetAssumeAllInvited(false);
                       setSheetModalError('');
                       setConnectSheetModalOpen(true);
                     }}
@@ -2187,6 +2236,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   onClick={() => {
                     setSheetUrlInput('');
                     setSheetTabInput('qr_invite');
+                    setSheetAssumeAllInvited(false);
                     setSheetModalError('');
                     setConnectSheetModalOpen(true);
                   }}
@@ -2328,6 +2378,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     type="button"
                     onClick={() => {
                       setImportPreview(null);
+                      setImportMarkAsInvited(false);
                       setImportError('');
                       setImportOpen(true);
                     }}
@@ -2433,6 +2484,38 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   ))}
                 </div>
               </div>
+
+              {pendingInviteCount > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#fff8f3] border border-[#f5c7a9] shrink-0">
+                  <span className="text-xs text-[#2e2145]">
+                    <span className="font-mono-num font-semibold text-[#d24a00]">
+                      {pendingInviteCount.toLocaleString()}
+                    </span>{' '}
+                    guest(s) currently show <span className="font-semibold">Invite Unreceived</span>. If they already received the invite from a previous sheet/tool, mark them without sending WhatsApp.
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMarkInvitedModal({
+                          scope: 'all_unreceived',
+                          count: pendingInviteCount,
+                        })
+                      }
+                      className="px-3 py-1 rounded-full bg-[#297a31] hover:bg-[#216328] text-white font-label text-[11px] cursor-pointer"
+                    >
+                      Mark all {pendingInviteCount.toLocaleString()} invited (no send)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFlowSection('messaging')}
+                      className="px-3 py-1 rounded-full bg-white border border-[#e0e4ea] text-[#4e0e96] font-label text-[11px] cursor-pointer"
+                    >
+                      Send invite
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {selectedGuestIds.size > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#f4efff] border border-[#cdb4f4] shrink-0">
@@ -3077,9 +3160,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                               count: pendingInviteCount,
                             })
                           }
-                          className="w-full text-[11px] font-label text-[#297a31] hover:underline py-1 cursor-pointer"
+                          className="w-full px-3 py-2 rounded-full bg-[#edf9ee] border border-[#297a31]/40 hover:bg-[#dff4e1] text-[11px] font-label text-[#297a31] cursor-pointer"
                         >
-                          Already invited in previous tool? Mark all {pendingInviteCount.toLocaleString()} invited (no send)
+                          Already invited in previous sheet/tool? Mark all {pendingInviteCount.toLocaleString()} invited (no send)
                         </button>
                       )}
                     </div>
@@ -3632,6 +3715,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       void handleConnectAndSyncSheets(!sheetsTokenReady, {
                         sheetId: settingsForm.sheetId ?? '',
                         sheetTab: settingsForm.sheetTab ?? 'qr_invite',
+                        assumeAllInvited: sheetAssumeAllInvited,
                       })
                     }
                     className="sso-primary-gradient text-white px-4 py-2 rounded-full text-[11px] font-label cursor-pointer disabled:opacity-50"
@@ -3652,6 +3736,21 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     <span>Keep synced every 30s</span>
                   </label>
                 </div>
+
+                <label className="flex items-start gap-2 p-2.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] text-[11px] text-[#2e2145] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sheetAssumeAllInvited}
+                    onChange={(e) => setSheetAssumeAllInvited(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong className="font-semibold">Previous sheet import: mark sheet rows as already invited (history only)</strong>
+                    <span className="block text-[#4a3a68]">
+                      Tick before syncing if this sheet came from a previous tool and invites were already sent — preserves Yes/No, QR &amp; check-ins without sending WhatsApp.
+                    </span>
+                  </span>
+                </label>
 
                 {(sheetsStatusMsg || currentEvent.sheetLastSyncIst || currentEvent.sheetLastError) && (
                   <div className="text-[11px] space-y-1.5 text-[#4a3a68] bg-[#f6f7f9] p-2.5 rounded-xl">
@@ -5045,6 +5144,21 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     </div>
                   )}
 
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] text-xs text-[#2e2145] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={importMarkAsInvited}
+                      onChange={(e) => setImportMarkAsInvited(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      <strong className="font-semibold">Mark these guests as already invited (from previous sheet/tool)</strong>
+                      <span className="block text-[#4a3a68] mt-0.5">
+                        Tick this if they already received invites elsewhere — sets status to Invited (zero WhatsApp messages sent) so Unreceived stays 0.
+                      </span>
+                    </span>
+                  </label>
+
                   <div className="flex justify-end gap-3 pt-2">
                     <button
                       type="button"
@@ -5107,14 +5221,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     <label className="block border-2 border-dashed border-[#cdb4f4] rounded-2xl p-6 text-center cursor-pointer hover:bg-[#f4efff]/40">
                       <Upload className="w-7 h-7 text-[#4e0e96] mx-auto mb-2" />
                       <p className="text-sm font-medium text-[#2e2145]">
-                        {legacyCsvFile ? legacyCsvFile.name : 'Choose the previous tool .csv export'}
+                        {legacyCsvFile ? legacyCsvFile.name : 'Choose the previous tool .csv or Excel (.xlsx) export'}
                       </p>
                       <p className="text-xs text-[#656c78] mt-1">
-                        Columns: Name, Phone, Pass ID, Invite sent at, RSVP, RSVP at, QR pass sent at, Reminder sent at, Checked in at, Checked in by
+                        Columns: Name, Phone, Pass ID, Invite sent at (or Invite status), RSVP, RSVP at, QR pass sent at, Reminder sent at, Checked in at, Checked in by
                       </p>
                       <input
                         type="file"
-                        accept=".csv,.txt"
+                        accept=".csv,.xlsx,.xls,.tsv,.txt"
                         className="hidden"
                         onChange={(e) => {
                           setLegacyCsvFile(e.target.files?.[0] ?? null);
@@ -5285,6 +5399,31 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           Row {r.rowNum}: {r.rawName} ({r.rawPhone}) — {r.reason}
                         </p>
                       ))}
+                    </div>
+                  )}
+
+                  {legacyImportResult.eventCounts && legacyImportResult.eventCounts.inviteUnreceived > 0 && (
+                    <div className="p-3.5 rounded-xl bg-[#fff8f3] border border-[#f5c7a9] flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-[#2e2145]">
+                        <strong className="font-mono-num text-[#d24a00]">
+                          {legacyImportResult.eventCounts.inviteUnreceived.toLocaleString()}
+                        </strong>{' '}
+                        guest(s) still show <span className="font-semibold">Unreceived Invites</span> because their invite timestamp/status cell was blank.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cnt = legacyImportResult.eventCounts?.inviteUnreceived ?? 0;
+                          setLegacyImportOpen(false);
+                          setMarkInvitedModal({
+                            scope: 'all_unreceived',
+                            count: cnt,
+                          });
+                        }}
+                        className="px-3.5 py-1.5 rounded-full bg-[#297a31] hover:bg-[#216328] text-white font-label text-[11px] cursor-pointer"
+                      >
+                        Mark all {legacyImportResult.eventCounts.inviteUnreceived.toLocaleString()} invited (no send)
+                      </button>
                     </div>
                   )}
 
@@ -5689,7 +5828,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         Create or rename a sheet tab to <code className="font-mono-num text-[#4e0e96] font-semibold">qr_invite</code> with headers:
                         <div className="mt-1 flex items-center gap-2">
                           <code className="bg-white px-2 py-1 rounded border border-[#e0e4ea] text-[11px] font-mono-num break-all">
-                            Name{'\t'}Phone Number{'\t'}Invite status (RSVP){'\t'}QR sent{'\t'}Pass ID{'\t'}Checked in{'\t'}Check-in time{'\t'}Checked in by{'\t'}Reminder Sent{'\t'}Remarks{'\t'}Check-in Welcome{'\t'}Thank-you Sent
+                            Name{'\t'}Phone Number{'\t'}Invite status (RSVP){'\t'}QR sent{'\t'}Pass ID{'\t'}Checked in{'\t'}Check-in time{'\t'}Checked in by{'\t'}Reminder Sent{'\t'}Remarks{'\t'}Check-in Welcome{'\t'}Thank-you Sent{'\t'}Invite Sent
                           </code>
                         </div>
                       </li>
@@ -5931,6 +6070,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               const res = await handleConnectAndSyncSheets(true, {
                 sheetId: sheetUrlInput,
                 sheetTab: sheetTabInput,
+                assumeAllInvited: sheetAssumeAllInvited,
               });
               if (res.ok) {
                 setConnectSheetModalOpen(false);
@@ -5978,6 +6118,21 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               />
             </div>
 
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] text-xs text-[#2e2145] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={sheetAssumeAllInvited}
+                onChange={(e) => setSheetAssumeAllInvited(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                <strong className="font-semibold">Previous sheet: rows already received the invite</strong>
+                <span className="block text-[#4a3a68] mt-0.5">
+                  Tick this if importing a sheet from a previous event/tool — marks rows as invited and keeps Yes/No, QR sent, Reminder &amp; Check-in columns as history (zero WhatsApp messages sent).
+                </span>
+              </span>
+            </label>
+
             {sheetModalError && (
               <div className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2.5 rounded-xl space-y-2">
                 <p>{sheetModalError}</p>
@@ -5998,6 +6153,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         void handleConnectAndSyncSheets(true, {
                           sheetId: sheetUrlInput,
                           sheetTab: sheetTabInput,
+                          assumeAllInvited: sheetAssumeAllInvited,
                         }).then((r) => {
                           if (r.ok) setConnectSheetModalOpen(false);
                         });
@@ -6599,6 +6755,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2)
                             setPiBodyVarsMode('guest_name_and_note');
                           else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
+                          if (currentEvent?.templatePass?.trim()) {
+                            setPiAutoTriggerQr(
+                              tpl.name.toLowerCase() !== (currentEvent.templateInvite || '').trim().toLowerCase(),
+                            );
+                          }
                         }}
                         className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
                       >
@@ -6623,6 +6784,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                             if (tpl.bodyParamCount === 0) setPiBodyVarsMode('none');
                             else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2) setPiBodyVarsMode('guest_name_and_note');
                             else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
+                            if (currentEvent?.templatePass?.trim()) {
+                              setPiAutoTriggerQr(
+                                tpl.name.toLowerCase() !== (currentEvent.templateInvite || '').trim().toLowerCase(),
+                              );
+                            }
                           }}
                           className={`px-2.5 py-1 rounded-full text-[11px] font-mono-num border cursor-pointer ${
                             piTemplateName === tpl.name
@@ -6730,14 +6896,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           disabled={!currentEvent?.templatePass?.trim()}
                           onChange={(e) => setPiAutoTriggerQr(e.target.checked)}
                         />
-                        <span>Auto-trigger QR Pass right after clicking Send</span>
+                        <span>Also auto-trigger QR Pass right after clicking Send (do not wait for Yes reply)</span>
                       </label>
                       <p className="text-[11px] text-[#656c78]">
                         {!currentEvent?.templatePass?.trim()
                           ? 'Set your QR Pass template in Settings first to auto-trigger QR Passes immediately.'
                           : piAutoTriggerQr
-                            ? `Sends your personalised template first, then immediately auto-sends their scannable QR Pass (${currentEvent.templatePass}).`
-                            : 'Sends only the personalised template; QR Pass will auto-trigger when the guest replies Yes on WhatsApp.'}
+                            ? `Sends your invite template (${piTemplateName.trim() || 'selected'}) first, then immediately auto-sends their scannable QR Pass (${currentEvent.templatePass}).`
+                            : `Sends ONLY the invite (${piTemplateName.trim() || 'selected'}); QR Pass will auto-trigger when the guest replies Yes on WhatsApp.`}
                       </p>
                     </>
                   )}

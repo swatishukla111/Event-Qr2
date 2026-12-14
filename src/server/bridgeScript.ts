@@ -11,6 +11,7 @@ import { cleanGuestName, cleanPhoneNumber } from './domain.ts';
 import {
   formatCheckinWelcomeCell,
   formatInviteRsvpCell,
+  formatInviteSentCell,
   formatQrSentCell,
   formatReminderCell,
   formatThankyouCell,
@@ -69,6 +70,7 @@ export interface BridgeSyncRowInput {
   qrSent?: string;
   passId?: string;
   remarks?: string;
+  inviteSent?: string;
 }
 
 export interface BridgeReplyNoteInput {
@@ -97,6 +99,7 @@ export interface BridgeSyncResult {
     remarks: string;
     checkinWelcome: string;
     thankyouSent: string;
+    inviteSent: string;
   }>;
   deletedKeys: Array<{ nameLower: string; phoneLast10: string; passId: string }>;
   syncedAtIst: string;
@@ -302,6 +305,7 @@ export function processBridgeSync(
     remarks: g.remarks,
     checkinWelcome: formatCheckinWelcomeCell(g),
     thankyouSent: formatThankyouCell(g),
+    inviteSent: formatInviteSentCell(g),
   }));
 
   if (latestGuests.length > 0) {
@@ -348,7 +352,7 @@ export function processBridgeSync(
 
 /**
  * Generates the ready-to-paste Google Apps Script (Code.gs) implementing all 4 flows + safety rules
- * on the exact "qr_invite" tab and 10 columns.
+ * on the exact "qr_invite" tab and 13 columns.
  */
 export function generateAppsScriptCode(event: EventRow, appBaseUrl: string): string {
   const safeBase = appBaseUrl.replace(/\/+$/, '');
@@ -404,10 +408,11 @@ const COL = {
   REMARKS: 9,
   CHECKIN_WELCOME: 10,
   THANKYOU_SENT: 11,
+  INVITE_SENT: 12,
 };
 
 function ensureHeaders_(sh) {
-  const expected = ['Check-in Welcome', 'Thank-you Sent'];
+  const expected = ['Check-in Welcome', 'Thank-you Sent', 'Invite Sent'];
   const lastCol = Math.max(10, sh.getLastColumn());
   const hdrs = sh.getRange(1, 1, 1, lastCol).getValues()[0];
   if (String(hdrs[COL.CHECKIN_WELCOME] || '').trim() !== expected[0]) {
@@ -415,6 +420,9 @@ function ensureHeaders_(sh) {
   }
   if (String(hdrs[COL.THANKYOU_SENT] || '').trim() !== expected[1]) {
     sh.getRange(1, COL.THANKYOU_SENT + 1).setValue(expected[1]);
+  }
+  if (String(hdrs[COL.INVITE_SENT] || '').trim() !== expected[2]) {
+    sh.getRange(1, COL.INVITE_SENT + 1).setValue(expected[2]);
   }
 }
 
@@ -426,7 +434,7 @@ function getSheet_() {
     sh.appendRow([
       'Name', 'Phone Number', 'Invite status (RSVP)', 'QR sent',
       'Pass ID', 'Checked in', 'Check-in time', 'Checked in by',
-      'Reminder Sent', 'Remarks', 'Check-in Welcome', 'Thank-you Sent'
+      'Reminder Sent', 'Remarks', 'Check-in Welcome', 'Thank-you Sent', 'Invite Sent'
     ]);
   } else if (sh.getLastRow() >= 1) {
     ensureHeaders_(sh);
@@ -478,6 +486,7 @@ function syncWithTool() {
         qrSent: String(r[COL.QR_SENT] || '').trim(),
         passId: pid,
         remarks: String(r[COL.REMARKS] || '').trim(),
+        inviteSent: String(r[COL.INVITE_SENT] || '').trim(),
       });
       if (p10) keyToRowNum[name.toLowerCase() + '|' + p10] = i + 1;
       if (pid) passToRowNum[pid] = i + 1;
@@ -525,21 +534,22 @@ function syncWithTool() {
           u.checkedInBy,
           u.reminderSent
         ]]);
-        sh.getRange(rowNum, COL.CHECKIN_WELCOME + 1, 1, 2).setValues([[
+        sh.getRange(rowNum, COL.CHECKIN_WELCOME + 1, 1, 3).setValues([[
           u.checkinWelcome || '',
-          u.thankyouSent || ''
+          u.thankyouSent || '',
+          u.inviteSent || ''
         ]]);
       } else {
         toAppend.push([
           u.name, u.phone, u.inviteRsvp, u.qrSent, u.passId,
           u.checkedIn, u.checkInTime, u.checkedInBy, u.reminderSent, u.remarks || '',
-          u.checkinWelcome || '', u.thankyouSent || ''
+          u.checkinWelcome || '', u.thankyouSent || '', u.inviteSent || ''
         ]);
       }
     });
 
     if (toAppend.length > 0) {
-      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 12).setValues(toAppend);
+      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 13).setValues(toAppend);
     }
   } finally {
     lock.releaseLock();
@@ -589,22 +599,23 @@ function handleToolSyncPush_(body) {
           u.checkedInBy,
           u.reminderSent
         ]]);
-        sh.getRange(rowNum, COL.CHECKIN_WELCOME + 1, 1, 2).setValues([[
+        sh.getRange(rowNum, COL.CHECKIN_WELCOME + 1, 1, 3).setValues([[
           u.checkinWelcome || '',
-          u.thankyouSent || ''
+          u.thankyouSent || '',
+          u.inviteSent || ''
         ]]);
         updatedCount++;
       } else {
         toAppend.push([
           u.name, u.phone, u.inviteRsvp, u.qrSent, u.passId,
           u.checkedIn, u.checkInTime, u.checkedInBy, u.reminderSent, u.remarks || '',
-          u.checkinWelcome || '', u.thankyouSent || ''
+          u.checkinWelcome || '', u.thankyouSent || '', u.inviteSent || ''
         ]);
       }
     });
 
     if (toAppend.length > 0) {
-      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 12).setValues(toAppend);
+      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 13).setValues(toAppend);
     }
     return jsonOut_({ ok: true, updated: updatedCount, appended: toAppend.length });
   } finally {

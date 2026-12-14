@@ -544,9 +544,17 @@ export async function sendWhatsAppTemplate(
     spec = null;
   }
 
-  const bodyParams = Array.isArray(params.bodyParamsOverride)
+  let bodyParams = Array.isArray(params.bodyParamsOverride)
     ? params.bodyParamsOverride
     : resolveTemplateBodyParams(params.bodyVarsMode, params.guestName, spec?.bodyParamCount, params.personalNote);
+
+  if (!Array.isArray(params.bodyParamsOverride) && spec?.bodyParamCount != null) {
+    if (spec.bodyParamCount === 0) {
+      bodyParams = [];
+    } else if (spec.bodyParamCount === 1 && bodyParams.length !== 1) {
+      bodyParams = [params.guestName || 'Guest'];
+    }
+  }
 
   const headerDisabled = spec?.headerFormat === 'NONE' || spec?.headerFormat === 'TEXT';
   const headerParams = !headerDisabled && params.headerImageUrl ? [params.headerImageUrl] : [];
