@@ -92,41 +92,70 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
   const steps = [
     {
       num: '01',
+      title: 'Sign in with an allowed Google account',
+      body: 'Only Google accounts on the organiser list can open this tool. The owner adds or removes people in Settings. Everyone on the list sees the same events, guests and QR passes.',
+    },
+    {
+      num: '02',
       title: 'Prepare your event and templates',
       body: 'Review the date, venue, pass artwork, and WhatsApp template names (Invite, Pass, Reminders 1–3, Check-in Welcome, and Thank-you) in Settings, and test each one on your own phone first.',
     },
     {
-      num: '02',
-      title: 'Connect Tubelight and optional Apps Script "qr_invite" bridge',
-      body: 'Save your Tubelight credentials in Settings. Connect your Google Sheet tab named "qr_invite" and save the ready-to-paste Google Apps Script below so new guests, RSVPs, QR passes, reminders, check-ins, Check-in Welcome, and Thank-you statuses all stay synced—even with your laptop closed.',
-    },
-    {
       num: '03',
-      title: 'Load the guest list (up to 20,000+ doctors)',
-      body: 'Add guests individually, paste lines, upload CSV/Excel, or let "qr_invite" sync new rows automatically every ~30 seconds. Pre-existing Yes/No values in uninvited sheet rows are safely wiped.',
+      title: 'Connect Tubelight and its reply address',
+      body: 'Save your Tubelight username and password in Settings and press Test connection. In the Tubelight portal (Settings → Webhook settings) the WhatsApp reply address must be this tool’s webhook address, so that every Yes/No reply reaches this tool and the QR pass is sent by itself — no laptop and no Google script needed.',
     },
     {
       num: '04',
-      title: 'Send invitations and automatic QR passes',
-      body: 'Keep the event status Live (and Practice Mode off) before sending. Invitations go out at your configured pace and concurrency. Whenever a guest taps Yes, exactly one 1600×1600 QR pass is sent.',
+      title: 'Google Sheet (connected by default for the Andheri event)',
+      body: 'The Andheri event is already connected to its Google Sheet, tab "Sheet1", and stays connected after a restart or a new publish. Sign in here with a Google account that can edit that sheet. Changes are written to the sheet while an organiser has this dashboard open (and for about 50 minutes after); otherwise they wait in a queue and are written the next time someone opens it. For other events, paste the sheet link under Run Event → Google Sheets. The Apps Script below is optional: add it only if the sheet must update at all times with nobody signed in.',
     },
     {
       num: '05',
+      title: 'Load the guest list (up to 20,000+ doctors)',
+      body: 'Add guests individually, paste lines, upload CSV/Excel, or let the connected sheet bring in new rows. To bring guests from the previous tool, use "Import from previous tool": it keeps every Pass ID, Yes/No and QR-sent status exactly as it was and sends no messages.',
+    },
+    {
+      num: '06',
+      title: 'Send invitations and automatic QR passes',
+      body: 'Keep the event status Live (and Practice Mode off) before sending. Invitations go out at your configured pace. Whenever a guest taps Yes, exactly one QR pass is sent, also for guests who were invited from the previous tool.',
+    },
+    {
+      num: '07',
+      title: 'Personalised invites',
+      body: 'Choose your personalised Tubelight template. If the template has a picture at the top, a picture must be sent with it: upload it under "Upload personalised image". The tool never falls back to the common invite template or common invite picture, and it tells you plainly if a picture is missing.',
+    },
+    {
+      num: '08',
       title: 'Send Reminder 1, Reminder 2, and Reminder 3',
       body: 'Send up to three reminder waves (to all invited, Yes guests only, or guests not yet checked in). Every wave keeps each doctor’s exact same Pass ID and QR code.',
     },
     {
-      num: '06',
+      num: '09',
       title: 'Check guests in at the door (with optional WhatsApp welcome)',
-      body: `Share the Door Scanner link and fixed 6-digit PIN (${staffPin}) with reception staff. Each scan marks check-in once, triggers the Check-in Welcome message in the background if enabled, and updates both "Checked in" and "Check-in Welcome" in your Google Sheet.`,
+      body: `Share the Door Scanner link and fixed 6-digit PIN (${staffPin}) with reception staff. Each event has its own scanner link and PIN, so a pass is only accepted for its own event. Each scan marks check-in once, triggers the Check-in Welcome message if enabled, and updates "Checked in" in your Google Sheet.`,
     },
     {
-      num: '07',
+      num: '10',
       title: 'Track live arrivals & send Thank-you messages',
       body: 'Monitor real-time conversion funnels and arrival velocity on the Analytics Dashboard, then send post-event Thank-you messages to checked-in doctors (recorded in the "Thank-you Sent" sheet column).',
     },
   ];
 
+  const savedPlaces = [
+    {
+      title: 'This tool’s own working copy',
+      body: 'Kept on the server while it is running. It is cleared whenever the server restarts or a new version is published, so it is never the only copy.',
+    },
+    {
+      title: 'Cloud backup (Google Firestore)',
+      body: `The permanent copy. Each event is saved under shared_events → ${eventSlug} (event settings, message history) with its guests in the "chunks" folder below it; the organiser list and workspace settings are saved under shared_events → workspace-metadata. The bar at the top of the dashboard shows "Last saved to cloud" with the time. After a restart the tool restores itself from here.`,
+    },
+    {
+      title: 'Google Sheet',
+      body: 'A readable copy for the team: name, phone, Invite status (RSVP), QR sent, Pass ID, check-in and reminder columns. The Remarks column and any other columns are never changed by this tool.',
+    },
+  ];
   const headerRowTabDelimited = SHEET_HEADER_COLUMNS.join('\t');
 
   return (
@@ -135,7 +164,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
         <p className="font-label text-xs text-[#4e0e96] mb-2">Organiser guide</p>
         <h1 className="text-3xl text-[#2e2145] mb-2">How to run an event</h1>
         <p className="text-[16px] text-[#4a3a68]">
-          Specialised cancer care, shaped around you. Follow these seven calm steps from guest upload to reception check-in, including the ready-to-save Google Apps Script for <strong className="text-[#2e2145]">{eventName}</strong>.
+          Specialised cancer care, shaped around you. Follow these ten calm steps from sign-in to reception check-in for <strong className="text-[#2e2145]">{eventName}</strong>. The Google Apps Script at the bottom is optional.
         </p>
       </div>
 
@@ -151,6 +180,26 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
         ))}
       </div>
 
+      {/* Where the data is saved */}
+      <section className="sso-panel p-6 sm:p-8 space-y-4">
+        <div>
+          <p className="font-label text-xs text-[#4e0e96] mb-1">Saving</p>
+          <h2 className="text-2xl text-[#2e2145]">Where your data is saved</h2>
+          <p className="text-sm text-[#4a3a68] mt-1">
+            Before publishing a new version, press <strong>Save to cloud now</strong> at the top of the dashboard and wait until
+            &ldquo;Last saved to cloud&rdquo; shows a time with no warning.
+          </p>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {savedPlaces.map((place) => (
+            <div key={place.title} className="p-4 rounded-2xl bg-[#f6f7f9] border border-[#e0e4ea]">
+              <h3 className="text-sm font-semibold text-[#2e2145] mb-1.5">{place.title}</h3>
+              <p className="text-xs text-[#4a3a68] leading-relaxed">{place.body}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
       {/* Embedded Google Apps Script Bridge inside "How to run an event" */}
       <section className="sso-panel p-6 sm:p-8 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -159,7 +208,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
               <Code2 className="w-3.5 h-3.5" />
               <span>Google Sheet Bridge Script ({eventName})</span>
             </p>
-            <h2 className="text-2xl text-[#2e2145]">Google Apps Script (`Code.gs`) — Save &amp; Setup Steps</h2>
+            <h2 className="text-2xl text-[#2e2145]">Optional: Google Apps Script (`Code.gs`) — Save &amp; Setup Steps</h2>
             <p className="text-sm text-[#4a3a68] mt-1">
               Pre-configured for your event with all 13 columns (including <strong>Check-in Welcome</strong>, <strong>Thank-you Sent</strong>, and <strong>Invite Sent</strong>).
             </p>
@@ -182,7 +231,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="font-semibold text-[#2e2145]">
-                Step A — Sheet tab <code className="font-mono-num text-[#4e0e96]">qr_invite</code> Row 1 columns (13 columns):
+                Step A — Sheet tab <code className="font-mono-num text-[#4e0e96]">{bridgeData?.sheetTab || 'qr_invite'}</code> Row 1 columns (13 columns):
               </p>
               <button
                 type="button"
