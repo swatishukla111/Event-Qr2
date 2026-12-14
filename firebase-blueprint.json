@@ -80,6 +80,32 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "chunkIndex", "guests", "updatedAt"]
+    },
+    "SharedEventBackup": {
+      "title": "Shared Event Backup",
+      "description": "Shared team event metadata and layout accessible to verified SSO Events organisers.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "payload": { "type": "object" },
+        "chunkCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "slug", "name", "payload", "chunkCount", "updatedAt"]
+    },
+    "SharedGuestChunkBackup": {
+      "title": "Shared Guest Chunk Backup",
+      "description": "Chunk of up to 250 guests backed up under a shared SSO Events workspace event.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "number" },
+        "guests": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "chunkIndex", "guests", "updatedAt"]
     }
   },
   "firestore": {
@@ -94,6 +120,14 @@
     "/users/{userId}/events/{eventId}/chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/GuestChunkBackup" },
       "description": "Organiser-owned guest list backup chunks."
+    },
+    "/shared_events/{eventId}": {
+      "schema": { "$ref": "#/entities/SharedEventBackup" },
+      "description": "Shared event configuration backup visible to all verified organisers."
+    },
+    "/shared_events/{eventId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/SharedGuestChunkBackup" },
+      "description": "Shared guest list backup chunks visible to all verified organisers."
     },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AllowlistMember" },

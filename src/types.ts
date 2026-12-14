@@ -19,6 +19,13 @@ export interface PassLayout {
 
 export type TemplateBodyVars = 'none' | 'guest_name' | 'guest_name_and_note';
 
+export type PersonalInviteHeaderMode =
+  | 'invite_image'
+  | 'custom_upload'
+  | 'guest_qr_pass'
+  | 'custom_url'
+  | 'no_image';
+
 export type SendKind =
   | 'invite'
   | 'invite_personal'
@@ -53,6 +60,8 @@ export interface EventItem {
   passPrefix: string;
   inviteImageUrl: string;
   hasUploadedInviteImage: boolean;
+  hasUploadedPersonalInviteImage: boolean;
+  personalInviteImageUrl?: string;
   hasUploadedArtwork: boolean;
   passLayout: PassLayout;
   templateInvite: string;

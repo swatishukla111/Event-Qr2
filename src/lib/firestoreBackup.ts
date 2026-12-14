@@ -165,8 +165,21 @@ function buildCompactGuest(g: Record<string, unknown>): Record<string, unknown> 
   }) as Record<string, unknown>;
 }
 
+function isPermissionDeniedError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code === 'permission-denied' ||
+    msg.toLowerCase().includes('missing or insufficient permissions') ||
+    msg.toLowerCase().includes('permission-denied')
+  );
+}
+
 /**
  * Restores events and guests from Firestore if the server SQLite database started empty or with a pristine seed.
+ * Reads from the shared `/shared_events` workspace collection first so every verified organiser sees the same
+ * live dashboard, falling back to legacy per-user backups if `/shared_events` is empty or unavailable.
  */
 export async function restoreFromFirestoreIfNeeded(
   user: User,
@@ -176,13 +189,34 @@ export async function restoreFromFirestoreIfNeeded(
     return { restoredEvents: 0, restoredGuests: 0 };
   }
 
-  const eventsPath = `users/${user.uid}/events`;
+  let useSharedCollection = true;
   let eventDocs;
+  const sharedEventsPath = 'shared_events';
   try {
-    const q = query(collection(db, 'users', user.uid, 'events'), where('ownerId', '==', user.uid), limit(50));
-    eventDocs = await getDocs(q);
+    const sharedQ = query(collection(db, 'shared_events'), limit(50));
+    eventDocs = await getDocs(sharedQ);
   } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, eventsPath);
+    if (isPermissionDeniedError(err)) {
+      useSharedCollection = false;
+      eventDocs = undefined;
+    } else {
+      handleFirestoreError(err, OperationType.LIST, sharedEventsPath);
+    }
+  }
+
+  if (!eventDocs || eventDocs.empty) {
+    useSharedCollection = false;
+    const legacyEventsPath = `users/${user.uid}/events`;
+    try {
+      const legacyQ = query(
+        collection(db, 'users', user.uid, 'events'),
+        where('ownerId', '==', user.uid),
+        limit(50),
+      );
+      eventDocs = await getDocs(legacyQ);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, legacyEventsPath);
+    }
   }
 
   if (!eventDocs || eventDocs.empty) {
@@ -206,16 +240,20 @@ export async function restoreFromFirestoreIfNeeded(
     if (!data?.slug || !data?.name || !data?.payload) continue;
 
     const chunkCount = Math.max(0, Math.min(MAX_CHUNKS, Number(data.chunkCount ?? 0)));
-    const chunksPath = `users/${user.uid}/events/${evDoc.id}/chunks`;
+    const chunksPath = useSharedCollection
+      ? `shared_events/${evDoc.id}/chunks`
+      : `users/${user.uid}/events/${evDoc.id}/chunks`;
     const allGuests: Array<Record<string, unknown>> = [];
 
     if (chunkCount > 0) {
       try {
-        const cq = query(
-          collection(db, 'users', user.uid, 'events', evDoc.id, 'chunks'),
-          where('ownerId', '==', user.uid),
-          limit(MAX_CHUNKS),
-        );
+        const cq = useSharedCollection
+          ? query(collection(db, 'shared_events', evDoc.id, 'chunks'), limit(MAX_CHUNKS))
+          : query(
+              collection(db, 'users', user.uid, 'events', evDoc.id, 'chunks'),
+              where('ownerId', '==', user.uid),
+              limit(MAX_CHUNKS),
+            );
         const chunkSnap = await getDocs(cq);
         const sortedChunks = chunkSnap.docs
           .map((d) => d.data() as { chunkIndex?: number; guests?: Array<Record<string, unknown>> })
@@ -226,7 +264,8 @@ export async function restoreFromFirestoreIfNeeded(
           if (Array.isArray(ch.guests)) {
             const idx = ch.chunkIndex ?? 0;
             const compactList = ch.guests.map(buildCompactGuest);
-            lastChunkHash.set(`${evDoc.id}:${idx}`, fastHash(JSON.stringify(compactList)));
+            const prefix = useSharedCollection ? 'shared' : 'personal';
+            lastChunkHash.set(`${prefix}:${evDoc.id}:${idx}`, fastHash(JSON.stringify(compactList)));
             allGuests.push(...compactList);
           }
         }
@@ -236,8 +275,9 @@ export async function restoreFromFirestoreIfNeeded(
     }
 
     const compactPayload = buildCompactEventPayload(data.payload);
-    lastEventPayloadHash.set(evDoc.id, fastHash(JSON.stringify({ payload: compactPayload, chunkCount })));
-    lastChunkCountBySlug.set(evDoc.id, chunkCount);
+    const prefix = useSharedCollection ? 'shared' : 'personal';
+    lastEventPayloadHash.set(`${prefix}:${evDoc.id}`, fastHash(JSON.stringify({ payload: compactPayload, chunkCount })));
+    lastChunkCountBySlug.set(`${prefix}:${evDoc.id}`, chunkCount);
 
     payloadEvents.push({
       slug: data.slug,
@@ -274,6 +314,96 @@ export async function restoreFromFirestoreIfServerEmpty(
   return restoreFromFirestoreIfNeeded(user, { replacePristineDefault: false });
 }
 
+let sharedBackupAvailable = true;
+
+async function writeEventToTarget(
+  user: User,
+  target: 'shared' | 'personal',
+  slug: string,
+  name: string,
+  compactPayload: Record<string, unknown>,
+  chunks: Array<Array<Record<string, unknown>>>,
+  evHash: string,
+): Promise<void> {
+  const chunkCount = chunks.length;
+  const eventPath = target === 'shared' ? `shared_events/${slug}` : `users/${user.uid}/events/${slug}`;
+  const eventRef =
+    target === 'shared' ? doc(db, 'shared_events', slug) : doc(db, 'users', user.uid, 'events', slug);
+
+  if (lastEventPayloadHash.get(`${target}:${slug}`) !== evHash) {
+    try {
+      await setDoc(eventRef, {
+        ownerId: user.uid,
+        slug,
+        name,
+        payload: compactPayload,
+        chunkCount,
+        updatedAt: serverTimestamp(),
+      });
+      lastEventPayloadHash.set(`${target}:${slug}`, evHash);
+    } catch (err) {
+      if (target === 'shared' && isPermissionDeniedError(err)) {
+        throw err;
+      }
+      handleFirestoreError(err, OperationType.WRITE, eventPath);
+    }
+  }
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const chunkGuests = chunks[idx];
+    const key = `${target}:${slug}:${idx}`;
+    const chHash = fastHash(JSON.stringify(chunkGuests));
+    if (lastChunkHash.get(key) === chHash) continue;
+
+    const chunkPath =
+      target === 'shared'
+        ? `shared_events/${slug}/chunks/${idx}`
+        : `users/${user.uid}/events/${slug}/chunks/${idx}`;
+    const chunkRef =
+      target === 'shared'
+        ? doc(db, 'shared_events', slug, 'chunks', String(idx))
+        : doc(db, 'users', user.uid, 'events', slug, 'chunks', String(idx));
+    try {
+      await setDoc(chunkRef, {
+        ownerId: user.uid,
+        chunkIndex: idx,
+        guests: chunkGuests,
+        updatedAt: serverTimestamp(),
+      });
+      lastChunkHash.set(key, chHash);
+    } catch (err) {
+      if (target === 'shared' && isPermissionDeniedError(err)) {
+        throw err;
+      }
+      handleFirestoreError(err, OperationType.WRITE, chunkPath);
+    }
+  }
+
+  const prevChunkCount = lastChunkCountBySlug.get(`${target}:${slug}`) ?? 0;
+  if (prevChunkCount > chunkCount) {
+    for (let staleIdx = chunkCount; staleIdx < prevChunkCount; staleIdx++) {
+      const stalePath =
+        target === 'shared'
+          ? `shared_events/${slug}/chunks/${staleIdx}`
+          : `users/${user.uid}/events/${slug}/chunks/${staleIdx}`;
+      const staleRef =
+        target === 'shared'
+          ? doc(db, 'shared_events', slug, 'chunks', String(staleIdx))
+          : doc(db, 'users', user.uid, 'events', slug, 'chunks', String(staleIdx));
+      try {
+        await deleteDoc(staleRef);
+        lastChunkHash.delete(`${target}:${slug}:${staleIdx}`);
+      } catch (err) {
+        if (target === 'shared' && isPermissionDeniedError(err)) {
+          throw err;
+        }
+        handleFirestoreError(err, OperationType.DELETE, stalePath);
+      }
+    }
+  }
+  lastChunkCountBySlug.set(`${target}:${slug}`, chunkCount);
+}
+
 async function runBackupPass(user: User): Promise<void> {
   const res = await apiFetch('/api/organiser/backup-snapshot');
   if (!res.ok) return;
@@ -281,7 +411,6 @@ async function runBackupPass(user: User): Promise<void> {
   const entries = Array.isArray(data.events) ? data.events : [];
   if (entries.length === 0) return;
 
-  // Parent /users/{uid} document MUST exist before creating /users/{uid}/events/{eventId}
   if (!ensuredProfileUids.has(user.uid)) {
     await syncOrganiserProfile(user);
     ensuredProfileUids.add(user.uid);
@@ -301,57 +430,21 @@ async function runBackupPass(user: User): Promise<void> {
     const chunkCount = chunks.length;
     const compactPayload = buildCompactEventPayload(ev);
     const evHash = fastHash(JSON.stringify({ payload: compactPayload, chunkCount }));
-    const eventPath = `users/${user.uid}/events/${slug}`;
 
-    if (lastEventPayloadHash.get(slug) !== evHash) {
+    if (sharedBackupAvailable) {
       try {
-        await setDoc(doc(db, 'users', user.uid, 'events', slug), {
-          ownerId: user.uid,
-          slug,
-          name,
-          payload: compactPayload,
-          chunkCount,
-          updatedAt: serverTimestamp(),
-        });
-        lastEventPayloadHash.set(slug, evHash);
+        await writeEventToTarget(user, 'shared', slug, name, compactPayload, chunks, evHash);
+        continue;
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, eventPath);
-      }
-    }
-
-    for (let idx = 0; idx < chunks.length; idx++) {
-      const chunkGuests = chunks[idx];
-      const key = `${slug}:${idx}`;
-      const chHash = fastHash(JSON.stringify(chunkGuests));
-      if (lastChunkHash.get(key) === chHash) continue;
-
-      const chunkPath = `users/${user.uid}/events/${slug}/chunks/${idx}`;
-      try {
-        await setDoc(doc(db, 'users', user.uid, 'events', slug, 'chunks', String(idx)), {
-          ownerId: user.uid,
-          chunkIndex: idx,
-          guests: chunkGuests,
-          updatedAt: serverTimestamp(),
-        });
-        lastChunkHash.set(key, chHash);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, chunkPath);
-      }
-    }
-
-    const prevChunkCount = lastChunkCountBySlug.get(slug) ?? 0;
-    if (prevChunkCount > chunkCount) {
-      for (let staleIdx = chunkCount; staleIdx < prevChunkCount; staleIdx++) {
-        const stalePath = `users/${user.uid}/events/${slug}/chunks/${staleIdx}`;
-        try {
-          await deleteDoc(doc(db, 'users', user.uid, 'events', slug, 'chunks', String(staleIdx)));
-          lastChunkHash.delete(`${slug}:${staleIdx}`);
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, stalePath);
+        if (isPermissionDeniedError(err)) {
+          sharedBackupAvailable = false;
+        } else {
+          throw err;
         }
       }
     }
-    lastChunkCountBySlug.set(slug, chunkCount);
+
+    await writeEventToTarget(user, 'personal', slug, name, compactPayload, chunks, evHash);
   }
 }
 
@@ -382,7 +475,7 @@ export async function backupSnapshotToFirestore(user: User): Promise<void> {
 
 /**
  * Deletes an event backup document and all of its chunk subcollection documents from Firestore
- * so a deleted event is never resurrected on reload.
+ * (both shared and legacy per-user paths) so a deleted event is never resurrected on reload.
  */
 export async function deleteEventBackupFromFirestore(user: User, rawSlug: string): Promise<void> {
   if (!user.uid || !user.emailVerified || !rawSlug.trim()) return;
@@ -393,44 +486,59 @@ export async function deleteEventBackupFromFirestore(user: User, rawSlug: string
     await activeBackupPromise.catch(() => {});
   }
 
-  lastEventPayloadHash.delete(slug);
-  lastChunkCountBySlug.delete(slug);
-  for (const key of Array.from(lastChunkHash.keys())) {
-    if (key.startsWith(`${slug}:`)) {
-      lastChunkHash.delete(key);
+  for (const prefix of ['shared', 'personal']) {
+    lastEventPayloadHash.delete(`${prefix}:${slug}`);
+    lastChunkCountBySlug.delete(`${prefix}:${slug}`);
+    for (const key of Array.from(lastChunkHash.keys())) {
+      if (key.startsWith(`${prefix}:${slug}:`)) {
+        lastChunkHash.delete(key);
+      }
     }
   }
 
-  const chunksPath = `users/${user.uid}/events/${slug}/chunks`;
-  while (true) {
-    let snap;
+  // Delete from shared workspace collection when permitted
+  if (sharedBackupAvailable) {
+    const sharedChunksPath = `shared_events/${slug}/chunks`;
     try {
+      while (true) {
+        const cq = query(collection(db, 'shared_events', slug, 'chunks'), limit(100));
+        const snap = await getDocs(cq);
+        if (snap.empty) break;
+        for (const chunkDoc of snap.docs) {
+          await deleteDoc(doc(db, 'shared_events', slug, 'chunks', chunkDoc.id));
+        }
+        if (snap.docs.length < 100) break;
+      }
+      await deleteDoc(doc(db, 'shared_events', slug));
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        sharedBackupAvailable = false;
+      } else {
+        handleFirestoreError(err, OperationType.DELETE, sharedChunksPath);
+      }
+    }
+  }
+
+  // Clean up per-user path as well so old personal backups never resurrect the deleted event
+  const legacyChunksPath = `users/${user.uid}/events/${slug}/chunks`;
+  try {
+    while (true) {
       const cq = query(
         collection(db, 'users', user.uid, 'events', slug, 'chunks'),
         where('ownerId', '==', user.uid),
         limit(100),
       );
-      snap = await getDocs(cq);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, chunksPath);
-    }
-    if (!snap || snap.empty) break;
-
-    for (const chunkDoc of snap.docs) {
-      const chunkDocPath = `${chunksPath}/${chunkDoc.id}`;
-      try {
+      const snap = await getDocs(cq);
+      if (snap.empty) break;
+      for (const chunkDoc of snap.docs) {
         await deleteDoc(doc(db, 'users', user.uid, 'events', slug, 'chunks', chunkDoc.id));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, chunkDocPath);
       }
+      if (snap.docs.length < 100) break;
     }
-    if (snap.docs.length < 100) break;
-  }
-
-  const eventPath = `users/${user.uid}/events/${slug}`;
-  try {
     await deleteDoc(doc(db, 'users', user.uid, 'events', slug));
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, eventPath);
+    if (!isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.DELETE, legacyChunksPath);
+    }
   }
 }

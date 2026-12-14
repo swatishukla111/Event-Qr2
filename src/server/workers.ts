@@ -171,6 +171,11 @@ export function buildEventInviteImageUrl(baseUrl: string, event: EventRow): stri
   return `${baseUrl}/api/public/events/${encodeURIComponent(event.slug)}/invite-image.png`;
 }
 
+export function buildPersonalInviteImageUrl(baseUrl: string, event: EventRow): string {
+  const versionTag = event.updated_at ? encodeURIComponent(event.updated_at) : String(Date.now());
+  return `${baseUrl}/api/public/events/${encodeURIComponent(event.slug)}/personal-invite-image.png?v=${versionTag}`;
+}
+
 export function getTodaySendCount(db: Database.Database, eventId: number): number {
   const { startIso, endIso } = getIstDayUtcBounds();
   const row = db
@@ -574,7 +579,7 @@ export interface PersonalisedInviteSendOptions {
   templateNameOverride?: string;
   templateLanguageOverride?: string;
   bodyVarsModeOverride?: TemplateBodyVarsMode;
-  headerMode?: 'invite_image' | 'guest_qr_pass' | 'custom_url';
+  headerMode?: 'invite_image' | 'custom_upload' | 'guest_qr_pass' | 'custom_url' | 'no_image';
   customHeaderImageUrl?: string;
   personalNote?: string;
   autoTriggerQr?: boolean;
@@ -595,7 +600,30 @@ export async function sendInviteToGuest(
   const headerMode = options?.headerMode ?? 'invite_image';
 
   let headerUrl = buildEventInviteImageUrl(baseUrl, event);
-  if (headerMode === 'guest_qr_pass') {
+  if (headerMode === 'no_image') {
+    headerUrl = '';
+  } else if (headerMode === 'custom_upload') {
+    if (!event.personal_invite_image_blob || event.personal_invite_image_blob.length === 0) {
+      const reason = 'Please upload a personalised invite image first.';
+      db.prepare(
+        `INSERT INTO message_logs
+         (event_id, guest_id, guest_name, phone, kind, template_name, provider_message_id, status, error_code, error_detail, raw_response, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'invite', ?, '', 'failed', 'PERSONAL_IMAGE_MISSING', ?, ?, ?, ?)`,
+      ).run(event.id, guest.id, guest.name, guest.phone, templateName, reason, reason, now, now);
+      db.prepare(
+        `UPDATE guests
+         SET invite_status = 'failed',
+             last_error = ?,
+             last_result = ?,
+             needs_sheet_sync = 1,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(reason, reason, now, guest.id);
+      scheduleImmediateSheetSync(db, event.id);
+      return { ok: false, error: reason };
+    }
+    headerUrl = buildPersonalInviteImageUrl(baseUrl, event);
+  } else if (headerMode === 'guest_qr_pass') {
     try {
       await ensureGuestPassPngReady(event, guest);
     } catch (err) {
@@ -649,7 +677,7 @@ export async function sendInviteToGuest(
     guestName: guest.name,
     templateName,
     language: templateLanguage,
-    headerImageUrl: headerUrl,
+    headerImageUrl: headerUrl || undefined,
     practiceMode: event.practice_mode === 1,
     bodyVarsMode,
     personalNote: options?.personalNote,

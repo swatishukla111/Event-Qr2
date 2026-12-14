@@ -31,7 +31,10 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == 'shuklaswati20031@gmail.com';
+      return isVerified() && (
+        request.auth.token.email == 'shuklaswati20031@gmail.com'
+        || request.auth.token.email == '111forstudy111@gmail.com'
+      );
     }
 
     function isAdmin() {
@@ -98,6 +101,40 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSharedEventBackup(data) {
+      return data.keys().hasAll(['ownerId', 'slug', 'name', 'payload', 'chunkCount', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'slug', 'name', 'payload', 'chunkCount', 'updatedAt'])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.slug is string
+        && data.slug.size() >= 1
+        && data.slug.size() <= 80
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 200
+        && data.payload is map
+        && data.chunkCount is int
+        && data.chunkCount >= 0
+        && data.chunkCount <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedGuestChunk(data) {
+      return data.keys().hasAll(['ownerId', 'chunkIndex', 'guests', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'chunkIndex', 'guests', 'updatedAt'])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.chunkIndex is int
+        && data.chunkIndex >= 0
+        && data.chunkIndex <= 100
+        && data.guests is list
+        && data.guests.size() <= 250
+        && (data.guests.size() == 0 || data.guests[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if false;
@@ -151,6 +188,46 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['chunkIndex', 'guests', 'updatedAt']);
           allow delete: if isValidId(userId) && isValidId(eventId) && isValidId(chunkId) && isOwner(userId);
         }
+      }
+    }
+
+    match /shared_events/{eventId} {
+      allow get: if isValidId(eventId) && isVerified();
+      allow list: if isVerified()
+        && resource.data.ownerId is string
+        && resource.data.slug is string
+        && resource.data.chunkCount is int;
+      allow create: if isValidId(eventId)
+        && isVerified()
+        && isValidSharedEventBackup(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(eventId)
+        && isVerified()
+        && isValidSharedEventBackup(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'slug', 'name', 'payload', 'chunkCount', 'updatedAt']);
+      allow delete: if isValidId(eventId) && isVerified();
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(eventId) && isValidId(chunkId) && isVerified();
+        allow list: if isValidId(eventId)
+          && isVerified()
+          && resource.data.ownerId is string
+          && resource.data.chunkIndex is int;
+        allow create: if isValidId(eventId)
+          && isValidId(chunkId)
+          && isVerified()
+          && exists(/databases/$(database)/documents/shared_events/$(eventId))
+          && isValidSharedGuestChunk(incoming())
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(eventId)
+          && isValidId(chunkId)
+          && isVerified()
+          && exists(/databases/$(database)/documents/shared_events/$(eventId))
+          && isValidSharedGuestChunk(incoming())
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'chunkIndex', 'guests', 'updatedAt']);
+        allow delete: if isValidId(eventId) && isValidId(chunkId) && isVerified();
       }
     }
 

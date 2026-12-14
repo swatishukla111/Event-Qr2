@@ -12,6 +12,7 @@ import {
   ExternalLink,
   FileSpreadsheet,
   History,
+  Image as ImageIcon,
   LogIn,
   LogOut,
   MessageSquare,
@@ -42,6 +43,7 @@ import type {
   GuestItem,
   OrganiserInfo,
   PaginationInfo,
+  PersonalInviteHeaderMode,
   RejectedImportItem,
   SendBatchItem,
   SendKind,
@@ -60,21 +62,63 @@ type FlowSection = 'guests' | 'messaging' | 'door_sheets' | 'webhook';
 interface OrganiserDashboardProps {
   organiser: OrganiserInfo;
   events: EventItem[];
-  onReloadOrganiser: () => Promise<void>;
+  onReloadOrganiser: (opts?: { silent?: boolean }) => Promise<void>;
   onSignIn?: () => Promise<void> | void;
   onSignOut?: () => Promise<void> | void;
 }
 
+interface PreviewImportRow {
+  rowNum: number;
+  name: string;
+  phone: string;
+  remarks: string;
+  passId?: string;
+  inviteSent?: boolean;
+  inviteStatus?: string;
+  inviteAt?: string | null;
+  rsvp?: '' | 'yes' | 'no';
+  rsvpAt?: string | null;
+  passSent?: boolean;
+  passStatus?: string;
+  passAt?: string | null;
+  reminderSent?: boolean;
+  reminderStatus?: string;
+  reminderAt?: string | null;
+  checkedIn?: boolean;
+  checkedInAt?: string | null;
+  checkedInBy?: string | null;
+}
+
+interface PreviewImportDuplicateRow extends PreviewImportRow {
+  reason: string;
+  existingGuestId?: number;
+  hasUpdatableStatuses?: boolean;
+}
+
 interface PreviewImportResult {
-  newRows: Array<{ rowNum: number; name: string; phone: string; remarks: string }>;
-  duplicateRows: Array<{ rowNum: number; name: string; phone: string; reason: string }>;
+  newRows: PreviewImportRow[];
+  duplicateRows: PreviewImportDuplicateRow[];
   invalidRows: Array<{ rowNum: number; rawName: string; rawPhone: string; reason: string }>;
+  sheetName?: string;
+  availableSheets?: string[];
+  detectedHistory?: {
+    hasHistoryColumns: boolean;
+    passIdsFound: number;
+    invitesSent: number;
+    saidYes: number;
+    saidNo: number;
+    qrPassesSent: number;
+    remindersSent: number;
+    checkedIn: number;
+  };
 }
 
 interface LegacyImportResult {
   ok: boolean;
   eventName: string;
   eventSlug: string;
+  sheetName?: string;
+  availableSheets?: string[];
   passIdSecretSource: 'env' | 'custom' | 'server_default';
   summary: {
     totalRows: number;
@@ -255,8 +299,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [importOpen, setImportOpen] = useState(false);
   const [importMode, setImportMode] = useState<'paste' | 'file'>('paste');
   const [pasteText, setPasteText] = useState('');
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importSheetName, setImportSheetName] = useState('');
   const [importPreview, setImportPreview] = useState<PreviewImportResult | null>(null);
   const [importMarkAsInvited, setImportMarkAsInvited] = useState(false);
+  const [importApplyStatuses, setImportApplyStatuses] = useState(true);
+  const [importUpdateExisting, setImportUpdateExisting] = useState(true);
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState('');
   const [sheetAssumeAllInvited, setSheetAssumeAllInvited] = useState(false);
@@ -264,6 +312,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   // One-time "Import from previous tool" modal
   const [legacyImportOpen, setLegacyImportOpen] = useState(false);
   const [legacyCsvFile, setLegacyCsvFile] = useState<File | null>(null);
+  const [legacySheetName, setLegacySheetName] = useState('');
   const [legacyCsvText, setLegacyCsvText] = useState('');
   const [legacyPassIdSecret, setLegacyPassIdSecret] = useState('');
   const [legacyAssumeAllInvited, setLegacyAssumeAllInvited] = useState(false);
@@ -289,8 +338,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [piLanguage, setPiLanguage] = useState('en');
   const [piBodyVarsMode, setPiBodyVarsMode] = useState<TemplateBodyVars>('guest_name');
   const [piPersonalNote, setPiPersonalNote] = useState('');
-  const [piHeaderMode, setPiHeaderMode] = useState<'invite_image' | 'guest_qr_pass' | 'custom_url'>('invite_image');
+  const [piHeaderMode, setPiHeaderMode] = useState<PersonalInviteHeaderMode>('invite_image');
   const [piCustomHeaderUrl, setPiCustomHeaderUrl] = useState('');
+  const [piUploadBusy, setPiUploadBusy] = useState(false);
+  const [piUploadError, setPiUploadError] = useState('');
+  const [piUploadedImageReady, setPiUploadedImageReady] = useState(false);
+  const [piUploadedImageVersion, setPiUploadedImageVersion] = useState('');
   const [piSaveDefault, setPiSaveDefault] = useState(false);
   const [piAutoTriggerQr, setPiAutoTriggerQr] = useState(true);
   const [piCsvBusy, setPiCsvBusy] = useState(false);
@@ -475,9 +528,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     return () => window.clearTimeout(t);
   }, [search]);
 
-  const loadGuests = useCallback(async () => {
+  const loadGuests = useCallback(async (opts?: { silent?: boolean }) => {
     if (!currentEvent) return;
-    setLoadingGuests(true);
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      setLoadingGuests(true);
+    }
     try {
       const qs = new URLSearchParams({
         search: debouncedSearch,
@@ -496,9 +552,13 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setNeedsAttention(data.needsAttention);
       setBatches(data.batches);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Unable to load guests.');
+      if (!silent) {
+        setBannerError(err instanceof Error ? err.message : 'Unable to load guests.');
+      }
     } finally {
-      setLoadingGuests(false);
+      if (!silent) {
+        setLoadingGuests(false);
+      }
     }
   }, [currentEvent, debouncedSearch, filter, page, pageSize]);
 
@@ -528,42 +588,6 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
   }, [currentEvent, showSetupWizard, navTab, loadGuests, loadWebhookStatus]);
 
-  // Poll when a batch is running or a pass is awaiting delivery confirmation
-  const wasBatchRunningRef = useRef(false);
-  useEffect(() => {
-    const hasRunning = batches.some((b) => b.status === 'running');
-    if (wasBatchRunningRef.current && !hasRunning) {
-      // Batch just finished (e.g., 30-guest personalised invite + auto-QR): push updates to connected Google Sheet
-      const token = getCachedSheetsAccessToken();
-      const hasAppsScript = Boolean(currentEvent?.appsScriptUrl?.trim());
-      if (currentEvent && ((currentEvent.sheetId.trim() && token) || hasAppsScript)) {
-        const headers: Record<string, string> = {};
-        if (token) headers['X-Google-Access-Token'] = token;
-        void apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/sync`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ autoEnableSync: true, ...(token ? { googleAccessToken: token } : {}) }),
-        }).catch(() => {});
-      }
-    }
-    wasBatchRunningRef.current = hasRunning;
-
-    const hasPendingPass = guests.some((g) => ['sent', 'claiming', 'retry_wait'].includes(g.passStatus));
-    if ((!hasRunning && !hasPendingPass) || !currentEvent) return;
-    const intervalMs = hasRunning ? 4000 : 12000;
-    const t = window.setInterval(() => {
-      void loadGuests();
-      void loadWebhookStatus();
-    }, intervalMs);
-    return () => window.clearInterval(t);
-  }, [batches, guests, currentEvent, loadGuests, loadWebhookStatus]);
-
-  useEffect(() => {
-    return onAuthStateChanged(auth, () => {
-      setSheetsTokenReady(Boolean(getCachedSheetsAccessToken()));
-    });
-  }, []);
-
   const lastFirestoreBackupAtRef = useRef<number>(0);
   const hasRunningBatchForBackup = batches.some((b) => b.status === 'running');
 
@@ -579,6 +603,61 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       } else {
         console.warn('Firestore backup skipped:', err);
       }
+    });
+  }, []);
+
+  // Poll when a batch is running, a pass is pending delivery, or silently every 10s so all signed-in organisers stay in sync
+  const wasBatchRunningRef = useRef(false);
+  useEffect(() => {
+    const hasRunning = batches.some((b) => b.status === 'running');
+    if (wasBatchRunningRef.current && !hasRunning) {
+      // Batch just finished (e.g., 30-guest personalised invite + auto-QR): push updates to Firestore & connected Google Sheet
+      flushBackup();
+      const token = getCachedSheetsAccessToken();
+      const hasAppsScript = Boolean(currentEvent?.appsScriptUrl?.trim());
+      if (currentEvent && ((currentEvent.sheetId.trim() && token) || hasAppsScript)) {
+        const headers: Record<string, string> = {};
+        if (token) headers['X-Google-Access-Token'] = token;
+        void apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/sync`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ autoEnableSync: true, ...(token ? { googleAccessToken: token } : {}) }),
+        }).catch(() => {});
+      }
+    }
+    wasBatchRunningRef.current = hasRunning;
+
+    if (!currentEvent || showSetupWizard) return;
+    const intervalMs = hasRunning ? 4000 : 10000;
+    const t = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (navTab === 'flow') {
+        void loadGuests({ silent: true });
+        void loadWebhookStatus();
+      }
+    }, intervalMs);
+
+    const handleVisibilityRefresh = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void onReloadOrganiser({ silent: true });
+        if (navTab === 'flow') {
+          void loadGuests({ silent: true });
+          void loadWebhookStatus();
+        }
+      }
+    };
+    window.addEventListener('focus', handleVisibilityRefresh);
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
+    return () => {
+      window.clearInterval(t);
+      window.removeEventListener('focus', handleVisibilityRefresh);
+      document.removeEventListener('visibilitychange', handleVisibilityRefresh);
+    };
+  }, [batches, currentEvent, showSetupWizard, navTab, loadGuests, loadWebhookStatus, flushBackup, onReloadOrganiser]);
+
+  useEffect(() => {
+    return onAuthStateChanged(auth, () => {
+      setSheetsTokenReady(Boolean(getCachedSheetsAccessToken()));
     });
   }, []);
 
@@ -958,8 +1037,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         method: 'POST',
         body: JSON.stringify({ text: pasteText }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as PreviewImportResult & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Preview failed.');
+      setImportFile(null);
+      setImportSheetName('');
+      setImportApplyStatuses(true);
+      setImportUpdateExisting(Boolean(data.duplicateRows?.some((d) => d.hasUpdatableStatuses)));
       setImportPreview(data);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Preview failed.');
@@ -968,19 +1051,26 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
   };
 
-  const handlePreviewFile = async (file: File | undefined) => {
+  const handlePreviewFile = async (file: File | undefined, preferredSheet?: string) => {
     if (!file || !currentEvent) return;
     setImportBusy(true);
     setImportError('');
     try {
       const form = new FormData();
       form.append('file', file);
+      if (preferredSheet?.trim()) {
+        form.append('sheetName', preferredSheet.trim());
+      }
       const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/preview-import`, {
         method: 'POST',
         body: form,
       });
-      const data = await res.json();
+      const data = (await res.json()) as PreviewImportResult & { error?: string };
       if (!res.ok) throw new Error(data.error || 'File preview failed.');
+      setImportFile(file);
+      setImportSheetName(data.sheetName || '');
+      setImportApplyStatuses(true);
+      setImportUpdateExisting(Boolean(data.duplicateRows?.some((d) => d.hasUpdatableStatuses)));
       setImportPreview(data);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'File preview failed.');
@@ -998,20 +1088,26 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         method: 'POST',
         body: JSON.stringify({
           rows: importPreview.newRows,
+          duplicateRows: importUpdateExisting ? importPreview.duplicateRows : [],
           invalidRows: importPreview.invalidRows,
           markAsInvited: importMarkAsInvited,
+          applyImportedStatuses: importApplyStatuses,
+          updateExisting: importUpdateExisting,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Import failed.');
       setImportOpen(false);
       setImportPreview(null);
+      setImportFile(null);
+      setImportSheetName('');
       setImportMarkAsInvited(false);
       setPasteText('');
+      const updatedCount = Number(data.updated ?? 0);
       setBannerNotice(
         data.markAsInvited
-          ? `Added ${data.added} guest(s) and marked them as already invited (zero WhatsApp messages sent).`
-          : `Added ${data.added} guest(s) to the list.`,
+          ? `Added ${data.added} guest(s)${updatedCount > 0 ? ` and synced ${updatedCount} existing guest(s)` : ''} (marked already invited; zero WhatsApp messages sent).`
+          : `Added ${data.added} guest(s)${updatedCount > 0 ? ` and synced ${updatedCount} existing guest(s) with imported QR/RSVP statuses` : ' to the list'}.`,
       );
       await loadGuests();
       flushBackup();
@@ -1023,11 +1119,10 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
   };
 
-  const handleRunLegacyImport = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeLegacyImport = async (preferredSheet?: string) => {
     if (!currentEvent) return;
     if (!legacyCsvFile && !legacyCsvText.trim()) {
-      setLegacyImportError('Please select the CSV file from the previous tool or paste its CSV content.');
+      setLegacyImportError('Please select the CSV or Excel file from the previous tool or paste its CSV content.');
       return;
     }
     setLegacyImportBusy(true);
@@ -1037,6 +1132,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       if (legacyCsvFile) {
         const form = new FormData();
         form.append('file', legacyCsvFile);
+        if (preferredSheet?.trim()) {
+          form.append('sheetName', preferredSheet.trim());
+        }
         if (legacyPassIdSecret.trim()) {
           form.append('passIdSecret', legacyPassIdSecret.trim());
         }
@@ -1059,10 +1157,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Import from previous tool failed.');
+      setLegacySheetName(data.sheetName || '');
       setLegacyImportResult(data as LegacyImportResult);
       const s = (data as LegacyImportResult).summary;
       setBannerNotice(
-        `Previous-tool import complete for ${data.eventName}: ${s.imported} imported, ${s.updated} updated, ${s.saidYes} Yes, ${s.qrPassesSent} QR passes sent (${s.passIdMatched}/${s.passIdTotal} Pass IDs matched).`,
+        `Previous-tool import complete for ${data.eventName}${data.sheetName ? ` (${data.sheetName})` : ''}: ${s.imported} imported, ${s.updated} updated, ${s.saidYes} Yes, ${s.qrPassesSent} QR passes sent (${s.passIdMatched}/${s.passIdTotal} Pass IDs matched).`,
       );
       await loadGuests();
       flushBackup();
@@ -1072,6 +1171,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     } finally {
       setLegacyImportBusy(false);
     }
+  };
+
+  const handleRunLegacyImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeLegacyImport(legacySheetName);
   };
 
   const handleConfirmMarkInvited = async () => {
@@ -1123,6 +1227,10 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       Boolean(initialTpl) &&
       initialTpl.toLowerCase() === (currentEvent.templateInvite || '').trim().toLowerCase() &&
       !currentEvent.templateInvitePersonal;
+    const initialHeaderMode: PersonalInviteHeaderMode =
+      matchedTpl && (matchedTpl.headerFormat === 'NONE' || matchedTpl.headerFormat === 'TEXT')
+        ? 'no_image'
+        : 'invite_image';
     setPiSelectedGuests(initial);
     setPiSearch('');
     setPiSearchResults(guests.slice(0, 25));
@@ -1130,8 +1238,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     setPiLanguage(matchedTpl?.language || currentEvent.templateLanguage || 'en');
     setPiBodyVarsMode(initialBodyVars);
     setPiPersonalNote('');
-    setPiHeaderMode('invite_image');
+    setPiHeaderMode(initialHeaderMode);
     setPiCustomHeaderUrl('');
+    setPiUploadBusy(false);
+    setPiUploadError('');
+    setPiUploadedImageReady(Boolean(currentEvent.hasUploadedPersonalInviteImage));
+    setPiUploadedImageVersion(currentEvent.updatedAt || '');
     setPiSaveDefault(false);
     setPiAutoTriggerQr(!isMainInviteTpl && Boolean(currentEvent.templatePass?.trim()));
     setPiCsvBusy(false);
@@ -1159,6 +1271,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setPiBodyVarsMode('guest_name');
     } else if (matched.bodyParamCount != null && matched.bodyParamCount >= 2) {
       setPiBodyVarsMode('guest_name_and_note');
+    }
+    if (matched.headerFormat === 'NONE' || matched.headerFormat === 'TEXT') {
+      setPiHeaderMode('no_image');
     }
   }, [personalInviteOpen, piTemplateName, tlTemplates]);
 
@@ -1261,6 +1376,51 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
   };
 
+  const handleUploadPersonalInviteImage = async (file: File) => {
+    if (!currentEvent) return;
+    setPiUploadBusy(true);
+    setPiUploadError('');
+    setPiError('');
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/personal-invite-image`, {
+        method: 'POST',
+        body: form,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not upload personalised image.');
+      setPiUploadedImageReady(true);
+      setPiUploadedImageVersion(String(data.event?.updatedAt || Date.now()));
+      setPiHeaderMode('custom_upload');
+      await onReloadOrganiser();
+    } catch (err) {
+      setPiUploadError(err instanceof Error ? err.message : 'Could not upload personalised image.');
+    } finally {
+      setPiUploadBusy(false);
+    }
+  };
+
+  const handleRemovePersonalInviteImage = async () => {
+    if (!currentEvent) return;
+    setPiUploadBusy(true);
+    setPiUploadError('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/personal-invite-image`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not remove personalised image.');
+      setPiUploadedImageReady(false);
+      setPiUploadedImageVersion('');
+      await onReloadOrganiser();
+    } catch (err) {
+      setPiUploadError(err instanceof Error ? err.message : 'Could not remove personalised image.');
+    } finally {
+      setPiUploadBusy(false);
+    }
+  };
+
   const handlePersonalInviteTestSend = async () => {
     if (!currentEvent) return;
     setPiTestFeedback(null);
@@ -1268,6 +1428,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     const phone = piTestPhone.trim() || testPhones.invite.trim();
     if (!phone) {
       setPiTestFeedback({ ok: false, text: 'Enter a 10-digit WhatsApp test number first.' });
+      return;
+    }
+    if (piHeaderMode === 'custom_upload' && !(piUploadedImageReady || currentEvent.hasUploadedPersonalInviteImage)) {
+      setPiTestFeedback({ ok: false, text: 'Upload a personalised PNG or JPEG image first, or switch header option.' });
+      return;
+    }
+    if (piHeaderMode === 'custom_url' && !/^https?:\/\//i.test(piCustomHeaderUrl.trim())) {
+      setPiTestFeedback({ ok: false, text: 'Enter a valid https:// custom header image URL first.' });
       return;
     }
     try {
@@ -1301,6 +1469,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
     if (!piTemplateName.trim()) {
       setPiError('Enter your approved Tubelight personalised template name.');
+      return;
+    }
+    if (piHeaderMode === 'custom_upload' && !(piUploadedImageReady || currentEvent.hasUploadedPersonalInviteImage)) {
+      setPiError('Please upload a personalised PNG or JPEG image first, or choose another image option.');
+      return;
+    }
+    if (piHeaderMode === 'custom_url' && !/^https?:\/\//i.test(piCustomHeaderUrl.trim())) {
+      setPiError('Please enter a valid http:// or https:// custom header image URL.');
       return;
     }
     setPiBusy(true);
@@ -1480,6 +1656,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setBannerNotice(`Sent ${kind.replace('_', ' ')} to ${guest.name}.`);
     }
     await loadGuests();
+    flushBackup();
     void silentSheetMirror();
   };
 
@@ -1534,6 +1711,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       if (!data.ok) setBannerError(text);
       else setBannerNotice(text);
       await loadGuests();
+      flushBackup();
       void silentSheetMirror();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Simulation failed.';
@@ -1559,6 +1737,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setBannerNotice(data.message);
       await loadGuests();
       await loadWebhookStatus();
+      flushBackup();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Webhook test call failed.';
       setSimFeedback({ ok: false, text: msg });
@@ -1588,6 +1767,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         if (!res.ok || !data.ok) setBannerError(msg);
         else setBannerNotice(msg);
         await loadGuests();
+        flushBackup();
         void silentSheetMirror();
       } finally {
         setSimBusy(false);
@@ -5107,6 +5287,31 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </>
               ) : (
                 <div className="space-y-4">
+                  {importPreview.sheetName && (
+                    <div className="p-3 rounded-xl bg-[#f4efff] border border-[#cdb4f4] flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span>
+                        Worksheet: <strong className="text-[#4e0e96]">{importPreview.sheetName}</strong>
+                      </span>
+                      {importPreview.availableSheets && importPreview.availableSheets.length > 1 && importFile && (
+                        <label className="flex items-center gap-2">
+                          <span className="text-[#4a3a68]">Switch tab:</span>
+                          <select
+                            value={importSheetName || importPreview.sheetName}
+                            disabled={importBusy}
+                            onChange={(e) => void handlePreviewFile(importFile, e.target.value)}
+                            className="px-2.5 py-1 rounded-lg border border-[#cdb4f4] bg-white text-[#2e2145] text-xs"
+                          >
+                            {importPreview.availableSheets.map((sn) => (
+                              <option key={sn} value={sn}>
+                                {sn}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-3 gap-3 text-center">
                     <div className="p-3 rounded-xl bg-[#edf9ee] text-[#297a31]">
                       <p className="font-mono-num text-2xl">{importPreview.newRows.length}</p>
@@ -5114,13 +5319,50 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     </div>
                     <div className="p-3 rounded-xl bg-[#fff2ea] text-[#d24a00]">
                       <p className="font-mono-num text-2xl">{importPreview.duplicateRows.length}</p>
-                      <p className="text-xs font-label">Duplicates</p>
+                      <p className="text-xs font-label">Already in event</p>
                     </div>
                     <div className="p-3 rounded-xl bg-[#fdeef1] text-[#ce0035]">
                       <p className="font-mono-num text-2xl">{importPreview.invalidRows.length}</p>
                       <p className="text-xs font-label">Invalid</p>
                     </div>
                   </div>
+
+                  {importPreview.detectedHistory?.hasHistoryColumns && (
+                    <div className="p-3.5 rounded-xl bg-[#eaf5fb] border border-[#b8ddf0] space-y-2 text-xs">
+                      <p className="font-semibold text-[#0d6fa8]">
+                        Detected QR Passes &amp; RSVP History in File
+                      </p>
+                      <div className="flex flex-wrap gap-3 text-[#2e2145] font-mono-num">
+                        <span>Pass IDs: {importPreview.detectedHistory.passIdsFound}</span>
+                        <span>Invites: {importPreview.detectedHistory.invitesSent}</span>
+                        <span>RSVP Yes: {importPreview.detectedHistory.saidYes}</span>
+                        <span>QR Passes Sent: {importPreview.detectedHistory.qrPassesSent}</span>
+                        <span>Checked in: {importPreview.detectedHistory.checkedIn}</span>
+                      </div>
+                      <label className="flex items-start gap-2 pt-1 cursor-pointer text-[#2e2145]">
+                        <input
+                          type="checkbox"
+                          checked={importApplyStatuses}
+                          onChange={(e) => setImportApplyStatuses(e.target.checked)}
+                          className="mt-0.5"
+                        />
+                        <span>Connect imported Pass IDs, Invite, RSVP, QR Pass Sent, and Check-in statuses to the dashboard</span>
+                      </label>
+                      {importPreview.duplicateRows.some((d) => d.hasUpdatableStatuses) && (
+                        <label className="flex items-start gap-2 cursor-pointer text-[#2e2145]">
+                          <input
+                            type="checkbox"
+                            checked={importUpdateExisting}
+                            onChange={(e) => setImportUpdateExisting(e.target.checked)}
+                            className="mt-0.5"
+                          />
+                          <span>
+                            Also update matching existing guests ({importPreview.duplicateRows.filter((d) => d.hasUpdatableStatuses).length}) with imported QR / RSVP / Check-in statuses
+                          </span>
+                        </label>
+                      )}
+                    </div>
+                  )}
 
                   {importPreview.invalidRows.length > 0 && (
                     <div className="p-3.5 rounded-xl bg-[#fdeef1] space-y-1 max-h-40 overflow-y-auto">
@@ -5135,10 +5377,16 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
 
                   {importPreview.duplicateRows.length > 0 && (
                     <div className="p-3.5 rounded-xl bg-[#fff2ea] space-y-1 max-h-36 overflow-y-auto">
-                      <p className="font-label text-xs text-[#d24a00]">Duplicates skipped</p>
+                      <p className="font-label text-xs text-[#d24a00]">
+                        {importUpdateExisting && importPreview.duplicateRows.some((d) => d.hasUpdatableStatuses)
+                          ? 'Existing guests (matching statuses will be synced)'
+                          : 'Duplicates skipped'}
+                      </p>
                       {importPreview.duplicateRows.map((r) => (
                         <p key={r.rowNum} className="text-xs text-[#2e2145]">
                           Row {r.rowNum}: {r.name} ({r.phone})
+                          {r.passSent ? ' · QR Sent' : ''}
+                          {r.rsvp ? ` · RSVP ${r.rsvp.toUpperCase()}` : ''}
                         </p>
                       ))}
                     </div>
@@ -5169,11 +5417,19 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={importBusy || importPreview.newRows.length === 0}
+                      disabled={
+                        importBusy ||
+                        (importPreview.newRows.length === 0 &&
+                          !(importUpdateExisting && importPreview.duplicateRows.some((d) => d.hasUpdatableStatuses)))
+                      }
                       onClick={() => void handleCommitImport()}
                       className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
                     >
-                      {importBusy ? 'Saving...' : `Save ${importPreview.newRows.length} guest(s)`}
+                      {importBusy
+                        ? 'Saving...'
+                        : importPreview.newRows.length > 0
+                          ? `Save ${importPreview.newRows.length} guest(s)`
+                          : 'Sync existing guests'}
                     </button>
                   </div>
                 </div>
@@ -5211,8 +5467,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       Target event: <span className="text-[#4e0e96]">{currentEvent.name}</span>
                     </p>
                     <ul className="list-disc list-inside space-y-1 text-[#4a3a68]">
-                      <li>Keeps every Pass ID verbatim from the CSV so existing QR passes keep scanning at the door.</li>
-                      <li>Copies statuses as history only (IST timestamps converted cleanly) and never sends WhatsApp messages.</li>
+                      <li>Keeps every Pass ID verbatim from the CSV/Excel sheet so existing QR passes keep scanning at the door.</li>
+                      <li>Auto-selects the guest/QR worksheet (e.g., Main Event QR or Guest List) and connects Invite, PRO outcome/RSVP, QR sent, Reminder, and Checked-in statuses.</li>
                       <li>Safe to re-run: matches guests by phone and name and never overwrites a newer status with an older one.</li>
                     </ul>
                   </div>
@@ -5224,7 +5480,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         {legacyCsvFile ? legacyCsvFile.name : 'Choose the previous tool .csv or Excel (.xlsx) export'}
                       </p>
                       <p className="text-xs text-[#656c78] mt-1">
-                        Columns: Name, Phone, Pass ID, Invite sent at (or Invite status), RSVP, RSVP at, QR pass sent at, Reminder sent at, Checked in at, Checked in by
+                        Columns: Name, Phone, Pass ID, Invite status / sent at, PRO outcome / RSVP, Main Event QR / QR sent, Checked in
                       </p>
                       <input
                         type="file"
@@ -5232,6 +5488,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         className="hidden"
                         onChange={(e) => {
                           setLegacyCsvFile(e.target.files?.[0] ?? null);
+                          setLegacySheetName('');
                           setLegacyImportError('');
                         }}
                       />
@@ -5306,6 +5563,35 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </form>
               ) : (
                 <div className="space-y-4">
+                  {legacyImportResult.sheetName && (
+                    <div className="p-3 rounded-xl bg-[#f4efff] border border-[#cdb4f4] flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span>
+                        Imported worksheet: <strong className="text-[#4e0e96]">{legacyImportResult.sheetName}</strong>
+                      </span>
+                      {legacyImportResult.availableSheets && legacyImportResult.availableSheets.length > 1 && legacyCsvFile && (
+                        <label className="flex items-center gap-2">
+                          <span className="text-[#4a3a68]">Import another tab:</span>
+                          <select
+                            value={legacySheetName || legacyImportResult.sheetName}
+                            disabled={legacyImportBusy}
+                            onChange={(e) => {
+                              const nextSheet = e.target.value;
+                              setLegacySheetName(nextSheet);
+                              void executeLegacyImport(nextSheet);
+                            }}
+                            className="px-2.5 py-1 rounded-lg border border-[#cdb4f4] bg-white text-[#2e2145] text-xs"
+                          >
+                            {legacyImportResult.availableSheets.map((sn) => (
+                              <option key={sn} value={sn}>
+                                {sn}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-center">
                     <div className="p-3 rounded-xl bg-[#f4efff] text-[#4e0e96]">
                       <p className="font-mono-num text-2xl">{legacyImportResult.summary.imported.toLocaleString()}</p>
@@ -6755,6 +7041,15 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2)
                             setPiBodyVarsMode('guest_name_and_note');
                           else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
+                          if (tpl.headerFormat === 'NONE' || tpl.headerFormat === 'TEXT') {
+                            setPiHeaderMode('no_image');
+                          } else if (tpl.headerFormat === 'IMAGE' && piHeaderMode === 'no_image') {
+                            setPiHeaderMode(
+                              piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage
+                                ? 'custom_upload'
+                                : 'invite_image',
+                            );
+                          }
                           if (currentEvent?.templatePass?.trim()) {
                             setPiAutoTriggerQr(
                               tpl.name.toLowerCase() !== (currentEvent.templateInvite || '').trim().toLowerCase(),
@@ -6784,6 +7079,15 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                             if (tpl.bodyParamCount === 0) setPiBodyVarsMode('none');
                             else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2) setPiBodyVarsMode('guest_name_and_note');
                             else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
+                            if (tpl.headerFormat === 'NONE' || tpl.headerFormat === 'TEXT') {
+                              setPiHeaderMode('no_image');
+                            } else if (tpl.headerFormat === 'IMAGE' && piHeaderMode === 'no_image') {
+                              setPiHeaderMode(
+                                piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage
+                                  ? 'custom_upload'
+                                  : 'invite_image',
+                              );
+                            }
                             if (currentEvent?.templatePass?.trim()) {
                               setPiAutoTriggerQr(
                                 tpl.name.toLowerCase() !== (currentEvent.templateInvite || '').trim().toLowerCase(),
@@ -6842,14 +7146,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">Header image / QR attachment</label>
                     <select
                       value={piHeaderMode}
-                      onChange={(e) =>
-                        setPiHeaderMode(e.target.value as 'invite_image' | 'guest_qr_pass' | 'custom_url')
-                      }
+                      onChange={(e) => setPiHeaderMode(e.target.value as PersonalInviteHeaderMode)}
                       className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs"
                     >
                       <option value="invite_image">Event invitation image</option>
+                      <option value="custom_upload">Upload personalised image (PNG / JPEG)</option>
                       <option value="guest_qr_pass">Guest&apos;s own scannable QR Pass PNG</option>
                       <option value="custom_url">Custom header image URL</option>
+                      <option value="no_image">No image (text-only message)</option>
                     </select>
                   </div>
                 </div>
@@ -6869,6 +7173,79 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   </div>
                 )}
 
+                {piHeaderMode === 'custom_upload' && currentEvent && (
+                  <div className="p-3 rounded-xl bg-[#faf8fd] border border-[#e7dcfb] space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-[#2e2145]">
+                          Upload image for this personalised invite
+                        </p>
+                        <p className="text-[11px] text-[#656c78]">
+                          PNG or JPEG (max 8 MB). Kept separate from your regular event invitation header picture.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#4e0e96] text-white text-xs font-label cursor-pointer">
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>
+                            {piUploadBusy
+                              ? 'Uploading...'
+                              : piUploadedImageReady || currentEvent.hasUploadedPersonalInviteImage
+                                ? 'Replace image'
+                                : 'Choose PNG / JPEG'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg"
+                            disabled={piUploadBusy}
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              if (file) void handleUploadPersonalInviteImage(file);
+                            }}
+                          />
+                        </label>
+                        {(piUploadedImageReady || currentEvent.hasUploadedPersonalInviteImage) && (
+                          <button
+                            type="button"
+                            disabled={piUploadBusy}
+                            onClick={() => void handleRemovePersonalInviteImage()}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-[#e0e4ea] bg-white text-[#ce0035] text-xs cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Remove</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {piUploadError && (
+                      <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-2.5 py-1.5 rounded-lg">{piUploadError}</p>
+                    )}
+
+                    {piUploadedImageReady || currentEvent.hasUploadedPersonalInviteImage ? (
+                      <div className="flex items-center gap-3 p-2 rounded-lg bg-white border border-[#e0e4ea]">
+                        <img
+                          src={`/api/public/events/${encodeURIComponent(currentEvent.slug)}/personal-invite-image.png?v=${encodeURIComponent(
+                            piUploadedImageVersion || currentEvent.updatedAt || '1',
+                          )}`}
+                          alt="Uploaded personalised invite header"
+                          className="w-16 h-16 rounded-lg object-cover border border-[#e0e4ea] bg-[#f6f7f9]"
+                        />
+                        <div className="text-[11px] text-[#297a31] font-medium">
+                          Personalised image ready and will be attached as the WhatsApp header.
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 text-[11px] text-[#656c78]">
+                        <ImageIcon className="w-3.5 h-3.5 text-[#4e0e96]" />
+                        <span>No personalised image uploaded yet. Choose a PNG or JPEG above before sending.</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {piHeaderMode === 'custom_url' && (
                   <div>
                     <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">Custom HTTPS header image URL</label>
@@ -6879,6 +7256,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       placeholder="https://..."
                       className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
                     />
+                  </div>
+                )}
+
+                {piHeaderMode === 'no_image' && (
+                  <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] text-xs text-[#4a3a68]">
+                    No header image will be attached — sends as a clean text-only personalised WhatsApp template.
                   </div>
                 )}
 

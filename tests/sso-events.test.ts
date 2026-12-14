@@ -3078,6 +3078,352 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
       db.close();
     }
   });
+
+  it('auto-selects Main Event QR tab in multi-sheet Excel workbooks and connects QR passes, PRO outcome, wrapped timestamps, and Checked-in flags to the dashboard', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-multisheet-secret', webhookToken: 'test-webhook' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+
+      // Seed one pre-existing guest without QR pass yet (to verify updateExisting sync)
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, pass_status, created_at, updated_at)
+         VALUES (?, 'Dr. Existing Sync', '919820990001', '9820990001', 'SSO9901old', 'sent', 'not_sent', ?, ?)`,
+      ).run(evId, now, now);
+
+      // Build a multi-tab Excel workbook modeled after Andheri Launch (Workbook Index first, Summary second, Main Event QR third with title banner on row 1)
+      const wb = new ExcelJS.Workbook();
+      const idxSheet = wb.addWorksheet('Workbook Index');
+      idxSheet.addRow(['Andheri Launch — Workbook Index']);
+      idxSheet.addRow(['Tab', 'Sheet Name', 'Purpose']);
+      idxSheet.addRow([1, 'Lead Funnel Summary', 'Summary funnel']);
+      idxSheet.addRow([2, 'Main Event QR', 'Main QR guest list']);
+
+      const summarySheet = wb.addWorksheet('Lead Funnel Summary');
+      summarySheet.addRow(['Stage', 'Count']);
+      summarySheet.addRow(['Total Invited', 120]);
+
+      const qrSheet = wb.addWorksheet('Main Event QR');
+      qrSheet.addRow(['Andheri Launch — Main Event QR Guest List']);
+      qrSheet.addRow(['Name', 'Phone Number', 'PRO outcome', 'Main Event QR', 'Pass ID', 'Checked in', 'Reminder status']);
+      qrSheet.addRow([
+        'Dr. Existing Sync',
+        '9820990001',
+        'Yes',
+        'QR Sent (13 Dec 2026, 12:01)',
+        'SSO9901new',
+        'TRUE',
+        'Delivered',
+      ]);
+      qrSheet.addRow([
+        'Dr. MultiSheet New',
+        '+91 98209 90002',
+        'Confirmed',
+        'Sent',
+        'SSO9902bbb',
+        'FALSE',
+        '',
+      ]);
+      qrSheet.addRow([
+        'Dr. Pending Only',
+        '9820990003',
+        '',
+        'Not Sent',
+        '',
+        'FALSE',
+        '',
+      ]);
+
+      const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
+
+      // 1. Test "Import CSV / Excel" flow (preview-import -> commit-import with updateExisting)
+      const previewForm = new FormData();
+      previewForm.append(
+        'file',
+        new Blob([xlsxBuf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+        'andheri-launch.xlsx',
+      );
+      const previewRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests/preview-import`, {
+        method: 'POST',
+        body: previewForm,
+      });
+      expect(previewRes.status).toBe(200);
+      const previewJson = (await previewRes.json()) as {
+        sheetName: string;
+        availableSheets: string[];
+        newRows: Array<{ name: string; passId?: string; passSent?: boolean }>;
+        duplicateRows: Array<{ name: string; hasUpdatableStatuses?: boolean; passSent?: boolean }>;
+        invalidRows: Array<unknown>;
+        detectedHistory: { hasHistoryColumns: boolean; qrPassesSent: number; saidYes: number; checkedIn: number };
+      };
+      expect(previewJson.sheetName).toBe('Main Event QR');
+      expect(previewJson.availableSheets).toEqual(['Workbook Index', 'Lead Funnel Summary', 'Main Event QR']);
+      expect(previewJson.newRows).toHaveLength(2);
+      expect(previewJson.duplicateRows).toHaveLength(1);
+      expect(previewJson.duplicateRows[0].hasUpdatableStatuses).toBe(true);
+      expect(previewJson.detectedHistory.hasHistoryColumns).toBe(true);
+      expect(previewJson.detectedHistory.qrPassesSent).toBe(2);
+      expect(previewJson.detectedHistory.saidYes).toBe(2);
+      expect(previewJson.detectedHistory.checkedIn).toBe(1);
+
+      const commitRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests/commit-import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: previewJson.newRows,
+          duplicateRows: previewJson.duplicateRows,
+          invalidRows: previewJson.invalidRows,
+          applyImportedStatuses: true,
+          updateExisting: true,
+        }),
+      });
+      expect(commitRes.status).toBe(200);
+      const commitJson = (await commitRes.json()) as {
+        added: number;
+        updated: number;
+        counts: { total: number; qrSent: number; saidYes: number; checkedIn: number };
+      };
+      expect(commitJson.added).toBe(2);
+      expect(commitJson.updated).toBe(1);
+      expect(commitJson.counts.total).toBe(3);
+      expect(commitJson.counts.qrSent).toBe(2);
+      expect(commitJson.counts.saidYes).toBe(2);
+      expect(commitJson.counts.checkedIn).toBe(1);
+
+      const syncedRow = db.prepare('SELECT * FROM guests WHERE event_id = ? AND phone = ?').get(evId, '919820990001') as GuestRow;
+      expect(syncedRow.pass_id).toBe('SSO9901new');
+      expect(syncedRow.pass_status).toBe('sent');
+      expect(syncedRow.pass_at).toBe('2026-12-13T06:31:00.000Z'); // 12:01 IST -> 06:31 UTC
+      expect(syncedRow.checked_in_at).toBeTruthy();
+
+      const newQrRow = db.prepare('SELECT * FROM guests WHERE event_id = ? AND phone = ?').get(evId, '919820990002') as GuestRow;
+      expect(newQrRow.pass_id).toBe('SSO9902bbb');
+      expect(newQrRow.pass_status).toBe('sent');
+      expect(newQrRow.rsvp).toBe('yes');
+
+      const pendingRow = db.prepare('SELECT * FROM guests WHERE event_id = ? AND phone = ?').get(evId, '919820990003') as GuestRow;
+      expect(pendingRow.pass_status).toBe('not_sent');
+      expect(pendingRow.pass_id).toMatch(/^SSO/);
+
+      // 2. Test "Import from previous tool" on a fresh event using the exact same multi-tab workbook
+      const ev2Id = seedTestEvent(db, 'live');
+      const prevForm = new FormData();
+      prevForm.append(
+        'file',
+        new Blob([xlsxBuf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+        'andheri-launch.xlsx',
+      );
+      const prevRes = await fetch(`${apiBase}/api/organiser/events/${ev2Id}/guests/import-previous`, {
+        method: 'POST',
+        body: prevForm,
+      });
+      expect(prevRes.status).toBe(200);
+      const prevJson = (await prevRes.json()) as {
+        ok: boolean;
+        sheetName: string;
+        summary: { imported: number; qrPassesSent: number; saidYes: number; checkedIn: number };
+        eventCounts: { total: number; qrSent: number; checkedIn: number };
+      };
+      expect(prevJson.ok).toBe(true);
+      expect(prevJson.sheetName).toBe('Main Event QR');
+      expect(prevJson.summary.imported).toBe(3);
+      expect(prevJson.summary.qrPassesSent).toBe(2);
+      expect(prevJson.summary.saidYes).toBe(2);
+      expect(prevJson.summary.checkedIn).toBe(1);
+      expect(prevJson.eventCounts.qrSent).toBe(2);
+      expect(prevJson.eventCounts.checkedIn).toBe(1);
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('supports uploading a personalised invite image or sending without an image in personalised invite flows', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-personal-img-secret', webhookToken: 'test-webhook' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+    const originalFetch = globalThis.fetch;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      // Switch event to live (non-practice) mode with Tubelight credentials so real template payloads are built
+      db.prepare('UPDATE events SET practice_mode = 0 WHERE id = ?').run(evId);
+      saveTubelightCredentials(db, 'testuser', 'testpass');
+
+      const now = new Date().toISOString();
+      const guestRes = db
+        .prepare(
+          `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, created_at, updated_at)
+           VALUES (?, 'Dr. Custom Media Guest', '919820771122', '9820771122', 'SSO7711abc', ?, ?)`,
+        )
+        .run(evId, now, now);
+      const guestId = Number(guestRes.lastInsertRowid);
+
+      const sentPayloads: Array<{ header_params?: string[]; body_params?: string[]; template_name?: string }> = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('tubelightcommunications.com/api/authentication/login')) {
+          return new Response(JSON.stringify({ accessToken: 'tok-personal-test' }), { status: 200 });
+        }
+        if (url.includes('retreive/template')) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  template_name: 'vip_personal_img',
+                  language: 'en',
+                  status: 'APPROVED',
+                  components: [
+                    { type: 'HEADER', format: 'IMAGE' },
+                    { type: 'BODY', text: 'Dear {{1}}, join us: {{2}}' },
+                  ],
+                },
+                {
+                  template_name: 'vip_personal_text_only',
+                  language: 'en',
+                  status: 'APPROVED',
+                  components: [{ type: 'BODY', text: 'Dear {{1}}, welcome!' }],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('bulk/send')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+            message?: { header_params?: string[]; body_params?: string[]; template_name?: string };
+          };
+          if (parsed.message) sentPayloads.push(parsed.message);
+          return new Response(JSON.stringify({ messages: [{ id: `wamid_${sentPayloads.length}` }] }), { status: 200 });
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      // 1. Reject custom_upload before any image is uploaded
+      const missingRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [guestId],
+          templateName: 'vip_personal_img',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name',
+          headerMode: 'custom_upload',
+        }),
+      });
+      expect(missingRes.status).toBe(400);
+
+      // 2. Upload a valid minimal PNG specifically for personalised invites
+      const pngBytes = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      ]);
+      const uploadForm = new FormData();
+      uploadForm.append('file', new Blob([pngBytes], { type: 'image/png' }), 'vip-banner.png');
+      const uploadRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/personal-invite-image`, {
+        method: 'POST',
+        body: uploadForm,
+      });
+      expect(uploadRes.status).toBe(200);
+      const uploadJson = (await uploadRes.json()) as {
+        ok: boolean;
+        event: { slug: string; hasUploadedInviteImage: boolean; hasUploadedPersonalInviteImage: boolean };
+      };
+      expect(uploadJson.ok).toBe(true);
+      expect(uploadJson.event.hasUploadedPersonalInviteImage).toBe(true);
+      expect(uploadJson.event.hasUploadedInviteImage).toBe(false);
+
+      // Verify public personalised invite image route serves exact bytes
+      const publicImgRes = await originalFetch(
+        `${apiBase}/api/public/events/${encodeURIComponent(uploadJson.event.slug)}/personal-invite-image.png`,
+      );
+      expect(publicImgRes.status).toBe(200);
+      expect(publicImgRes.headers.get('content-type')).toBe('image/png');
+      expect(Buffer.from(await publicImgRes.arrayBuffer())).toEqual(pngBytes);
+
+      // 3. Send test + real personalised invite with custom_upload
+      const testUploadRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/test-template`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'invite_personal',
+          phone: '9820771122',
+          sampleName: 'Dr. Custom Media Guest',
+          templateName: 'vip_personal_img',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name_and_note',
+          personalNote: 'Special VIP seating',
+          headerMode: 'custom_upload',
+        }),
+      });
+      expect(testUploadRes.status).toBe(200);
+      expect(sentPayloads[0]?.header_params?.[0]).toContain('/personal-invite-image.png');
+      expect(sentPayloads[0]?.body_params).toEqual(['Dr. Custom Media Guest', 'Special VIP seating']);
+
+      const sendUploadRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [guestId],
+          templateName: 'vip_personal_img',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name_and_note',
+          personalNote: 'Front row reserved',
+          headerMode: 'custom_upload',
+        }),
+      });
+      expect(sendUploadRes.status).toBe(200);
+      const sendUploadJson = (await sendUploadRes.json()) as { sentCount: number };
+      expect(sendUploadJson.sentCount).toBe(1);
+      expect(sentPayloads[1]?.header_params?.[0]).toContain('/personal-invite-image.png');
+
+      // 4. Send test + real personalised invite with no_image (omits header_params even without spec restriction)
+      const sendNoImgRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [guestId],
+          templateName: 'vip_personal_img',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name',
+          headerMode: 'no_image',
+        }),
+      });
+      expect(sendNoImgRes.status).toBe(200);
+      expect(sentPayloads[2]?.header_params).toEqual([]);
+      expect(sentPayloads[2]?.body_params).toEqual(['Dr. Custom Media Guest']);
+
+      // 5. Delete uploaded personalised image and confirm custom_upload is rejected again
+      const delRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/personal-invite-image`, {
+        method: 'DELETE',
+      });
+      expect(delRes.status).toBe(200);
+      const delJson = (await delRes.json()) as { event: { hasUploadedPersonalInviteImage: boolean } };
+      expect(delJson.event.hasUploadedPersonalInviteImage).toBe(false);
+
+      const publicImgAfterDel = await originalFetch(
+        `${apiBase}/api/public/events/${encodeURIComponent(uploadJson.event.slug)}/personal-invite-image.png`,
+      );
+      expect(publicImgAfterDel.status).toBe(404);
+    } finally {
+      globalThis.fetch = originalFetch;
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
-
-

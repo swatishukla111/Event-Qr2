@@ -44,7 +44,7 @@ function OrganiserWorkspace() {
     });
   }, []);
 
-  const loadOrganiserData = useCallback(async () => {
+  const loadOrganiserData = useCallback(async (opts?: { silent?: boolean }) => {
     const activeUser = auth.currentUser;
     if (!activeUser || !activeUser.emailVerified) {
       setOrganiser(null);
@@ -53,8 +53,11 @@ function OrganiserWorkspace() {
       return;
     }
 
-    setLoadingData(true);
-    setLoadError('');
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      setLoadingData(true);
+      setLoadError('');
+    }
     try {
       const meRes = await apiFetch('/api/organiser/me');
       let meData = (await meRes.json()) as OrganiserInfo & { error?: string };
@@ -93,16 +96,20 @@ function OrganiserWorkspace() {
       setOrganiser(meData);
       setEvents(loadedEvents);
 
-      if (loadedEvents.length > 0) {
+      if (loadedEvents.length > 0 && !silent) {
         void backupSnapshotToFirestore(activeUser).catch((backupErr) => {
           console.warn('Initial Firestore backup sync skipped:', backupErr);
         });
       }
     } catch (err) {
-      setOrganiser(null);
-      setLoadError(err instanceof Error ? err.message : 'Unable to connect to SSO Events.');
+      if (!silent) {
+        setOrganiser(null);
+        setLoadError(err instanceof Error ? err.message : 'Unable to connect to SSO Events.');
+      }
     } finally {
-      setLoadingData(false);
+      if (!silent) {
+        setLoadingData(false);
+      }
     }
   }, []);
 

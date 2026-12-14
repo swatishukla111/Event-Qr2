@@ -39,7 +39,17 @@ import {
   sanitizePassPrefix,
   type PassLayout,
 } from './domain.ts';
-import { importPreviousToolCsv } from './legacyImport.ts';
+import {
+  buildHistoryColumnMap,
+  extractBestWorksheetFromWorkbook,
+  findBestGuestHeaderRow,
+  importPreviousToolCsv,
+  isStrictlyNewerIso,
+  parseRowHistoryWithMap,
+  pickNewerIso,
+  statusRank,
+  type ParsedHistoryRowFields,
+} from './legacyImport.ts';
 import {
   evictCachedPassesForEvent,
   renderDefaultPassArtwork,
@@ -69,6 +79,7 @@ import {
   assessAppUrlForWhatsApp,
   buildEventInviteImageUrl,
   buildGuestPassImageUrl,
+  buildPersonalInviteImageUrl,
   computeWebhookEventHash,
   getPublicBaseUrl,
   getTodaySendCount,
@@ -272,6 +283,15 @@ function getSingleGuestDeliveryMeta(db: Database.Database, guestId: number): Gue
   return meta;
 }
 
+function normalizePersonalHeaderMode(
+  raw: unknown,
+): 'invite_image' | 'custom_upload' | 'guest_qr_pass' | 'custom_url' | 'no_image' {
+  if (raw === 'custom_upload' || raw === 'guest_qr_pass' || raw === 'custom_url' || raw === 'no_image') {
+    return raw;
+  }
+  return 'invite_image';
+}
+
 function serializeEvent(ev: EventRow) {
   let yesPhrases = DEFAULT_YES_PHRASES;
   let noPhrases = DEFAULT_NO_PHRASES;
@@ -281,6 +301,9 @@ function serializeEvent(ev: EventRow) {
   } catch {
     // defaults
   }
+  const hasUploadedPersonalInviteImage = Boolean(
+    ev.personal_invite_image_blob && ev.personal_invite_image_blob.length > 0,
+  );
   return {
     id: ev.id,
     slug: ev.slug,
@@ -295,6 +318,10 @@ function serializeEvent(ev: EventRow) {
     passPrefix: ev.pass_prefix,
     inviteImageUrl: ev.invite_image_url,
     hasUploadedInviteImage: Boolean(ev.invite_image_blob && ev.invite_image_blob.length > 0),
+    hasUploadedPersonalInviteImage,
+    personalInviteImageUrl: hasUploadedPersonalInviteImage
+      ? `/api/public/events/${encodeURIComponent(ev.slug)}/personal-invite-image.png?v=${encodeURIComponent(ev.updated_at || '')}`
+      : '',
     hasUploadedArtwork: Boolean(ev.pass_artwork_blob && ev.pass_artwork_blob.length > 0),
     passLayout: parseEventPassLayout(ev.pass_layout_json),
     templateInvite: ev.template_invite,
@@ -492,6 +519,21 @@ export function registerAppRoutes(
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.status(200).send(fallback);
+  });
+
+  // Public personalised invite image endpoint (used when organiser uploads a custom image for personalised invites)
+  app.get('/api/public/events/:slug/personal-invite-image.png', publicPassLimiter, (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db
+      .prepare('SELECT personal_invite_image_blob, personal_invite_image_mime FROM events WHERE slug = ?')
+      .get(slug) as Pick<EventRow, 'personal_invite_image_blob' | 'personal_invite_image_mime'> | undefined;
+    if (!ev || !ev.personal_invite_image_blob || ev.personal_invite_image_blob.length === 0) {
+      res.status(404).send('Not found');
+      return;
+    }
+    res.setHeader('Content-Type', ev.personal_invite_image_mime || 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).send(ev.personal_invite_image_blob);
   });
 
   // --------------------------------------------------------------------------
@@ -1185,16 +1227,17 @@ export function registerAppRoutes(
     const now = nowUtcIso();
     const info = db
       .prepare(
-        `INSERT INTO events
+         `INSERT INTO events
          (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix,
-          invite_image_url, invite_image_blob, invite_image_mime, pass_artwork_blob, pass_artwork_mime, pass_layout_json,
+          invite_image_url, invite_image_blob, invite_image_mime, personal_invite_image_blob, personal_invite_image_mime,
+          pass_artwork_blob, pass_artwork_mime, pass_layout_json,
           template_invite, template_invite_body_vars, template_invite_personal, template_invite_personal_body_vars,
           template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
           template_reminder_2, template_reminder_2_body_vars, template_reminder_3, template_reminder_3_body_vars,
           template_checkin, template_checkin_body_vars, send_on_checkin, template_thankyou, template_thankyou_body_vars,
           template_language, daily_cap, send_rate_ms, send_concurrency, qr_on_yes,
           practice_mode, bridge_token, yes_phrases_json, no_phrases_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         slug,
@@ -1209,6 +1252,8 @@ export function registerAppRoutes(
         ev.invite_image_url,
         ev.invite_image_blob,
         ev.invite_image_mime,
+        ev.personal_invite_image_blob,
+        ev.personal_invite_image_mime,
         ev.pass_artwork_blob,
         ev.pass_artwork_mime,
         ev.pass_layout_json,
@@ -1433,6 +1478,51 @@ export function registerAppRoutes(
       res.json({ ok: true });
     },
   );
+
+  app.post(
+    '/api/organiser/events/:id/personal-invite-image',
+    requireOrganiser,
+    upload.single('file'),
+    (req: OrganiserRequest, res: Response) => {
+      const id = Number(req.params.id);
+      const ev = db.prepare('SELECT id FROM events WHERE id = ?').get(id) as { id: number } | undefined;
+      if (!ev) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!req.file?.buffer) {
+        res.status(400).json({ error: 'No image file received.' });
+        return;
+      }
+      const mime = isValidImageBuffer(req.file.buffer);
+      if (!mime) {
+        res.status(400).json({ error: 'Personalised invite image must be a valid PNG or JPEG image.' });
+        return;
+      }
+      const now = nowUtcIso();
+      db.prepare(
+        'UPDATE events SET personal_invite_image_blob = ?, personal_invite_image_mime = ?, updated_at = ? WHERE id = ?',
+      ).run(req.file.buffer, mime, now, id);
+      const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow;
+      logActivity(db, id, req.organiser!.email, 'personal_invite_image_uploaded', 'Uploaded personalised invite header image.');
+      res.json({ ok: true, event: serializeEvent(updated) });
+    },
+  );
+
+  app.delete('/api/organiser/events/:id/personal-invite-image', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT id FROM events WHERE id = ?').get(id) as { id: number } | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+    db.prepare(
+      'UPDATE events SET personal_invite_image_blob = NULL, personal_invite_image_mime = NULL, updated_at = ? WHERE id = ?',
+    ).run(nowUtcIso(), id);
+    const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow;
+    logActivity(db, id, req.organiser!.email, 'personal_invite_image_cleared', 'Removed personalised invite header image.');
+    res.json({ ok: true, event: serializeEvent(updated) });
+  });
 
   app.get('/api/organiser/events/:id/artwork.png', requireOrganiser, (req: OrganiserRequest, res: Response) => {
     const id = Number(req.params.id);
@@ -1838,118 +1928,131 @@ export function registerAppRoutes(
     res.status(201).json({ guest: serializeGuest(created) });
   });
 
-  async function extractRawGuestPairsFromRequest(req: Request): Promise<{
-    rawPairs: Array<{ rawName: string; rawPhone: string; remarks: string; rowNum: number }>;
-    error?: string;
-  }> {
-    const rawPairs: Array<{ rawName: string; rawPhone: string; remarks: string; rowNum: number }> = [];
+  interface ExtractedRawGuestPair extends Partial<ParsedHistoryRowFields> {
+    rawName: string;
+    rawPhone: string;
+    remarks: string;
+    rowNum: number;
+  }
+
+  function extractGuestPairsFromMatrix(rows: string[][]): {
+    pairs: ExtractedRawGuestPair[];
+    hasHistoryColumns: boolean;
+  } {
+    const pairs: ExtractedRawGuestPair[] = [];
+    if (rows.length === 0) {
+      return { pairs, hasHistoryColumns: false };
+    }
+
     const isPhoneHeader = (h: string) =>
       h.includes('phone') ||
       h.includes('mobile') ||
       h.includes('whatsapp') ||
       h.includes('contact') ||
-      h.includes('number');
+      h.includes('number') ||
+      h.includes('telephone');
+
+    const detected = findBestGuestHeaderRow(rows);
+    let headerRowIndex = detected.headerRowIndex;
+    let headers = detected.headers;
+    let nameIdx = detected.nameIdx;
+    let phoneIdx = detected.phoneIdx;
+    let remarksIdx = detected.remarksIdx;
+    let startRow = headerRowIndex !== -1 ? headerRowIndex + 1 : 1;
+
+    if (headerRowIndex === -1) {
+      headers = rows[0].map((h) => String(h ?? '').trim().toLowerCase());
+      nameIdx = headers.findIndex((h) => h.includes('name'));
+      phoneIdx = headers.findIndex(isPhoneHeader);
+      remarksIdx = headers.findIndex((h) => h.includes('remark') || h.includes('note'));
+      if (nameIdx === -1 || phoneIdx === -1) {
+        nameIdx = 0;
+        phoneIdx = 1;
+        startRow = 0;
+        headers = [];
+      } else {
+        headerRowIndex = 0;
+        startRow = 1;
+      }
+    }
+
+    const colMap = headers.length > 0 ? buildHistoryColumnMap(headers) : null;
+    for (let i = startRow; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r || r.every((c) => !String(c ?? '').trim())) continue;
+      const strRow = r.map((cell) => String(cell ?? ''));
+      const history = colMap && colMap.hasAnyHistoryColumns ? parseRowHistoryWithMap(colMap, strRow) : null;
+      pairs.push({
+        rawName: strRow[nameIdx] ?? '',
+        rawPhone: strRow[phoneIdx] ?? '',
+        remarks:
+          history && history.remarks
+            ? history.remarks
+            : remarksIdx !== -1
+              ? (strRow[remarksIdx] ?? '')
+              : '',
+        rowNum: i + 1,
+        ...(history ?? {}),
+      });
+    }
+
+    return {
+      pairs,
+      hasHistoryColumns: Boolean(colMap?.hasAnyHistoryColumns),
+    };
+  }
+
+  async function extractRawGuestPairsFromRequest(req: Request): Promise<{
+    rawPairs: ExtractedRawGuestPair[];
+    sheetName?: string;
+    availableSheets?: string[];
+    hasHistoryColumns?: boolean;
+    error?: string;
+  }> {
+    const preferredSheetName = typeof req.body?.sheetName === 'string' ? req.body.sheetName.trim() : '';
 
     if (req.file?.buffer) {
       const ext = (req.file.originalname.split('.').pop() || '').toLowerCase();
       if (ext === 'xlsx' || ext === 'xls') {
-        const workbook = new ExcelJS.Workbook();
-        await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
-        const sheet = workbook.worksheets[0];
-        if (!sheet) {
-          return { rawPairs, error: 'The uploaded Excel file has no worksheets.' };
-        }
-        const rows: string[][] = [];
-        sheet.eachRow((row) => {
-          const vals = (row.values as unknown[]).slice(1).map((v) => {
-            if (v && typeof v === 'object' && 'text' in (v as Record<string, unknown>)) {
-              return String((v as Record<string, unknown>).text ?? '');
-            }
-            return String(v ?? '');
-          });
-          rows.push(vals);
-        });
-        if (rows.length > 0) {
-          const header = rows[0].map((h) => h.trim().toLowerCase());
-          let nameIdx = header.findIndex((h) => h.includes('name'));
-          let phoneIdx = header.findIndex(isPhoneHeader);
-          const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
-          let startRow = 1;
-          if (nameIdx === -1 || phoneIdx === -1) {
-            nameIdx = 0;
-            phoneIdx = 1;
-            startRow = 0;
-          }
-          for (let i = startRow; i < rows.length; i++) {
-            const r = rows[i];
-            if (!r || r.every((c) => !c.trim())) continue;
-            rawPairs.push({
-              rawName: r[nameIdx] ?? '',
-              rawPhone: r[phoneIdx] ?? '',
-              remarks: remarksIdx !== -1 ? r[remarksIdx] ?? '' : '',
-              rowNum: i + 1,
-            });
-          }
-        }
-      } else {
-        const text = req.file.buffer.toString('utf8').replace(/^\uFEFF/, '');
-        const parsed = Papa.parse<string[]>(text, { skipEmptyLines: true });
-        const rows = parsed.data;
-        if (rows.length > 0) {
-          const header = rows[0].map((h) => String(h ?? '').trim().toLowerCase());
-          let nameIdx = header.findIndex((h) => h.includes('name'));
-          let phoneIdx = header.findIndex(isPhoneHeader);
-          const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
-          let startRow = 1;
-          if (nameIdx === -1 || phoneIdx === -1) {
-            nameIdx = 0;
-            phoneIdx = 1;
-            startRow = 0;
-          }
-          for (let i = startRow; i < rows.length; i++) {
-            const r = rows[i];
-            if (!r || r.every((c) => !String(c ?? '').trim())) continue;
-            rawPairs.push({
-              rawName: String(r[nameIdx] ?? ''),
-              rawPhone: String(r[phoneIdx] ?? ''),
-              remarks: remarksIdx !== -1 ? String(r[remarksIdx] ?? '') : '',
-              rowNum: i + 1,
-            });
-          }
+        try {
+          const workbook = new ExcelJS.Workbook();
+          await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
+          const extracted = extractBestWorksheetFromWorkbook(workbook, preferredSheetName || undefined);
+          const parsed = extractGuestPairsFromMatrix(extracted.rows);
+          return {
+            rawPairs: parsed.pairs,
+            sheetName: extracted.sheetName,
+            availableSheets: extracted.availableSheets,
+            hasHistoryColumns: parsed.hasHistoryColumns,
+          };
+        } catch (err) {
+          return {
+            rawPairs: [],
+            error: err instanceof Error ? err.message : 'Unable to read Excel file.',
+          };
         }
       }
-      return { rawPairs };
+
+      const text = req.file.buffer.toString('utf8').replace(/^\uFEFF/, '');
+      const parsedCsv = Papa.parse<string[]>(text, { skipEmptyLines: true });
+      const parsed = extractGuestPairsFromMatrix(parsedCsv.data);
+      return {
+        rawPairs: parsed.pairs,
+        hasHistoryColumns: parsed.hasHistoryColumns,
+      };
     }
 
     const csvText = String(req.body?.csvText ?? '').replace(/^\uFEFF/, '').trim();
     if (csvText) {
-      const parsed = Papa.parse<string[]>(csvText, { skipEmptyLines: true });
-      const rows = parsed.data;
-      if (rows.length > 0) {
-        const header = rows[0].map((h) => String(h ?? '').trim().toLowerCase());
-        let nameIdx = header.findIndex((h) => h.includes('name'));
-        let phoneIdx = header.findIndex(isPhoneHeader);
-        const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
-        let startRow = 1;
-        if (nameIdx === -1 || phoneIdx === -1) {
-          nameIdx = 0;
-          phoneIdx = 1;
-          startRow = 0;
-        }
-        for (let i = startRow; i < rows.length; i++) {
-          const r = rows[i];
-          if (!r || r.every((c) => !String(c ?? '').trim())) continue;
-          rawPairs.push({
-            rawName: String(r[nameIdx] ?? ''),
-            rawPhone: String(r[phoneIdx] ?? ''),
-            remarks: remarksIdx !== -1 ? String(r[remarksIdx] ?? '') : '',
-            rowNum: i + 1,
-          });
-        }
-      }
-      return { rawPairs };
+      const parsedCsv = Papa.parse<string[]>(csvText, { skipEmptyLines: true });
+      const parsed = extractGuestPairsFromMatrix(parsedCsv.data);
+      return {
+        rawPairs: parsed.pairs,
+        hasHistoryColumns: parsed.hasHistoryColumns,
+      };
     }
 
+    const rawPairs: ExtractedRawGuestPair[] = [];
     const pastedText = String(req.body?.text ?? '');
     const lines = pastedText.split(/\r?\n/);
     lines.forEach((line, idx) => {
@@ -1975,7 +2078,7 @@ export function registerAppRoutes(
         }
       }
     });
-    return { rawPairs };
+    return { rawPairs, hasHistoryColumns: false };
   }
 
   // Preview bulk import (pasted text, CSV, or Excel)
@@ -1998,16 +2101,60 @@ export function registerAppRoutes(
       }
       const rawPairs = extracted.rawPairs;
 
-      const existingRows = db.prepare('SELECT name, phone FROM guests WHERE event_id = ?').all(id) as Array<{
+      const existingRows = db
+        .prepare('SELECT id, name, phone, phone_last10 FROM guests WHERE event_id = ?')
+        .all(id) as Array<{
+        id: number;
         name: string;
         phone: string;
+        phone_last10: string;
       }>;
-      const seenKeys = new Set(existingRows.map((g) => `${g.name.trim().toLowerCase()}|${g.phone}`));
+      const seenKeys = new Map<string, number>();
+      const seenLast10Keys = new Map<string, number>();
+      for (const g of existingRows) {
+        const nameLower = cleanGuestName(g.name).toLowerCase();
+        seenKeys.set(`${nameLower}|${g.phone}`, g.id);
+        seenLast10Keys.set(`${nameLower}|${g.phone_last10}`, g.id);
+      }
 
-      const newRows: Array<{ rowNum: number; name: string; phone: string; remarks: string }> = [];
-      const duplicateRows: Array<{ rowNum: number; name: string; phone: string; reason: string }> = [];
+      interface PreviewRowItem extends Partial<ParsedHistoryRowFields> {
+        rowNum: number;
+        name: string;
+        phone: string;
+        remarks: string;
+      }
+      interface PreviewDupItem extends PreviewRowItem {
+        reason: string;
+        existingGuestId?: number;
+        hasUpdatableStatuses?: boolean;
+      }
+
+      const newRows: PreviewRowItem[] = [];
+      const duplicateRows: PreviewDupItem[] = [];
       const invalidRows: Array<{ rowNum: number; rawName: string; rawPhone: string; reason: string }> = [];
 
+      const detectedHistory = {
+        hasHistoryColumns: Boolean(extracted.hasHistoryColumns),
+        passIdsFound: 0,
+        invitesSent: 0,
+        saidYes: 0,
+        saidNo: 0,
+        qrPassesSent: 0,
+        remindersSent: 0,
+        checkedIn: 0,
+      };
+
+      const tallyHistory = (item: ExtractedRawGuestPair) => {
+        if (item.passId) detectedHistory.passIdsFound++;
+        if (item.inviteSent) detectedHistory.invitesSent++;
+        if (item.rsvp === 'yes') detectedHistory.saidYes++;
+        if (item.rsvp === 'no') detectedHistory.saidNo++;
+        if (item.passSent) detectedHistory.qrPassesSent++;
+        if (item.reminderSent) detectedHistory.remindersSent++;
+        if (item.checkedIn) detectedHistory.checkedIn++;
+      };
+
+      const fileSeenKeys = new Set<string>();
       for (const item of rawPairs) {
         const name = cleanGuestName(item.rawName);
         if (!name) {
@@ -2029,26 +2176,74 @@ export function registerAppRoutes(
           });
           continue;
         }
+
         const key = `${name.toLowerCase()}|${cleaned.phone}`;
-        if (seenKeys.has(key)) {
+        const last10Key = `${name.toLowerCase()}|${cleaned.last10}`;
+        const historyFields: Partial<ParsedHistoryRowFields> = extracted.hasHistoryColumns
+          ? {
+              hasAnyHistoryColumns: item.hasAnyHistoryColumns,
+              passId: item.passId,
+              inviteSent: item.inviteSent,
+              inviteStatus: item.inviteStatus,
+              inviteAt: item.inviteAt,
+              rsvp: item.rsvp,
+              rsvpAt: item.rsvpAt,
+              passSent: item.passSent,
+              passStatus: item.passStatus,
+              passAt: item.passAt,
+              reminderSent: item.reminderSent,
+              reminderStatus: item.reminderStatus,
+              reminderAt: item.reminderAt,
+              checkedIn: item.checkedIn,
+              checkedInAt: item.checkedInAt,
+              checkedInBy: item.checkedInBy,
+            }
+          : {};
+
+        const existingGuestId = seenKeys.get(key) ?? seenLast10Keys.get(last10Key);
+        if (existingGuestId !== undefined || fileSeenKeys.has(key)) {
+          const hasUpdatableStatuses = Boolean(
+            existingGuestId !== undefined &&
+              (item.passId || item.inviteSent || item.rsvp || item.passSent || item.reminderSent || item.checkedIn),
+          );
+          if (existingGuestId !== undefined) {
+            tallyHistory(item);
+          }
           duplicateRows.push({
             rowNum: item.rowNum,
             name,
             phone: cleaned.phone,
-            reason: 'Duplicate name and phone already in event',
+            remarks: item.remarks.trim(),
+            reason:
+              existingGuestId !== undefined
+                ? 'Already in event (statuses can be synced)'
+                : 'Duplicate row in uploaded file',
+            existingGuestId,
+            hasUpdatableStatuses,
+            ...historyFields,
           });
           continue;
         }
-        seenKeys.add(key);
+
+        fileSeenKeys.add(key);
+        tallyHistory(item);
         newRows.push({
           rowNum: item.rowNum,
           name,
           phone: cleaned.phone,
           remarks: item.remarks.trim(),
+          ...historyFields,
         });
       }
 
-      res.json({ newRows, duplicateRows, invalidRows });
+      res.json({
+        newRows,
+        duplicateRows,
+        invalidRows,
+        sheetName: extracted.sheetName,
+        availableSheets: extracted.availableSheets,
+        detectedHistory,
+      });
     },
   );
 
@@ -2061,70 +2256,370 @@ export function registerAppRoutes(
     }
 
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    const duplicateRows = Array.isArray(req.body?.duplicateRows) ? req.body.duplicateRows : [];
     const invalidRows = Array.isArray(req.body?.invalidRows) ? req.body.invalidRows : [];
     const markAsInvited = req.body?.markAsInvited === true || req.body?.markAsInvited === 'true';
+    const applyImportedStatuses = req.body?.applyImportedStatuses !== false && req.body?.applyImportedStatuses !== 'false';
+    const updateExisting = req.body?.updateExisting === true || req.body?.updateExisting === 'true';
     const now = nowUtcIso();
     let added = 0;
+    let updated = 0;
 
     const tx = db.transaction(() => {
-      const existingRows = db
-        .prepare('SELECT phone, LOWER(name) AS name_lower, pass_id FROM guests WHERE event_id = ?')
-        .all(id) as Array<{ phone: string; name_lower: string; pass_id: string }>;
-      const existingKeys = new Set<string>();
+      const existingRows = db.prepare('SELECT * FROM guests WHERE event_id = ?').all(id) as GuestRow[];
+      const existingByKey = new Map<string, GuestRow>();
+      const existingByLast10 = new Map<string, GuestRow>();
       const existingPassIds = new Set<string>();
       for (const existing of existingRows) {
-        existingKeys.add(`${existing.name_lower}|${existing.phone}`);
-        existingPassIds.add(existing.pass_id);
+        const nameLower = cleanGuestName(existing.name).toLowerCase();
+        existingByKey.set(`${nameLower}|${existing.phone}`, existing);
+        existingByLast10.set(`${nameLower}|${existing.phone_last10}`, existing);
+        existingPassIds.add(existing.pass_id.toLowerCase());
       }
 
       const insertGuestStmt = db.prepare(
         `INSERT INTO guests
-         (event_id, name, phone, phone_last10, pass_id, pass_attempt, invite_status, invite_at, last_result, remarks, needs_sheet_sync, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+         (event_id, name, phone, phone_last10, pass_id, pass_attempt,
+          rsvp, rsvp_at,
+          invite_status, invite_at,
+          pass_status, pass_at, pass_claimed_for_rsvp_at,
+          reminder_status, reminder_at, reminder_count, reminder_1_at,
+          checked_in_at, checked_in_by,
+          last_result, remarks, needs_sheet_sync, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       );
+
+      const updateGuestStmt = db.prepare(
+        `UPDATE guests
+         SET pass_id = ?,
+             rsvp = ?,
+             rsvp_at = ?,
+             invite_status = ?,
+             invite_at = ?,
+             pass_status = ?,
+             pass_at = ?,
+             pass_claimed_for_rsvp_at = ?,
+             reminder_status = ?,
+             reminder_at = ?,
+             reminder_count = ?,
+             reminder_1_at = ?,
+             checked_in_at = ?,
+             checked_in_by = ?,
+             remarks = CASE WHEN ? <> '' THEN ? ELSE remarks END,
+             needs_sheet_sync = 1,
+             updated_at = ?
+         WHERE id = ? AND event_id = ?`,
+      );
+
+      const getByIdStmt = db.prepare('SELECT * FROM guests WHERE id = ?');
+
       const insertRejectedStmt = db.prepare(
         'INSERT INTO rejected_imports (event_id, raw_name, raw_phone, reason, created_at) VALUES (?, ?, ?, ?, ?)',
       );
 
-      for (const row of rows) {
-        const name = cleanGuestName(row?.name ?? '');
-        const cleaned = cleanPhoneNumber(row?.phone ?? '');
-        if (!name || !cleaned.ok) continue;
+      const applyExistingSync = (existing: GuestRow, row: Record<string, unknown>) => {
+        if (!applyImportedStatuses) return false;
+        const rawPassId = typeof row?.passId === 'string' ? row.passId.trim() : '';
+        let nextPassId = existing.pass_id;
+        if (
+          rawPassId &&
+          /^[A-Za-z0-9_-]{4,32}$/.test(rawPassId) &&
+          rawPassId.toLowerCase() !== existing.pass_id.toLowerCase() &&
+          !existingPassIds.has(rawPassId.toLowerCase())
+        ) {
+          existingPassIds.delete(existing.pass_id.toLowerCase());
+          existingPassIds.add(rawPassId.toLowerCase());
+          nextPassId = rawPassId;
+        }
+
+        const rsvp = row?.rsvp === 'yes' || row?.rsvp === 'no' ? row.rsvp : '';
+        const rsvpAt = typeof row?.rsvpAt === 'string' && row.rsvpAt ? row.rsvpAt : null;
+        const passSent = Boolean(row?.passSent);
+        const passStatusRaw = typeof row?.passStatus === 'string' ? row.passStatus : 'not_sent';
+        const passAt = typeof row?.passAt === 'string' && row.passAt ? row.passAt : null;
+        const reminderSent = Boolean(row?.reminderSent);
+        const reminderStatusRaw = typeof row?.reminderStatus === 'string' ? row.reminderStatus : 'not_sent';
+        const reminderAt = typeof row?.reminderAt === 'string' && row.reminderAt ? row.reminderAt : null;
+        const checkedIn = Boolean(row?.checkedIn);
+        const checkedInAt = typeof row?.checkedInAt === 'string' && row.checkedInAt ? row.checkedInAt : null;
+        const checkedInBy = typeof row?.checkedInBy === 'string' && row.checkedInBy ? row.checkedInBy : null;
+        const inviteSent = Boolean(
+          row?.inviteSent || markAsInvited || rsvp || passSent || reminderSent || checkedIn,
+        );
+        const inviteStatusRaw =
+          typeof row?.inviteStatus === 'string' && statusRank(row.inviteStatus) >= 2
+            ? row.inviteStatus
+            : inviteSent
+              ? 'sent'
+              : 'not_invited';
+        const inviteAt = typeof row?.inviteAt === 'string' && row.inviteAt ? row.inviteAt : null;
+
+        let nextInviteStatus = existing.invite_status;
+        let nextInviteAt = existing.invite_at;
+        if (inviteSent) {
+          const incomingAt = inviteAt ?? existing.invite_at ?? now;
+          nextInviteStatus =
+            statusRank(inviteStatusRaw) > statusRank(existing.invite_status)
+              ? inviteStatusRaw
+              : statusRank(existing.invite_status) >= 2
+                ? existing.invite_status
+                : inviteStatusRaw;
+          nextInviteAt = pickNewerIso(existing.invite_at, incomingAt);
+        }
+
+        let nextRsvp = existing.rsvp;
+        let nextRsvpAt = existing.rsvp_at;
+        if (rsvp) {
+          if (!existing.rsvp) {
+            nextRsvp = rsvp;
+            nextRsvpAt = rsvpAt ?? existing.rsvp_at;
+          } else if (isStrictlyNewerIso(rsvpAt, existing.rsvp_at)) {
+            nextRsvp = rsvp;
+            nextRsvpAt = rsvpAt;
+          } else if (!existing.rsvp_at && rsvpAt && existing.rsvp === rsvp) {
+            nextRsvpAt = rsvpAt;
+          }
+        }
+
+        let nextPassStatus = existing.pass_status;
+        let nextPassAt = existing.pass_at;
+        let nextPassClaimedAt = existing.pass_claimed_for_rsvp_at;
+        if (passSent) {
+          const incomingAt = passAt ?? existing.pass_at ?? now;
+          nextPassStatus =
+            statusRank(passStatusRaw) > statusRank(existing.pass_status)
+              ? passStatusRaw
+              : statusRank(existing.pass_status) >= 2
+                ? existing.pass_status
+                : passStatusRaw;
+          nextPassAt = pickNewerIso(existing.pass_at, incomingAt);
+        }
+        if (nextRsvp === 'yes' && statusRank(nextPassStatus) >= 2 && !nextPassClaimedAt) {
+          nextPassClaimedAt = nextRsvpAt ?? nextPassAt ?? now;
+        }
+
+        let nextReminderStatus = existing.reminder_status;
+        let nextReminderAt = existing.reminder_at;
+        let nextReminderCount = existing.reminder_count || 0;
+        let nextReminder1At = existing.reminder_1_at;
+        if (reminderSent) {
+          const incomingAt = reminderAt ?? existing.reminder_at ?? now;
+          nextReminderStatus =
+            statusRank(reminderStatusRaw) > statusRank(existing.reminder_status)
+              ? reminderStatusRaw
+              : statusRank(existing.reminder_status) >= 2
+                ? existing.reminder_status
+                : reminderStatusRaw;
+          nextReminderAt = pickNewerIso(existing.reminder_at, incomingAt);
+          nextReminderCount = Math.max(nextReminderCount, 1);
+          nextReminder1At = existing.reminder_1_at
+            ? pickNewerIso(existing.reminder_1_at, reminderAt)
+            : (reminderAt ?? nextReminderAt ?? now);
+        }
+
+        let nextCheckedInAt = existing.checked_in_at;
+        let nextCheckedInBy = existing.checked_in_by;
+        if (checkedIn) {
+          if (!existing.checked_in_at) {
+            nextCheckedInAt = checkedInAt ?? now;
+            nextCheckedInBy = checkedInBy;
+          } else if (isStrictlyNewerIso(checkedInAt, existing.checked_in_at)) {
+            nextCheckedInAt = checkedInAt;
+            nextCheckedInBy = checkedInBy || existing.checked_in_by;
+          } else if (!existing.checked_in_by && checkedInBy) {
+            nextCheckedInBy = checkedInBy;
+          }
+        }
+
+        const remarks = String(row?.remarks ?? '').trim();
+        const changed =
+          nextPassId !== existing.pass_id ||
+          nextRsvp !== existing.rsvp ||
+          nextRsvpAt !== existing.rsvp_at ||
+          nextInviteStatus !== existing.invite_status ||
+          nextInviteAt !== existing.invite_at ||
+          nextPassStatus !== existing.pass_status ||
+          nextPassAt !== existing.pass_at ||
+          nextPassClaimedAt !== existing.pass_claimed_for_rsvp_at ||
+          nextReminderStatus !== existing.reminder_status ||
+          nextReminderAt !== existing.reminder_at ||
+          nextReminderCount !== (existing.reminder_count || 0) ||
+          nextCheckedInAt !== existing.checked_in_at ||
+          (remarks && remarks !== existing.remarks);
+
+        if (!changed) return false;
+
+        updateGuestStmt.run(
+          nextPassId,
+          nextRsvp,
+          nextRsvpAt,
+          nextInviteStatus,
+          nextInviteAt,
+          nextPassStatus,
+          nextPassAt,
+          nextPassClaimedAt,
+          nextReminderStatus,
+          nextReminderAt,
+          nextReminderCount,
+          nextReminder1At,
+          nextCheckedInAt,
+          nextCheckedInBy,
+          remarks,
+          remarks,
+          now,
+          existing.id,
+          id,
+        );
+
+        const refreshed = getByIdStmt.get(existing.id) as GuestRow;
+        const nameLower = cleanGuestName(refreshed.name).toLowerCase();
+        existingByKey.set(`${nameLower}|${refreshed.phone}`, refreshed);
+        existingByLast10.set(`${nameLower}|${refreshed.phone_last10}`, refreshed);
+        updated++;
+        return true;
+      };
+
+      const processRow = (rawRow: unknown) => {
+        const row = (rawRow && typeof rawRow === 'object' ? rawRow : {}) as Record<string, unknown>;
+        const name = cleanGuestName(String(row?.name ?? ''));
+        const cleaned = cleanPhoneNumber(String(row?.phone ?? ''));
+        if (!name || !cleaned.ok) return;
 
         const key = `${name.toLowerCase()}|${cleaned.phone}`;
-        if (existingKeys.has(key)) continue;
+        const last10Key = `${name.toLowerCase()}|${cleaned.last10}`;
+        const existing = existingByKey.get(key) ?? existingByLast10.get(last10Key);
+        if (existing) {
+          if (updateExisting) {
+            applyExistingSync(existing, row);
+          }
+          return;
+        }
 
+        const rawPassId = typeof row?.passId === 'string' ? row.passId.trim() : '';
         let passId = '';
         let attempt = 0;
-        for (let a = 0; a < 50; a++) {
-          const candidate = computePassId(secrets.passIdSecret, ev.pass_prefix, name, cleaned.phone, a);
-          if (!existingPassIds.has(candidate)) {
-            passId = candidate;
-            attempt = a;
-            break;
+        if (
+          applyImportedStatuses &&
+          rawPassId &&
+          /^[A-Za-z0-9_-]{4,32}$/.test(rawPassId) &&
+          !existingPassIds.has(rawPassId.toLowerCase())
+        ) {
+          passId = rawPassId;
+        } else {
+          for (let a = 0; a < 50; a++) {
+            const candidate = computePassId(secrets.passIdSecret, ev.pass_prefix, name, cleaned.phone, a);
+            if (!existingPassIds.has(candidate.toLowerCase())) {
+              passId = candidate;
+              attempt = a;
+              break;
+            }
           }
         }
         if (!passId) {
           throw new Error('Could not allocate unique Pass ID after 50 attempts.');
         }
 
-        existingKeys.add(key);
-        existingPassIds.add(passId);
-        insertGuestStmt.run(
+        const rsvp = applyImportedStatuses && (row?.rsvp === 'yes' || row?.rsvp === 'no') ? row.rsvp : '';
+        const rsvpAt =
+          applyImportedStatuses && rsvp && typeof row?.rsvpAt === 'string' && row.rsvpAt ? row.rsvpAt : null;
+        const passSent = applyImportedStatuses && Boolean(row?.passSent);
+        const passStatus =
+          passSent && typeof row?.passStatus === 'string' && statusRank(row.passStatus) >= 2
+            ? row.passStatus
+            : passSent
+              ? 'sent'
+              : 'not_sent';
+        const passAt = passSent ? (typeof row?.passAt === 'string' && row.passAt ? row.passAt : now) : null;
+        const passClaimedForRsvpAt = rsvp === 'yes' && passSent ? (rsvpAt ?? passAt ?? now) : null;
+        const reminderSent = applyImportedStatuses && Boolean(row?.reminderSent);
+        const reminderStatus =
+          reminderSent && typeof row?.reminderStatus === 'string' && statusRank(row.reminderStatus) >= 2
+            ? row.reminderStatus
+            : reminderSent
+              ? 'sent'
+              : 'not_sent';
+        const reminderAt = reminderSent
+          ? typeof row?.reminderAt === 'string' && row.reminderAt
+            ? row.reminderAt
+            : now
+          : null;
+        const reminderCount = reminderSent ? 1 : 0;
+        const reminder1At = reminderAt;
+        const checkedIn = applyImportedStatuses && Boolean(row?.checkedIn);
+        const checkedInAt = checkedIn
+          ? typeof row?.checkedInAt === 'string' && row.checkedInAt
+            ? row.checkedInAt
+            : now
+          : null;
+        const checkedInBy =
+          checkedIn && typeof row?.checkedInBy === 'string' && row.checkedInBy ? row.checkedInBy : null;
+
+        const inviteSent = Boolean(
+          markAsInvited ||
+            (applyImportedStatuses && (row?.inviteSent || rsvp || passSent || reminderSent || checkedIn)),
+        );
+        const inviteStatus =
+          inviteSent &&
+          applyImportedStatuses &&
+          typeof row?.inviteStatus === 'string' &&
+          statusRank(row.inviteStatus) >= 2
+            ? row.inviteStatus
+            : inviteSent
+              ? 'sent'
+              : 'not_invited';
+        const inviteAt = inviteSent
+          ? applyImportedStatuses && typeof row?.inviteAt === 'string' && row.inviteAt
+            ? row.inviteAt
+            : now
+          : null;
+
+        const lastResult = passSent
+          ? 'Imported with QR pass history'
+          : markAsInvited
+            ? 'Marked as already invited on import (history only)'
+            : inviteSent
+              ? 'Imported with invite history'
+              : '';
+
+        existingPassIds.add(passId.toLowerCase());
+        const info = insertGuestStmt.run(
           id,
           name,
           cleaned.phone,
           cleaned.last10,
           passId,
           attempt,
-          markAsInvited ? 'sent' : 'not_invited',
-          markAsInvited ? now : null,
-          markAsInvited ? 'Marked as already invited on import (history only)' : '',
+          rsvp,
+          rsvpAt,
+          inviteStatus,
+          inviteAt,
+          passStatus,
+          passAt,
+          passClaimedForRsvpAt,
+          reminderStatus,
+          reminderAt,
+          reminderCount,
+          reminder1At,
+          checkedInAt,
+          checkedInBy,
+          lastResult,
           String(row?.remarks ?? '').trim(),
           now,
           now,
         );
+        const created = getByIdStmt.get(Number(info.lastInsertRowid)) as GuestRow;
+        existingByKey.set(key, created);
+        existingByLast10.set(last10Key, created);
         added++;
+      };
+
+      for (const row of rows) {
+        processRow(row);
+      }
+      if (updateExisting) {
+        for (const dup of duplicateRows) {
+          processRow(dup);
+        }
       }
 
       for (const inv of invalidRows) {
@@ -2144,38 +2639,17 @@ export function registerAppRoutes(
       id,
       req.organiser!.email,
       'guests_imported',
-      `Imported ${added} guest(s)${markAsInvited ? ' (marked already invited; history only)' : ''}; ${invalidRows.length} rejected row(s) recorded.`,
+      `Imported ${added} guest(s)${updated > 0 ? `, updated ${updated} existing guest(s)` : ''}${markAsInvited ? ' (marked already invited; history only)' : ''}; ${invalidRows.length} rejected row(s) recorded.`,
     );
     scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
-    res.json({ added, rejectedRecorded: invalidRows.length, markAsInvited });
+    res.json({
+      added,
+      updated,
+      rejectedRecorded: invalidRows.length,
+      markAsInvited,
+      counts: computeEventGuestCounts(id),
+    });
   });
-
-  function formatExcelCellForLegacyCsv(val: unknown): string {
-    if (val === null || val === undefined) return '';
-    if (val instanceof Date) {
-      if (Number.isNaN(val.getTime())) return '';
-      const yyyy = val.getUTCFullYear();
-      const mm = String(val.getUTCMonth() + 1).padStart(2, '0');
-      const dd = String(val.getUTCDate()).padStart(2, '0');
-      const hh = String(val.getUTCHours()).padStart(2, '0');
-      const min = String(val.getUTCMinutes()).padStart(2, '0');
-      const sec = String(val.getUTCSeconds()).padStart(2, '0');
-      return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec}`;
-    }
-    if (typeof val === 'object') {
-      const obj = val as Record<string, unknown>;
-      if (Array.isArray(obj.richText)) {
-        return obj.richText.map((part) => String((part as Record<string, unknown>)?.text ?? '')).join('');
-      }
-      if ('result' in obj && obj.result !== undefined) {
-        return formatExcelCellForLegacyCsv(obj.result);
-      }
-      if ('text' in obj && obj.text !== undefined) {
-        return String(obj.text);
-      }
-    }
-    return String(val);
-  }
 
   // One-time (and idempotent re-runnable) history-only import from previous tool CSV or Excel
   app.post(
@@ -2191,30 +2665,20 @@ export function registerAppRoutes(
       }
 
       let csvText = '';
+      let sheetName: string | undefined;
+      let availableSheets: string[] | undefined;
+      const preferredSheetName = typeof req.body?.sheetName === 'string' ? req.body.sheetName.trim() : '';
+
       if (req.file?.buffer) {
         const ext = (req.file.originalname.split('.').pop() || '').toLowerCase();
         if (ext === 'xlsx' || ext === 'xls') {
           try {
             const workbook = new ExcelJS.Workbook();
             await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
-            const sheet = workbook.worksheets[0];
-            if (!sheet) {
-              res.status(400).json({ error: 'The uploaded Excel file has no worksheets.' });
-              return;
-            }
-            const colCount = Math.max(sheet.columnCount || 0, 1);
-            const matrix: string[][] = [];
-            sheet.eachRow((row) => {
-              const width = Math.max(colCount, row.cellCount || 0);
-              const vals: string[] = [];
-              for (let c = 1; c <= width; c++) {
-                vals.push(formatExcelCellForLegacyCsv(row.getCell(c).value));
-              }
-              if (vals.some((v) => v.trim())) {
-                matrix.push(vals);
-              }
-            });
-            csvText = Papa.unparse(matrix);
+            const extracted = extractBestWorksheetFromWorkbook(workbook, preferredSheetName || undefined);
+            csvText = extracted.csvText;
+            sheetName = extracted.sheetName;
+            availableSheets = extracted.availableSheets;
           } catch (err) {
             res.status(400).json({
               error: err instanceof Error ? `Unable to read Excel file: ${err.message}` : 'Unable to read Excel file.',
@@ -2249,6 +2713,8 @@ export function registerAppRoutes(
           ok: true,
           eventName: ev.name,
           eventSlug: ev.slug,
+          sheetName,
+          availableSheets,
           passIdSecretSource: secretOverride
             ? 'custom'
             : process.env['PASS_ID_SECRET']?.trim()
@@ -2841,15 +3307,24 @@ export function registerAppRoutes(
           ? normalizeBodyVars(ev.template_invite_body_vars, 'none')
           : normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name');
       bodyVarsMode = normalizeBodyVars(req.body?.bodyVarsMode, personalFallbackVars);
-      const headerMode = req.body?.headerMode === 'guest_qr_pass'
-        ? 'guest_qr_pass'
-        : req.body?.headerMode === 'custom_url'
-          ? 'custom_url'
-          : 'invite_image';
-      if (headerMode === 'guest_qr_pass') {
+      const headerMode = normalizePersonalHeaderMode(req.body?.headerMode);
+      if (headerMode === 'no_image') {
+        headerUrl = undefined;
+      } else if (headerMode === 'custom_upload') {
+        if (!ev.personal_invite_image_blob || ev.personal_invite_image_blob.length === 0) {
+          res.status(400).json({ error: 'Upload a personalised image first, or switch header image mode.' });
+          return;
+        }
+        headerUrl = buildPersonalInviteImageUrl(baseUrl, ev);
+      } else if (headerMode === 'guest_qr_pass') {
         headerUrl = samplePassUrl;
-      } else if (headerMode === 'custom_url' && typeof req.body?.customHeaderImageUrl === 'string' && req.body.customHeaderImageUrl.trim()) {
-        headerUrl = req.body.customHeaderImageUrl.trim();
+      } else if (headerMode === 'custom_url') {
+        const rawUrl = typeof req.body?.customHeaderImageUrl === 'string' ? req.body.customHeaderImageUrl.trim() : '';
+        if (!/^https?:\/\//i.test(rawUrl)) {
+          res.status(400).json({ error: 'Custom header image link must start with http:// or https://.' });
+          return;
+        }
+        headerUrl = rawUrl;
       } else {
         headerUrl = buildEventInviteImageUrl(baseUrl, ev);
       }
@@ -3173,12 +3648,11 @@ export function registerAppRoutes(
       return;
     }
 
-    const headerMode: 'invite_image' | 'guest_qr_pass' | 'custom_url' =
-      req.body?.headerMode === 'guest_qr_pass'
-        ? 'guest_qr_pass'
-        : req.body?.headerMode === 'custom_url'
-          ? 'custom_url'
-          : 'invite_image';
+    const headerMode = normalizePersonalHeaderMode(req.body?.headerMode);
+    if (headerMode === 'custom_upload' && (!ev.personal_invite_image_blob || ev.personal_invite_image_blob.length === 0)) {
+      res.status(400).json({ error: 'Please upload a personalised image first, or choose another header mode.' });
+      return;
+    }
     const customHeaderImageUrl = String(req.body?.customHeaderImageUrl ?? '').trim();
     if (headerMode === 'custom_url' && !/^https?:\/\//i.test(customHeaderImageUrl)) {
       res.status(400).json({ error: 'Custom header image link must start with http:// or https://.' });

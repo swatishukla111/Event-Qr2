@@ -29,6 +29,8 @@ export interface EventRow {
   invite_image_url: string;
   invite_image_blob: Buffer | null;
   invite_image_mime: string | null;
+  personal_invite_image_blob: Buffer | null;
+  personal_invite_image_mime: string | null;
   pass_artwork_blob: Buffer | null;
   pass_artwork_mime: string | null;
   pass_layout_json: string;
@@ -147,6 +149,8 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       invite_image_url TEXT NOT NULL DEFAULT 'https://portal.tubelightcommunications.com/dfiles/51652e1b-858e-4baa-9ebe-007636b2f2d0Gemini_Generated_Image_9xt4rs9xt4rs9xt4.png',
       invite_image_blob BLOB,
       invite_image_mime TEXT,
+      personal_invite_image_blob BLOB,
+      personal_invite_image_mime TEXT,
       pass_artwork_blob BLOB,
       pass_artwork_mime TEXT,
       pass_layout_json TEXT NOT NULL,
@@ -401,6 +405,12 @@ export function createDatabase(dbFilePath?: string): Database.Database {
   }
   if (!eventCols.has('template_invite_personal_body_vars')) {
     db.exec("ALTER TABLE events ADD COLUMN template_invite_personal_body_vars TEXT NOT NULL DEFAULT 'guest_name'");
+  }
+  if (!eventCols.has('personal_invite_image_blob')) {
+    db.exec('ALTER TABLE events ADD COLUMN personal_invite_image_blob BLOB');
+  }
+  if (!eventCols.has('personal_invite_image_mime')) {
+    db.exec('ALTER TABLE events ADD COLUMN personal_invite_image_mime TEXT');
   }
 
   const batchCols = new Set(
