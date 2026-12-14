@@ -28,6 +28,8 @@ import {
 } from './cloudBackup.ts';
 import {
   DEFAULT_SCANNER_PIN,
+  applyDefaultAndheriSheet,
+  isDefaultAndheriSheetId,
   claimCheckinMsgForGuest,
   generateBridgeToken,
   generateUniquePassIdForEvent,
@@ -925,7 +927,7 @@ export function registerAppRoutes(
         onlyEv &&
         onlyEv.slug === 'sso-andheri' &&
         onlyEv.created_at === onlyEv.updated_at &&
-        !onlyEv.sheet_id &&
+        (!onlyEv.sheet_id || isDefaultAndheriSheetId(onlyEv.sheet_id)) &&
         !onlyEv.apps_script_url &&
         logCount === 0
       ) {
@@ -4961,6 +4963,8 @@ export function registerAppRoutes(
       replacePristineDefault:
         typeof req.body?.replacePristineDefault === 'boolean' ? req.body.replacePristineDefault : undefined,
     });
+    // A restored Andheri event with no sheet saved gets its default sheet back.
+    applyDefaultAndheriSheet(db);
     if (secrets.passIdSecret && result.restoredEvents > 0) {
       await reconcileSheetsAfterStartup(db, secrets.passIdSecret);
     }

@@ -918,9 +918,41 @@ export function getDefaultEventPayload(name = 'SSO Andheri Centre Inauguration')
   };
 }
 
+/** Google Sheet the Andheri event uses when no sheet has been chosen for it. */
+export const DEFAULT_ANDHERI_SHEET_ID = '10F7e5vSKGvNKgHgP1TmmSi_8dA_WrjwOx7j0dIPDgNY';
+export const DEFAULT_ANDHERI_SHEET_TAB = 'Sheet1';
+
+/**
+ * Connects the Andheri event (slug sso-andheri) to its default Google Sheet when it has no sheet,
+ * so the sheet stays connected after a restart, a new publish or a cloud restore.
+ * A sheet the organiser chose is never replaced, and other events are never touched.
+ * updated_at is left alone so a brand-new event still counts as untouched for cloud restore.
+ * DEFAULT_SHEET_ID / DEFAULT_SHEET_TAB environment values override the built-in ones.
+ */
+export function applyDefaultAndheriSheet(db: Database.Database): void {
+  const sheetId = (process.env['DEFAULT_SHEET_ID'] ?? DEFAULT_ANDHERI_SHEET_ID).trim();
+  const sheetTab = (process.env['DEFAULT_SHEET_TAB'] ?? DEFAULT_ANDHERI_SHEET_TAB).trim() || DEFAULT_ANDHERI_SHEET_TAB;
+  if (!sheetId) return;
+  db.prepare(
+    `UPDATE events
+     SET sheet_id = ?, sheet_tab = ?
+     WHERE slug = 'sso-andheri' AND (sheet_id IS NULL OR TRIM(sheet_id) = '')`,
+  ).run(sheetId, sheetTab);
+}
+
+/** True when the sheet id is the built-in default (so a brand-new, untouched event still counts as untouched). */
+export function isDefaultAndheriSheetId(sheetId: string | null | undefined): boolean {
+  const current = (sheetId ?? '').trim();
+  const def = (process.env['DEFAULT_SHEET_ID'] ?? DEFAULT_ANDHERI_SHEET_ID).trim();
+  return Boolean(current) && current === def;
+}
+
 export function ensureDefaultEvent(db: Database.Database): EventRow {
   const existing = db.prepare('SELECT * FROM events ORDER BY id ASC LIMIT 1').get() as EventRow | undefined;
-  if (existing) return existing;
+  if (existing) {
+    applyDefaultAndheriSheet(db);
+    return db.prepare('SELECT * FROM events WHERE id = ?').get(existing.id) as EventRow;
+  }
 
   const def = getDefaultEventPayload('SSO Andheri Centre Inauguration');
   const slug = makeUniqueEventSlug(db, 'sso-andheri');
@@ -973,6 +1005,7 @@ export function ensureDefaultEvent(db: Database.Database): EventRow {
       now,
     );
 
+  applyDefaultAndheriSheet(db);
   return db.prepare('SELECT * FROM events WHERE id = ?').get(Number(info.lastInsertRowid)) as EventRow;
 }
 
