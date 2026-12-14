@@ -385,6 +385,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [deleteTypedConfirm, setDeleteTypedConfirm] = useState('');
   const [deletingBusy, setDeletingBusy] = useState(false);
 
+  const [deleteAllOpen, setDeleteAllOpen] = useState(false);
+  const [deleteAllTypedConfirm, setDeleteAllTypedConfirm] = useState('');
+  const [deletingAllBusy, setDeletingAllBusy] = useState(false);
+  const [deleteAllError, setDeleteAllError] = useState('');
+
   const [deletingEvent, setDeletingEvent] = useState<EventItem | null>(null);
   const [deleteEventTypedConfirm, setDeleteEventTypedConfirm] = useState('');
   const [deletingEventBusy, setDeletingEventBusy] = useState(false);
@@ -1591,6 +1596,32 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
   };
 
+  const handleConfirmDeleteAllGuests = async () => {
+    if (!currentEvent || deleteAllTypedConfirm.trim().toUpperCase() !== 'DELETE') return;
+    setDeletingAllBusy(true);
+    setDeleteAllError('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not delete all guests.');
+      setDeleteAllOpen(false);
+      setDeleteAllTypedConfirm('');
+      setSelectedGuestIds(new Set());
+      setPage(1);
+      setBannerNotice(
+        `Deleted all ${Number(data.deletedCount ?? 0).toLocaleString()} person(s) from the list.`,
+      );
+      await loadGuests();
+      flushBackup();
+    } catch (err) {
+      setDeleteAllError(err instanceof Error ? err.message : 'Could not delete all guests.');
+    } finally {
+      setDeletingAllBusy(false);
+    }
+  };
+
   const silentSheetMirror = async () => {
     if (!currentEvent) return;
     const token = getCachedSheetsAccessToken();
@@ -2616,6 +2647,19 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   >
                     <Download className="w-3 h-3" />
                     <span>Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={counts.total === 0}
+                    onClick={() => {
+                      setDeleteAllTypedConfirm('');
+                      setDeleteAllError('');
+                      setDeleteAllOpen(true);
+                    }}
+                    className="px-3 py-1.5 rounded-full border border-[#ce0035]/40 bg-[#fdeef1] hover:bg-[#fbdbe1] text-[11px] font-label text-[#ce0035] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete all</span>
                   </button>
                 </div>
               </div>
@@ -5845,6 +5889,65 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 className="sso-crimson-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
               >
                 {deletingBusy ? 'Deleting...' : 'Delete guest'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE ALL GUESTS TYPED CONFIRMATION MODAL */}
+      {deleteAllOpen && currentEvent && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-full bg-[#fdeef1] text-[#ce0035] shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-2xl text-[#2e2145]">Delete all guests</h2>
+                <p className="text-xs text-[#656c78]">
+                  {currentEvent.name} · {counts.total.toLocaleString()} person(s)
+                </p>
+              </div>
+            </div>
+            <p className="text-sm text-[#4a3a68]">
+              This will permanently remove <span className="font-semibold text-[#ce0035]">all {counts.total.toLocaleString()}</span> people
+              from the guest list (across all pages and filters). Your event settings and message templates will stay intact.
+            </p>
+            {batches.some((b) => b.status === 'running') && (
+              <p className="text-xs text-[#d24a00] bg-[#fff2ea] p-3 rounded-xl">
+                A WhatsApp send batch is currently running for this event and will be stopped immediately.
+              </p>
+            )}
+            <p className="text-xs text-[#4a3a68]">
+              Type <span className="font-mono-num font-semibold text-[#ce0035]">DELETE</span> below to confirm:
+            </p>
+            <input
+              type="text"
+              value={deleteAllTypedConfirm}
+              onChange={(e) => setDeleteAllTypedConfirm(e.target.value)}
+              placeholder="Type DELETE"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+            />
+            {deleteAllError && (
+              <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2 rounded-xl">{deleteAllError}</p>
+            )}
+            <div className="flex justify-end gap-3">
+              <button
+                type="button"
+                disabled={deletingAllBusy}
+                onClick={() => setDeleteAllOpen(false)}
+                className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingAllBusy || deleteAllTypedConfirm.trim().toUpperCase() !== 'DELETE'}
+                onClick={() => void handleConfirmDeleteAllGuests()}
+                className="sso-crimson-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
+              >
+                {deletingAllBusy ? 'Deleting all...' : `Delete all ${counts.total.toLocaleString()}`}
               </button>
             </div>
           </div>

@@ -3426,4 +3426,67 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('deletes ALL guests from an event at once, stops running batches, records tombstones, and preserves event config', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-delete-all-secret', webhookToken: 'test-webhook' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      const oldUpdatedAt = '2026-12-01T00:00:00.000Z';
+      db.prepare('UPDATE events SET created_at = ?, updated_at = ? WHERE id = ?').run(oldUpdatedAt, oldUpdatedAt, evId);
+
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, created_at, updated_at)
+         VALUES
+         (?, 'Dr. First Wipe', '919820660001', '9820660001', 'SSO6601aaa', ?, ?),
+         (?, 'Dr. Second Wipe', '919820660002', '9820660002', 'SSO6602bbb', ?, ?),
+         (?, 'Dr. Third Wipe', '919820660003', '9820660003', 'SSO6603ccc', ?, ?)`,
+      ).run(evId, now, now, evId, now, now, evId, now, now);
+
+      db.prepare(
+        `INSERT INTO send_batches (event_id, kind, status, guest_ids_json, total_count, started_by, created_at, updated_at)
+         VALUES (?, 'invite', 'running', '[1,2,3]', 3, 'organiser@test.com', ?, ?)`,
+      ).run(evId, now, now);
+
+      const delAllRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests`, {
+        method: 'DELETE',
+      });
+      expect(delAllRes.status).toBe(200);
+      const delAllJson = (await delAllRes.json()) as {
+        ok: boolean;
+        deletedCount: number;
+        stoppedBatches: number;
+        counts: { total: number };
+      };
+      expect(delAllJson.ok).toBe(true);
+      expect(delAllJson.deletedCount).toBe(3);
+      expect(delAllJson.stoppedBatches).toBe(1);
+      expect(delAllJson.counts.total).toBe(0);
+
+      // Verify guests table empty, tombstones recorded, batch stopped, and event kept intact with bumped updated_at
+      const remaining = (db.prepare('SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ?').get(evId) as { cnt: number }).cnt;
+      expect(remaining).toBe(0);
+      const tombstones = (db.prepare('SELECT COUNT(*) AS cnt FROM deleted_guests WHERE event_id = ?').get(evId) as { cnt: number }).cnt;
+      expect(tombstones).toBe(3);
+      const batchStatus = (db.prepare('SELECT status FROM send_batches WHERE event_id = ?').get(evId) as { status: string }).status;
+      expect(batchStatus).toBe('stopped');
+      const evRow = db.prepare('SELECT created_at, updated_at FROM events WHERE id = ?').get(evId) as {
+        created_at: string;
+        updated_at: string;
+      };
+      expect(evRow.updated_at).not.toBe(evRow.created_at);
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

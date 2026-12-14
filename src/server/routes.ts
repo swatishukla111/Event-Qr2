@@ -2895,6 +2895,60 @@ export function registerAppRoutes(
     });
   });
 
+  app.delete('/api/organiser/events/:id/guests', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const ev = db.prepare('SELECT id, name FROM events WHERE id = ?').get(eventId) as
+      | { id: number; name: string }
+      | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const now = nowUtcIso();
+    let deletedCount = 0;
+    let stoppedBatches = 0;
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO deleted_guests (event_id, name_lower, phone_last10, pass_id, deleted_at)
+         SELECT event_id, LOWER(TRIM(name)), phone_last10, pass_id, ?
+         FROM guests
+         WHERE event_id = ?
+         ON CONFLICT(event_id, name_lower, phone_last10) DO UPDATE SET
+           pass_id = excluded.pass_id,
+           deleted_at = excluded.deleted_at`,
+      ).run(now, eventId);
+
+      const delInfo = db.prepare('DELETE FROM guests WHERE event_id = ?').run(eventId);
+      deletedCount = delInfo.changes;
+
+      const batchInfo = db
+        .prepare(
+          "UPDATE send_batches SET status = 'stopped', updated_at = ? WHERE event_id = ? AND status IN ('running', 'paused_cap')",
+        )
+        .run(now, eventId);
+      stoppedBatches = batchInfo.changes;
+
+      db.prepare('UPDATE events SET updated_at = ? WHERE id = ?').run(now, eventId);
+    })();
+
+    logActivity(
+      db,
+      eventId,
+      req.organiser!.email,
+      'all_guests_deleted',
+      `Deleted all ${deletedCount} guest(s) from "${ev.name}"${stoppedBatches > 0 ? ` and stopped ${stoppedBatches} active batch(es)` : ''}.`,
+    );
+
+    res.json({
+      ok: true,
+      deletedCount,
+      stoppedBatches,
+      counts: computeEventGuestCounts(eventId),
+    });
+  });
+
   app.delete('/api/organiser/events/:id/guests/:guestId', requireOrganiser, (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const guestId = Number(req.params.guestId);
