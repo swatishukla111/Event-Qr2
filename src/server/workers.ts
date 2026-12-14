@@ -606,10 +606,34 @@ export async function sendInviteToGuest(
   options?: PersonalisedInviteSendOptions,
 ): Promise<{ ok: boolean; error?: string; limitReached?: boolean }> {
   const now = nowUtcIso();
-  const templateName = (options?.templateNameOverride ?? event.template_invite).trim();
+  const hasTemplateOverride = options?.templateNameOverride !== undefined;
+  const templateName = hasTemplateOverride
+    ? String(options?.templateNameOverride ?? '').trim()
+    : event.template_invite.trim();
   const templateLanguage = (options?.templateLanguageOverride ?? event.template_language).trim() || 'en';
   const bodyVarsMode = options?.bodyVarsModeOverride ?? event.template_invite_body_vars ?? 'none';
   const headerMode = options?.headerMode ?? 'invite_image';
+
+  if (!templateName) {
+    const reason = 'Invite template name is empty.';
+    db.prepare(
+      `INSERT INTO message_logs
+       (event_id, guest_id, guest_name, phone, kind, template_name, provider_message_id, status, error_code, error_detail, raw_response, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'invite', '', '', 'failed', 'MISSING_TEMPLATE', ?, ?, ?, ?)`,
+    ).run(event.id, guest.id, guest.name, guest.phone, reason, reason, now, now);
+    db.prepare(
+      `UPDATE guests
+       SET invite_status = 'failed',
+           last_error = ?,
+           last_result = ?,
+           needs_sheet_sync = 1,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(reason, reason, now, guest.id);
+    scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'invite_failed');
+    notifyCloudDirty(db);
+    return { ok: false, error: reason };
+  }
 
   let headerUrl = buildEventInviteImageUrl(baseUrl, event);
   if (headerMode === 'no_image') {
@@ -787,7 +811,13 @@ export async function sendPersonalisedInviteForGuest(
   qrTriggered?: boolean;
   qrError?: string;
 }> {
-  const inviteRes = await sendInviteToGuest(db, event, guest, baseUrl, options);
+  const resolvedTemplateName = String(options.templateNameOverride ?? '').trim();
+  const safeOptions: PersonalisedInviteSendOptions = {
+    ...options,
+    templateNameOverride: resolvedTemplateName,
+    headerMode: options.headerMode ?? 'no_image',
+  };
+  const inviteRes = await sendInviteToGuest(db, event, guest, baseUrl, safeOptions);
   if (!inviteRes.ok) {
     return inviteRes;
   }

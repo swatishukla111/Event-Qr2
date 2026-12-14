@@ -356,8 +356,10 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [piLanguage, setPiLanguage] = useState('en');
   const [piBodyVarsMode, setPiBodyVarsMode] = useState<TemplateBodyVars>('guest_name');
   const [piPersonalNote, setPiPersonalNote] = useState('');
-  const [piHeaderMode, setPiHeaderMode] = useState<PersonalInviteHeaderMode>('invite_image');
+  const [piHeaderMode, setPiHeaderMode] = useState<PersonalInviteHeaderMode>('no_image');
   const [piCustomHeaderUrl, setPiCustomHeaderUrl] = useState('');
+  const [piConfirmRegularTemplate, setPiConfirmRegularTemplate] = useState(false);
+  const [piClearedCommonDefault, setPiClearedCommonDefault] = useState('');
   const [piUploadBusy, setPiUploadBusy] = useState(false);
   const [piUploadError, setPiUploadError] = useState('');
   const [piUploadedImageReady, setPiUploadedImageReady] = useState(false);
@@ -1417,7 +1419,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const openPersonalInviteModal = (preselectedGuests?: GuestItem[]) => {
     if (!currentEvent) return;
     const initial = preselectedGuests && preselectedGuests.length > 0 ? preselectedGuests : [];
-    const initialTpl = (currentEvent.templateInvitePersonal || '').trim();
+    const regularInvite = (currentEvent.templateInvite || '').trim();
+    const rawSavedPersonal = (currentEvent.templateInvitePersonal || '').trim();
+    const savedMatchedRegular =
+      Boolean(regularInvite) && rawSavedPersonal.toLowerCase() === regularInvite.toLowerCase();
+    const initialTpl = savedMatchedRegular ? '' : rawSavedPersonal;
     const matchedTpl = initialTpl
       ? tlTemplates.find((t) => t.name.toLowerCase() === initialTpl.toLowerCase())
       : undefined;
@@ -1431,17 +1437,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             : initialTpl
               ? (currentEvent.templateInvitePersonalBodyVars || 'guest_name')
               : 'guest_name';
-    const isSameAsRegularInvite =
-      Boolean(initialTpl) &&
-      initialTpl.toLowerCase() === (currentEvent.templateInvite || '').trim().toLowerCase();
     const initialHeaderMode: PersonalInviteHeaderMode =
       matchedTpl && (matchedTpl.headerFormat === 'NONE' || matchedTpl.headerFormat === 'TEXT')
         ? 'no_image'
         : currentEvent.hasUploadedPersonalInviteImage
           ? 'custom_upload'
-          : isSameAsRegularInvite
-            ? 'invite_image'
-            : 'no_image';
+          : 'no_image';
     setPiSelectedGuests(initial);
     setPiSearch('');
     setPiSearchResults(guests.slice(0, 25));
@@ -1451,6 +1452,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     setPiPersonalNote('');
     setPiHeaderMode(initialHeaderMode);
     setPiCustomHeaderUrl('');
+    setPiConfirmRegularTemplate(false);
+    setPiClearedCommonDefault(savedMatchedRegular ? rawSavedPersonal : '');
     setPiUploadBusy(false);
     setPiUploadError('');
     setPiUploadedImageReady(Boolean(currentEvent.hasUploadedPersonalInviteImage));
@@ -1636,6 +1639,19 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     if (!currentEvent) return;
     setPiTestFeedback(null);
     setPiError('');
+    const chosenTpl = piTemplateName.trim();
+    if (!chosenTpl) {
+      setPiTestFeedback({ ok: false, text: 'Choose or enter your personalised template name first.' });
+      return;
+    }
+    const regularInviteLower = (currentEvent.templateInvite || '').trim().toLowerCase();
+    if (regularInviteLower && chosenTpl.toLowerCase() === regularInviteLower && !piConfirmRegularTemplate) {
+      setPiTestFeedback({
+        ok: false,
+        text: `"${chosenTpl}" is your regular common invite template. Select your personalised template above or tick confirmation.`,
+      });
+      return;
+    }
     const phone = piTestPhone.trim() || testPhones.invite.trim();
     if (!phone) {
       setPiTestFeedback({ ok: false, text: 'Enter a 10-digit WhatsApp test number first.' });
@@ -1656,7 +1672,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           kind: 'invite_personal',
           phone,
           sampleName: piSelectedGuests[0]?.name || 'Dr. Ananya Deshmukh',
-          templateName: piTemplateName.trim(),
+          templateName: chosenTpl,
+          confirmRegularTemplate: piConfirmRegularTemplate,
           templateLanguage: piLanguage.trim() || 'en',
           bodyVarsMode: piBodyVarsMode,
           personalNote: piPersonalNote,
@@ -1684,6 +1701,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         body: JSON.stringify({
           guestIds: piSelectedGuests.map((g) => g.id),
           templateName: piTemplateName.trim(),
+          confirmRegularTemplate: piConfirmRegularTemplate,
           approvedTemplateNames: tlTemplates.map((t) => t.name),
           templateLanguage: piLanguage.trim() || 'en',
           bodyVarsMode: piBodyVarsMode,
@@ -3111,7 +3129,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       }
                       className="px-3 py-1 rounded-full bg-[#4e0e96] text-white font-label text-[11px] cursor-pointer"
                     >
-                      Send invite to selected
+                      Send regular invite to selected
                     </button>
                     <button
                       type="button"
@@ -3335,7 +3353,15 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                                 )}
                                 <button
                                   type="button"
-                                  title="Send invite"
+                                  title="Send personalised invite to this guest"
+                                  onClick={() => openPersonalInviteModal([g])}
+                                  className="px-2 py-1 rounded-full bg-[#f4efff] hover:bg-[#e7dcfb] text-[#6d28d9] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                >
+                                  Personal
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Send regular common invite"
                                   onClick={() => void handleSingleSend(g, 'invite')}
                                   className="p-1 rounded-lg hover:bg-[#f4efff] text-[#4e0e96] cursor-pointer"
                                 >
@@ -3648,7 +3674,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       <p className="text-xs text-[#4a3a68] truncate">
                         Regular: <span className="font-mono-num">{currentEvent.templateInvite || 'Not set'}</span> ({currentEvent.templateLanguage}) · {formatBodyVarsLabel(currentEvent.templateInviteBodyVars, 'none')}
                       </p>
-                      {currentEvent.templateInvitePersonal && (
+                      {currentEvent.templateInvitePersonal &&
+                        currentEvent.templateInvitePersonal.trim().toLowerCase() !==
+                          (currentEvent.templateInvite || '').trim().toLowerCase() && (
                         <div className="flex items-center justify-between gap-2 text-[11px] text-[#4a3a68]">
                           <p className="truncate">
                             Personalised: <span className="font-mono-num">{currentEvent.templateInvitePersonal}</span> ·{' '}
@@ -3784,7 +3812,13 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           onClick={() => openPersonalInviteModal()}
                           className="w-full px-3 py-2 rounded-full border border-[#4e0e96] bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] font-label text-xs cursor-pointer"
                         >
-                          Send personalised invite ({currentEvent.templateInvitePersonal || 'CSV / VIP'})
+                          Send personalised invite (
+                          {currentEvent.templateInvitePersonal &&
+                          currentEvent.templateInvitePersonal.trim().toLowerCase() !==
+                            (currentEvent.templateInvite || '').trim().toLowerCase()
+                            ? currentEvent.templateInvitePersonal
+                            : 'CSV / VIP'}
+                          )
                         </button>
                         {pendingInviteCount > 0 && (
                           <button
@@ -7820,94 +7854,126 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   </button>
                 </div>
 
-                {tlTemplates.length > 0 && (
-                  <div className="space-y-2">
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">
-                        Select approved Tubelight template
-                      </label>
-                      <select
-                        value={
-                          tlTemplates.some((t) => t.name === piTemplateName) ? piTemplateName : ''
-                        }
-                        onChange={(e) => {
-                          const tpl = tlTemplates.find((t) => t.name === e.target.value);
-                          if (!tpl) return;
-                          setPiTemplateName(tpl.name);
-                          setPiLanguage(tpl.language);
-                          if (tpl.bodyParamCount === 0) setPiBodyVarsMode('none');
-                          else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2)
-                            setPiBodyVarsMode('guest_name_and_note');
-                          else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
-                          if (tpl.headerFormat === 'NONE' || tpl.headerFormat === 'TEXT') {
-                            setPiHeaderMode('no_image');
-                          } else if (tpl.headerFormat === 'IMAGE') {
-                            const isRegular =
-                              tpl.name.toLowerCase() === (currentEvent?.templateInvite || '').trim().toLowerCase();
-                            if (piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage) {
-                              setPiHeaderMode('custom_upload');
-                            } else if (isRegular) {
-                              setPiHeaderMode('invite_image');
-                            } else if (piHeaderMode === 'invite_image') {
-                              setPiHeaderMode('no_image');
-                            }
-                          }
-                        }}
-                        className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
-                      >
-                        <option value="">-- Choose an approved Tubelight template --</option>
-                        {tlTemplates.map((tpl) => (
-                          <option key={`pi-opt-${tpl.name}:${tpl.language}`} value={tpl.name}>
-                            {tpl.name} ({tpl.language}
-                            {tpl.bodyParamCount != null ? ` · ${tpl.bodyParamCount} var` : ''})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-[#656c78]">Quick pick:</span>
-                      {tlTemplates.slice(0, 12).map((tpl) => (
-                        <button
-                          key={`pi-${tpl.name}:${tpl.language}`}
-                          type="button"
-                          onClick={() => {
-                            setPiTemplateName(tpl.name);
-                            setPiLanguage(tpl.language);
-                            if (tpl.bodyParamCount === 0) setPiBodyVarsMode('none');
-                            else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2) setPiBodyVarsMode('guest_name_and_note');
-                            else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
-                            if (tpl.headerFormat === 'NONE' || tpl.headerFormat === 'TEXT') {
-                              setPiHeaderMode('no_image');
-                            } else if (tpl.headerFormat === 'IMAGE') {
-                              const isRegular =
-                                tpl.name.toLowerCase() === (currentEvent?.templateInvite || '').trim().toLowerCase();
-                              if (piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage) {
-                                setPiHeaderMode('custom_upload');
-                              } else if (isRegular) {
-                                setPiHeaderMode('invite_image');
-                              } else if (piHeaderMode === 'invite_image') {
-                                setPiHeaderMode('no_image');
-                              }
-                            }
-                          }}
-                          className={`px-2.5 py-1 rounded-full text-[11px] font-mono-num border cursor-pointer ${
-                            piTemplateName === tpl.name
-                              ? 'bg-[#4e0e96] text-white border-[#4e0e96]'
-                              : 'bg-white text-[#4e0e96] border-[#e0e4ea] hover:bg-[#f4efff]'
-                          }`}
-                        >
-                          {tpl.name}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                {piClearedCommonDefault && !piTemplateName.trim() && (
+                  <p className="text-[11px] text-[#9c3600] bg-[#fff2ea] border border-[#d24a00]/30 px-3 py-2 rounded-xl">
+                    Your saved regular invite template (<span className="font-mono-num font-semibold">{piClearedCommonDefault}</span>) was cleared here so Personalised Invite does not send the common invite by default. Select your personalised Tubelight template below.
+                  </p>
                 )}
+
+                {tlTemplates.length > 0 && (() => {
+                  const regularLower = (currentEvent?.templateInvite || '').trim().toLowerCase();
+                  const stageLowers = new Set(
+                    [
+                      currentEvent?.templateInvite,
+                      currentEvent?.templatePass,
+                      currentEvent?.templateReminder,
+                      currentEvent?.templateReminder2,
+                      currentEvent?.templateReminder3,
+                      currentEvent?.templateCheckin,
+                      currentEvent?.templateThankyou,
+                    ]
+                      .map((s) => (s || '').trim().toLowerCase())
+                      .filter(Boolean),
+                  );
+                  const quickPickCandidates = tlTemplates.filter(
+                    (t) => t.name.trim().toLowerCase() !== regularLower,
+                  );
+                  const orderedTemplates = [
+                    ...tlTemplates.filter((t) => !stageLowers.has(t.name.trim().toLowerCase())),
+                    ...tlTemplates.filter(
+                      (t) =>
+                        stageLowers.has(t.name.trim().toLowerCase()) &&
+                        t.name.trim().toLowerCase() !== regularLower,
+                    ),
+                    ...tlTemplates.filter((t) => t.name.trim().toLowerCase() === regularLower),
+                  ];
+                  const applySelectedPersonalTpl = (tpl: (typeof tlTemplates)[number]) => {
+                    setPiTemplateName(tpl.name);
+                    setPiLanguage(tpl.language);
+                    setPiConfirmRegularTemplate(false);
+                    setPiClearedCommonDefault('');
+                    if (tpl.bodyParamCount === 0) setPiBodyVarsMode('none');
+                    else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2) setPiBodyVarsMode('guest_name_and_note');
+                    else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
+                    if (tpl.headerFormat === 'NONE' || tpl.headerFormat === 'TEXT') {
+                      setPiHeaderMode('no_image');
+                    } else if (tpl.headerFormat === 'IMAGE') {
+                      if (piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage) {
+                        setPiHeaderMode('custom_upload');
+                      } else if (piHeaderMode === 'invite_image') {
+                        setPiHeaderMode('no_image');
+                      }
+                    } else if (piHeaderMode === 'invite_image') {
+                      setPiHeaderMode('no_image');
+                    }
+                  };
+                  return (
+                    <div className="space-y-2">
+                      <div>
+                        <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">
+                          Select approved Tubelight template
+                        </label>
+                        <select
+                          value={
+                            tlTemplates.some((t) => t.name === piTemplateName) ? piTemplateName : ''
+                          }
+                          onChange={(e) => {
+                            const tpl = tlTemplates.find((t) => t.name === e.target.value);
+                            if (tpl) applySelectedPersonalTpl(tpl);
+                          }}
+                          className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
+                        >
+                          <option value="">-- Choose an approved personalised Tubelight template --</option>
+                          {orderedTemplates.map((tpl) => {
+                            const isReg = tpl.name.trim().toLowerCase() === regularLower;
+                            return (
+                              <option key={`pi-opt-${tpl.name}:${tpl.language}`} value={tpl.name}>
+                                {tpl.name} ({tpl.language}
+                                {tpl.bodyParamCount != null ? ` · ${tpl.bodyParamCount} var` : ''}
+                                {isReg ? ' · regular common invite' : ''})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                      {quickPickCandidates.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-[#656c78]">Quick pick:</span>
+                          {quickPickCandidates.slice(0, 12).map((tpl) => (
+                            <button
+                              key={`pi-${tpl.name}:${tpl.language}`}
+                              type="button"
+                              onClick={() => applySelectedPersonalTpl(tpl)}
+                              className={`px-2.5 py-1 rounded-full text-[11px] font-mono-num border cursor-pointer ${
+                                piTemplateName === tpl.name
+                                  ? 'bg-[#4e0e96] text-white border-[#4e0e96]'
+                                  : 'bg-white text-[#4e0e96] border-[#e0e4ea] hover:bg-[#f4efff]'
+                              }`}
+                            >
+                              {tpl.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {currentEvent?.templateInvite &&
                   piTemplateName.trim().toLowerCase() === currentEvent.templateInvite.trim().toLowerCase() && (
-                    <p className="text-[11px] text-[#9c3600] bg-[#fff2ea] border border-[#d24a00]/30 px-3 py-2 rounded-xl">
-                      Note: <span className="font-mono-num font-semibold">{piTemplateName}</span> is your regular Event Invite template. Select your personalised Tubelight template above if you want to send the other template.
-                    </p>
+                    <div className="text-[11px] text-[#ce0035] bg-[#fdeef1] border border-[#ce0035]/30 px-3 py-2.5 rounded-xl space-y-2">
+                      <p>
+                        Warning: <span className="font-mono-num font-semibold">{piTemplateName}</span> is your regular common Event Invite template. Select your personalised Tubelight template above so you do not send the common invite.
+                      </p>
+                      <label className="inline-flex items-center gap-2 font-medium text-[#2e2145] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={piConfirmRegularTemplate}
+                          onChange={(e) => setPiConfirmRegularTemplate(e.target.checked)}
+                        />
+                        <span>I intentionally want to send the regular common invite template here</span>
+                      </label>
+                    </div>
                   )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -7916,7 +7982,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     <input
                       type="text"
                       value={piTemplateName}
-                      onChange={(e) => setPiTemplateName(e.target.value)}
+                      onChange={(e) => {
+                        setPiTemplateName(e.target.value);
+                        setPiConfirmRegularTemplate(false);
+                        setPiClearedCommonDefault('');
+                      }}
                       placeholder="Choose from dropdown above or type template name"
                       className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
                     />
@@ -7961,9 +8031,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     >
                       <option value="no_image">Template&apos;s own Tubelight image / No image</option>
                       <option value="custom_upload">Upload personalised image (PNG / JPEG)</option>
-                      <option value="invite_image">Regular event invitation image</option>
                       <option value="guest_qr_pass">Guest&apos;s own scannable QR Pass PNG</option>
                       <option value="custom_url">Custom header image URL</option>
+                      <option value="invite_image">Regular common event invitation image</option>
                     </select>
                   </div>
                 </div>

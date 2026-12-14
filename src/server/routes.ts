@@ -303,10 +303,16 @@ function getSingleGuestDeliveryMeta(db: Database.Database, guestId: number): Gue
 function normalizePersonalHeaderMode(
   raw: unknown,
 ): 'invite_image' | 'custom_upload' | 'guest_qr_pass' | 'custom_url' | 'no_image' {
-  if (raw === 'custom_upload' || raw === 'guest_qr_pass' || raw === 'custom_url' || raw === 'no_image') {
+  if (
+    raw === 'invite_image' ||
+    raw === 'custom_upload' ||
+    raw === 'guest_qr_pass' ||
+    raw === 'custom_url' ||
+    raw === 'no_image'
+  ) {
     return raw;
   }
-  return 'invite_image';
+  return 'no_image';
 }
 
 function serializeEvent(ev: EventRow, db?: Database.Database) {
@@ -3793,9 +3799,20 @@ export function registerAppRoutes(
       : `${baseUrl}/api/public/events/${encodeURIComponent(ev.slug)}/invite-image.png`;
 
     if (kind === 'invite_personal') {
-      templateName = String(req.body?.templateName ?? ev.template_invite_personal ?? '').trim();
+      const regularInviteLower = (ev.template_invite || '').trim().toLowerCase();
+      const savedPersonal = (ev.template_invite_personal || '').trim();
+      const safeSavedPersonal =
+        savedPersonal && savedPersonal.toLowerCase() !== regularInviteLower ? savedPersonal : '';
+      templateName =
+        req.body?.templateName !== undefined ? String(req.body.templateName ?? '').trim() : safeSavedPersonal;
+      if (regularInviteLower && templateName.toLowerCase() === regularInviteLower && req.body?.confirmRegularTemplate === false) {
+        res.status(400).json({
+          error: `Template "${templateName}" is your regular common Event Invite template. Choose your personalised Tubelight template instead (or tick the confirmation box if you intentionally want to test the common template).`,
+        });
+        return;
+      }
       const personalFallbackVars =
-        templateName.toLowerCase() === (ev.template_invite || '').trim().toLowerCase()
+        templateName.toLowerCase() === regularInviteLower
           ? normalizeBodyVars(ev.template_invite_body_vars, 'none')
           : normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name');
       bodyVarsMode = normalizeBodyVars(req.body?.bodyVarsMode, personalFallbackVars);
@@ -4151,9 +4168,27 @@ export function registerAppRoutes(
       return;
     }
 
-    const templateName = String(req.body?.templateName ?? ev.template_invite_personal ?? '').trim();
+    const regularInviteLower = (ev.template_invite || '').trim().toLowerCase();
+    const savedPersonal = (ev.template_invite_personal || '').trim();
+    const safeSavedPersonal =
+      savedPersonal && savedPersonal.toLowerCase() !== regularInviteLower ? savedPersonal : '';
+    const templateName =
+      req.body?.templateName !== undefined ? String(req.body.templateName ?? '').trim() : safeSavedPersonal;
     if (!templateName) {
-      refusePersonalisedInvite(400, 'Personalised invite template name is empty.');
+      refusePersonalisedInvite(
+        400,
+        savedPersonal && savedPersonal.toLowerCase() === regularInviteLower && req.body?.templateName === undefined
+          ? `Personalised invite template is unset because the saved template (${savedPersonal}) matched your regular common invite. Choose your personalised Tubelight template first.`
+          : 'Personalised invite template name is empty. Choose your personalised Tubelight template first.',
+      );
+      return;
+    }
+
+    if (regularInviteLower && templateName.toLowerCase() === regularInviteLower && req.body?.confirmRegularTemplate === false) {
+      refusePersonalisedInvite(
+        400,
+        `Template "${templateName}" is your regular common Event Invite template. Select your personalised Tubelight template instead (or tick the confirmation box if you intentionally want to send the common invite here).`,
+      );
       return;
     }
 
@@ -4170,7 +4205,7 @@ export function registerAppRoutes(
 
     const templateLanguage = String(req.body?.templateLanguage ?? ev.template_language ?? 'en').trim() || 'en';
     const personalFallbackVars =
-      templateName.toLowerCase() === (ev.template_invite || '').trim().toLowerCase()
+      templateName.toLowerCase() === regularInviteLower
         ? normalizeBodyVars(ev.template_invite_body_vars, 'none')
         : normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name');
     const bodyVarsMode = normalizeBodyVars(req.body?.bodyVarsMode, personalFallbackVars);
@@ -4217,7 +4252,7 @@ export function registerAppRoutes(
       return;
     }
 
-    if (req.body?.saveAsEventDefault) {
+    if (req.body?.saveAsEventDefault && (!regularInviteLower || templateName.toLowerCase() !== regularInviteLower)) {
       db.prepare(
         `UPDATE events
          SET template_invite_personal = ?,

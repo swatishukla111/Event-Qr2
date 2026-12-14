@@ -4005,5 +4005,139 @@ describe('Production hardening: allowlist RBAC, cloud restart restore, multi-liv
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('never defaults personalised invite or test send to the common invite template or common invite header image', async () => {
+    const db = createDatabase(':memory:');
+    const originalFetch = globalThis.fetch;
+    try {
+      const evId = seedTestEvent(db, 'live');
+      saveTubelightCredentials(db, 'testuser', 'testpass');
+      const now = new Date().toISOString();
+      // Even if template_invite_personal was previously saved equal to template_invite, personalised invite must NOT default to it
+      db.prepare(
+        `UPDATE events
+         SET template_invite = 'sso_andheri_invite_ver4',
+             template_invite_personal = 'sso_andheri_invite_ver4',
+             practice_mode = 0
+         WHERE id = ?`,
+      ).run(evId);
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, created_at, updated_at)
+         VALUES (?, 'Dr. VIP Default Check', '919820778899', '9820778899', 'SSO8899abc', ?, ?)`,
+      ).run(evId, now, now);
+      const guestId = (db.prepare('SELECT id FROM guests WHERE pass_id = ?').get('SSO8899abc') as { id: number }).id;
+
+      const sentPayloads: Array<{ template_name: string; header_params: string[] }> = [];
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/api/authentication/login')) {
+          return new Response(JSON.stringify({ accessToken: 'tok-pers-check' }), { status: 200 });
+        }
+        if (u.includes('/retreive/template')) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  name: 'sso_andheri_invite_ver4',
+                  language: 'en',
+                  status: 'APPROVED',
+                  components: [{ type: 'HEADER', format: 'IMAGE' }, { type: 'BODY', text: 'Common invite' }],
+                },
+                {
+                  name: 'sso_vip_personal_invite',
+                  language: 'en',
+                  status: 'APPROVED',
+                  components: [{ type: 'HEADER', format: 'IMAGE' }, { type: 'BODY', text: 'Dear {{1}}, VIP invite' }],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/whatsapp/api/v1/bulk/send')) {
+          if (init?.body) {
+            const parsed = JSON.parse(String(init.body)) as { message?: { template_name: string; header_params: string[] } };
+            if (parsed.message) {
+              sentPayloads.push(parsed.message);
+            }
+          }
+          return new Response(JSON.stringify({ status: 'success', request_id: `wamid_${sentPayloads.length}` }), { status: 200 });
+        }
+        return originalFetch(url, init);
+      }) as typeof fetch;
+
+      const app = express();
+      app.use(express.json());
+      registerAppRoutes(app, db, { passIdSecret: 'test-pers-default', webhookToken: 'test-wh' });
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const port = (server.address() as { port: number }).port;
+      const apiBase = `http://127.0.0.1:${port}`;
+
+      try {
+        // 1. Omitting templateName when template_invite_personal matches template_invite refuses instead of sending common invite
+        const omittedRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ guestIds: [guestId] }),
+        });
+        expect(omittedRes.status).toBe(400);
+        expect(sentPayloads).toHaveLength(0);
+
+        // 2. Sending templateName matching common invite with confirmRegularTemplate: false refuses & logs refusal
+        const sameAsRegularRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            guestIds: [guestId],
+            templateName: 'sso_andheri_invite_ver4',
+            confirmRegularTemplate: false,
+          }),
+        });
+        expect(sameAsRegularRes.status).toBe(400);
+        expect(sentPayloads).toHaveLength(0);
+        const refusedLog = db
+          .prepare("SELECT details FROM activity_logs WHERE event_id = ? AND action = 'personalised_invite_refused' ORDER BY id DESC LIMIT 1")
+          .get(evId) as { details: string } | undefined;
+        expect(refusedLog?.details).toContain('regular common Event Invite');
+
+        // 3. Test-template for invite_personal with confirmRegularTemplate: false also refuses common invite
+        const testCommonRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/test-template`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            kind: 'invite_personal',
+            phone: '9820778899',
+            templateName: 'sso_andheri_invite_ver4',
+            confirmRegularTemplate: false,
+          }),
+        });
+        expect(testCommonRes.status).toBe(400);
+        expect(sentPayloads).toHaveLength(0);
+
+        // 4. Sending distinct personalised template without headerMode defaults to no_image (never common invite-image.png)
+        const distinctRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            guestIds: [guestId],
+            templateName: 'sso_vip_personal_invite',
+            confirmRegularTemplate: false,
+            saveAsEventDefault: true,
+          }),
+        });
+        expect(distinctRes.status).toBe(200);
+        expect(sentPayloads).toHaveLength(1);
+        expect(sentPayloads[0].template_name).toBe('sso_vip_personal_invite');
+        expect(sentPayloads[0].header_params).toEqual([]);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      db.close();
+    }
+  });
 });
+
 
