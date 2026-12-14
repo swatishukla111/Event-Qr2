@@ -2331,9 +2331,178 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('uploads Name+Contact CSV for personalised invite, auto-triggers QR on send, syncs to GSheet, and includes in reminders/checkin/thankyou', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-personal-csv-secret', webhookToken: 'test-webhook' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      db.prepare(
+        "UPDATE events SET practice_mode = 1, template_checkin = 'sso_checkin_welcome', template_thankyou = 'sso_thankyou' WHERE id = ?",
+      ).run(evId);
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+
+      // Seed one existing invited guest alongside the upcoming CSV upload
+      const existingGuestId = Number(
+        db
+          .prepare(
+            `INSERT INTO guests
+             (event_id, name, phone, phone_last10, pass_id, pass_attempt, invite_status, invite_at, needs_sheet_sync, created_at, updated_at)
+             VALUES (?, 'Existing Guest', '919800001111', '9800001111', 'SSO9001exi', 0, 'practice', '2026-10-01T10:00:00Z', 1, '2026-10-01T10:00:00Z', '2026-10-01T10:00:00Z')`,
+          )
+          .run(evId).lastInsertRowid,
+      );
+
+      // 1. Upload Name + Contact CSV via multipart form
+      const csvContent = [
+        'Name,Contact,Note',
+        'VIP Meera Kapoor,9822223333,Chief Guest',
+        'Dr. Vivek Joshi,9822224444,Speaker',
+        'Existing Guest,9800001111,Matched',
+      ].join('\n');
+
+      const form = new FormData();
+      form.append('file', new Blob([csvContent], { type: 'text/csv' }), 'vip-list.csv');
+
+      const importRes = await fetch(`${apiBase}/api/organiser/events/${evId}/personalised-invite/import-csv`, {
+        method: 'POST',
+        body: form,
+      });
+      expect(importRes.status).toBe(200);
+      const importJson = (await importRes.json()) as {
+        ok: boolean;
+        addedCount: number;
+        matchedExistingCount: number;
+        guests: Array<{ id: number; name: string; phone: string; passId: string }>;
+      };
+      expect(importJson.ok).toBe(true);
+      expect(importJson.addedCount).toBe(2);
+      expect(importJson.matchedExistingCount).toBe(1);
+      expect(importJson.guests).toHaveLength(3);
+
+      const meera = importJson.guests.find((g) => g.name === 'VIP Meera Kapoor')!;
+      const vivek = importJson.guests.find((g) => g.name === 'Dr. Vivek Joshi')!;
+      expect(meera.passId).toBeTruthy();
+      expect(vivek.passId).toBeTruthy();
+
+      // 2. Send personalised invite with autoTriggerQr: true to only the two newly uploaded VIPs
+      const sendRes = await fetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [meera.id, vivek.id],
+          templateName: 'sso_vip_special',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name',
+          headerMode: 'invite_image',
+          autoTriggerQr: true,
+        }),
+      });
+      expect(sendRes.status).toBe(200);
+      const sendJson = (await sendRes.json()) as {
+        ok: boolean;
+        sentCount: number;
+        qrSentCount: number;
+        failedCount: number;
+      };
+      expect(sendJson.ok).toBe(true);
+      expect(sendJson.sentCount).toBe(2);
+      expect(sendJson.qrSentCount).toBe(2);
+      expect(sendJson.failedCount).toBe(0);
+
+      // Verify DB: invite_status & pass_status updated, sheet_excluded=0, needs_sheet_sync=1
+      const meeraRow = db
+        .prepare('SELECT invite_status, pass_status, sheet_excluded, needs_sheet_sync FROM guests WHERE id = ?')
+        .get(meera.id) as {
+        invite_status: string;
+        pass_status: string;
+        sheet_excluded: number;
+        needs_sheet_sync: number;
+      };
+      expect(meeraRow.invite_status).toBe('practice');
+      expect(meeraRow.pass_status).toBe('practice');
+      expect(meeraRow.sheet_excluded).toBe(0);
+      expect(meeraRow.needs_sheet_sync).toBe(1);
+
+      // Verify both personalised invite & auto-triggered QR pass appear in message_logs
+      const passLogs = db
+        .prepare("SELECT guest_id, kind, template_name FROM message_logs WHERE event_id = ? AND guest_id IN (?, ?)")
+        .all(evId, meera.id, vivek.id) as Array<{ guest_id: number; kind: string; template_name: string }>;
+      expect(passLogs.filter((l) => l.kind === 'invite' && l.template_name === 'sso_vip_special')).toHaveLength(2);
+      expect(passLogs.filter((l) => l.kind === 'pass' && l.template_name === ev.template_pass)).toHaveLength(2);
+
+      // 3. Verify Google Sheet bridge sync exports VIP Meera Kapoor & Dr. Vivek Joshi into the same sheet
+      const bridgeRes = processBridgeSync(db, ev, 'test-personal-csv-secret', {
+        fullSnapshot: true,
+        dirtyOnly: false,
+        rows: [],
+      });
+      const updatedNames = bridgeRes.updates.map((u) => u.name);
+      expect(updatedNames).toContain('VIP Meera Kapoor');
+      expect(updatedNames).toContain('Dr. Vivek Joshi');
+      expect(updatedNames).toContain('Existing Guest');
+      const meeraBridge = bridgeRes.updates.find((u) => u.name === 'VIP Meera Kapoor')!;
+      expect(meeraBridge.inviteRsvp).toBe('practice');
+      expect(meeraBridge.qrSent).toContain('Practice');
+
+      // 4. Verify Reminder 1 batch ("all_invited") includes both new CSV guests AND Existing Guest
+      const remBatchRes = await fetch(`${apiBase}/api/organiser/events/${evId}/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'reminder_1', scope: 'pending', audience: 'all_invited' }),
+      });
+      expect(remBatchRes.status).toBe(201);
+      const remBatchJson = (await remBatchRes.json()) as { totalCount: number; batchId: number };
+      expect(remBatchJson.totalCount).toBe(3);
+
+      const batchRow = db
+        .prepare('SELECT guest_ids_json FROM send_batches WHERE id = ?')
+        .get(remBatchJson.batchId) as { guest_ids_json: string };
+      const remIds = JSON.parse(batchRow.guest_ids_json) as number[];
+      expect(remIds).toContain(existingGuestId);
+      expect(remIds).toContain(meera.id);
+      expect(remIds).toContain(vivek.id);
+
+      // Stop batch cleanly so thankyou batch can be created, then verify check-in + thankyou batch
+      db.prepare("UPDATE send_batches SET status = 'completed' WHERE id = ?").run(remBatchJson.batchId);
+
+      // 5. Verify door scanner checks in VIP Meera Kapoor using her Pass ID
+      const scanLogin = await fetch(`${apiBase}/api/scan/${ev.slug}/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: ev.staff_pin, staffName: 'VIP Gate' }),
+      });
+      const { token } = (await scanLogin.json()) as { token: string };
+      const checkinRes = await fetch(`${apiBase}/api/scan/${ev.slug}/checkin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ passId: meera.passId }),
+      });
+      expect(checkinRes.status).toBe(200);
+      const checkinJson = (await checkinRes.json()) as { outcome: string; name: string };
+      expect(checkinJson.outcome).toBe('welcome');
+      expect(checkinJson.name).toBe('VIP Meera Kapoor');
+
+      // 6. Verify Thank-you batch ("checked_in") picks up VIP Meera Kapoor
+      const tyBatchRes = await fetch(`${apiBase}/api/organiser/events/${evId}/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'thankyou', scope: 'pending', audience: 'checked_in' }),
+      });
+      expect(tyBatchRes.status).toBe(201);
+      const tyBatchJson = (await tyBatchRes.json()) as { totalCount: number; batchId: number };
+      expect(tyBatchJson.totalCount).toBe(1);
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
-
-
-
-
-

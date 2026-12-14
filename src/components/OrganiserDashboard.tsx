@@ -289,6 +289,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [piHeaderMode, setPiHeaderMode] = useState<'invite_image' | 'guest_qr_pass' | 'custom_url'>('invite_image');
   const [piCustomHeaderUrl, setPiCustomHeaderUrl] = useState('');
   const [piSaveDefault, setPiSaveDefault] = useState(false);
+  const [piAutoTriggerQr, setPiAutoTriggerQr] = useState(true);
+  const [piCsvBusy, setPiCsvBusy] = useState(false);
+  const [piCsvSummary, setPiCsvSummary] = useState<{
+    loadedCount: number;
+    addedCount: number;
+    matchedExistingCount: number;
+    invalidCount: number;
+  } | null>(null);
   const [piTestPhone, setPiTestPhone] = useState('');
   const [piTestFeedback, setPiTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [piBusy, setPiBusy] = useState(false);
@@ -298,6 +306,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     totalCount: number;
     sentCount?: number;
     failedCount?: number;
+    qrSentCount?: number;
+    qrFailedCount?: number;
     errors?: string[];
   } | null>(null);
   const [piAddName, setPiAddName] = useState('');
@@ -1080,6 +1090,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     setPiHeaderMode('invite_image');
     setPiCustomHeaderUrl('');
     setPiSaveDefault(false);
+    setPiAutoTriggerQr(Boolean(currentEvent.templatePass?.trim()));
+    setPiCsvBusy(false);
+    setPiCsvSummary(null);
     setPiTestFeedback(null);
     setPiError('');
     setPiResult(null);
@@ -1149,6 +1162,45 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
   };
 
+  const handlePersonalInviteCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !currentEvent) return;
+    setPiCsvBusy(true);
+    setPiError('');
+    setPiCsvSummary(null);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/personalised-invite/import-csv`, {
+        method: 'POST',
+        body: form,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not read CSV/Excel file.');
+      const importedGuests = Array.isArray(data.guests) ? (data.guests as GuestItem[]) : [];
+      setPiSelectedGuests((prev) => {
+        const byId = new Map<number, GuestItem>();
+        prev.forEach((g) => byId.set(g.id, g));
+        importedGuests.forEach((g) => byId.set(g.id, g));
+        return Array.from(byId.values());
+      });
+      setPiCsvSummary({
+        loadedCount: importedGuests.length,
+        addedCount: Number(data.addedCount ?? 0),
+        matchedExistingCount: Number(data.matchedExistingCount ?? 0),
+        invalidCount: Array.isArray(data.invalidRows) ? data.invalidRows.length : 0,
+      });
+      await loadGuests();
+      flushBackup();
+      void silentSheetMirror();
+    } catch (err) {
+      setPiError(err instanceof Error ? err.message : 'Unable to import CSV.');
+    } finally {
+      setPiCsvBusy(false);
+    }
+  };
+
   const handlePersonalInviteTestSend = async () => {
     if (!currentEvent) return;
     setPiTestFeedback(null);
@@ -1205,6 +1257,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           personalNote: piPersonalNote,
           headerMode: piHeaderMode,
           customHeaderImageUrl: piCustomHeaderUrl.trim(),
+          autoTriggerQr: piHeaderMode !== 'guest_qr_pass' && piAutoTriggerQr,
           saveAsEventDefault: piSaveDefault,
         }),
       });
@@ -1215,6 +1268,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         totalCount: Number(data.totalCount ?? piSelectedGuests.length),
         sentCount: data.sentCount,
         failedCount: data.failedCount,
+        qrSentCount: data.qrSentCount,
+        qrFailedCount: data.qrFailedCount,
         errors: Array.isArray(data.errors)
           ? data.errors.map((item: unknown) =>
               typeof item === 'string'
@@ -1229,10 +1284,18 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       await loadGuests();
       flushBackup();
       void silentSheetMirror();
+      const qrNotice =
+        data.mode === 'batch'
+          ? data.autoTriggerQr
+            ? ' with auto-QR'
+            : ''
+          : Number(data.qrSentCount ?? 0) > 0
+            ? `, ${data.qrSentCount} QR pass(es) auto-triggered`
+            : '';
       setBannerNotice(
         data.mode === 'batch'
-          ? `Queued personalised invite batch (${piTemplateName.trim()}) for ${data.totalCount} guest(s).`
-          : `Personalised invite (${piTemplateName.trim()}): ${data.sentCount} sent${data.failedCount ? `, ${data.failedCount} failed` : ''}. Pass IDs kept ready for door scanner.`,
+          ? `Queued personalised invite batch (${piTemplateName.trim()}${qrNotice}) for ${data.totalCount} guest(s).`
+          : `Personalised invite (${piTemplateName.trim()}): ${data.sentCount} sent${qrNotice}${data.failedCount ? `, ${data.failedCount} failed` : ''}. Saved to Google Sheet & ready for door scanner.`,
       );
     } catch (err) {
       setPiError(err instanceof Error ? err.message : 'Personalised invite failed.');
@@ -6277,10 +6340,10 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             <form onSubmit={handleSendPersonalisedInviteSubmit} className="p-6 overflow-y-auto space-y-5">
               <div className="p-3.5 rounded-xl bg-[#f4efff] border border-[#cdb4f4] text-xs text-[#2e2145] space-y-1">
                 <p>
-                  Send an approved personalised WhatsApp invite template to a few selected guests—even if they already received a regular invite earlier.
+                  Upload a Name &amp; Contact CSV (or pick/add guests below), choose your personalised WhatsApp template, and click Send.
                 </p>
                 <p className="text-[#4a3a68]">
-                  Every recipient keeps their event <span className="font-semibold">Pass ID</span> and checks in using the exact same door QR scanner.
+                  New contacts save automatically into the <span className="font-semibold">same connected Google Sheet</span> with their own <span className="font-semibold">Pass ID</span>, QR Pass can auto-trigger right on Send (or on Yes), and Reminders, Check-in &amp; Thank-you include them with everyone else.
                 </p>
               </div>
 
@@ -6288,18 +6351,49 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-semibold text-[#2e2145]">
-                    1. Select recipients ({piSelectedGuests.length} selected)
+                    1. Upload CSV or select recipients ({piSelectedGuests.length} selected)
                   </label>
                   {piSelectedGuests.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => setPiSelectedGuests([])}
+                      onClick={() => {
+                        setPiSelectedGuests([]);
+                        setPiCsvSummary(null);
+                      }}
                       className="text-[11px] font-label text-[#ce0035] hover:underline cursor-pointer"
                     >
                       Clear recipients
                     </button>
                   )}
                 </div>
+
+                {/* Upload Name & Contact CSV / Excel */}
+                <div className="p-3.5 rounded-xl bg-[#f8f5ff] border border-dashed border-[#4e0e96]/50 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-semibold text-[#2e2145]">Upload Name &amp; Contact CSV / Excel</p>
+                    <p className="text-[11px] text-[#656c78]">
+                      Columns: <span className="font-mono-num text-[#2e2145]">Name, Contact</span> (or Phone/Mobile, plus optional Note). Added to your Google Sheet automatically.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full bg-[#4e0e96] text-white text-xs font-label cursor-pointer hover:opacity-95 shrink-0">
+                    <span>{piCsvBusy ? 'Uploading...' : 'Choose CSV / Excel'}</span>
+                    <input
+                      type="file"
+                      accept=".csv,.xlsx,.xls,text/csv"
+                      disabled={piCsvBusy}
+                      onChange={(e) => void handlePersonalInviteCsvUpload(e)}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {piCsvSummary && (
+                  <div className="px-3 py-2 rounded-xl bg-[#edf9ee] border border-[#297a31]/30 text-xs text-[#297a31]">
+                    Loaded {piCsvSummary.loadedCount} guest(s) from CSV ({piCsvSummary.addedCount} added &amp; queued for Google Sheet
+                    {piCsvSummary.matchedExistingCount > 0 ? `, ${piCsvSummary.matchedExistingCount} matched from existing list` : ''}
+                    {piCsvSummary.invalidCount > 0 ? `, ${piCsvSummary.invalidCount} skipped due to missing/invalid contact` : ''}).
+                  </div>
+                )}
 
                 {piSelectedGuests.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea]">
@@ -6412,12 +6506,26 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
 
               {/* 2. Personalised Template Settings */}
               <div className="space-y-3 pt-2 border-t border-[#e0e4ea]">
-                <label className="block text-xs font-semibold text-[#2e2145]">2. Personalised WhatsApp template</label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-[#2e2145]">2. Personalised WhatsApp template &amp; QR trigger</label>
+                  <button
+                    type="button"
+                    disabled={tlTemplatesLoading}
+                    onClick={() => void handleLoadTubelightTemplates()}
+                    className="text-[11px] font-label text-[#4e0e96] hover:underline cursor-pointer disabled:opacity-45"
+                  >
+                    {tlTemplatesLoading
+                      ? 'Loading templates...'
+                      : tlTemplates.length > 0
+                        ? 'Refresh Tubelight templates'
+                        : 'Load approved Tubelight templates'}
+                  </button>
+                </div>
 
                 {tlTemplates.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[11px] text-[#656c78]">Quick pick:</span>
-                    {tlTemplates.slice(0, 8).map((tpl) => (
+                    {tlTemplates.slice(0, 12).map((tpl) => (
                       <button
                         key={`pi-${tpl.name}:${tpl.language}`}
                         type="button"
@@ -6519,6 +6627,33 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   </div>
                 )}
 
+                <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-1.5">
+                  {piHeaderMode === 'guest_qr_pass' ? (
+                    <p className="text-xs text-[#297a31] font-medium">
+                      Each guest&apos;s scannable QR Pass PNG will be sent directly as the header of this invite.
+                    </p>
+                  ) : (
+                    <>
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-[#2e2145] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={piAutoTriggerQr}
+                          disabled={!currentEvent?.templatePass?.trim()}
+                          onChange={(e) => setPiAutoTriggerQr(e.target.checked)}
+                        />
+                        <span>Auto-trigger QR Pass right after clicking Send</span>
+                      </label>
+                      <p className="text-[11px] text-[#656c78]">
+                        {!currentEvent?.templatePass?.trim()
+                          ? 'Set your QR Pass template in Settings first to auto-trigger QR Passes immediately.'
+                          : piAutoTriggerQr
+                            ? `Sends your personalised template first, then immediately auto-sends their scannable QR Pass (${currentEvent.templatePass}).`
+                            : 'Sends only the personalised template; QR Pass will auto-trigger when the guest replies Yes on WhatsApp.'}
+                      </p>
+                    </>
+                  )}
+                </div>
+
                 <label className="inline-flex items-center gap-2 text-xs text-[#2e2145] cursor-pointer">
                   <input
                     type="checkbox"
@@ -6558,12 +6693,13 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 <div className="p-3.5 rounded-xl bg-[#edf9ee] border border-[#297a31]/30 text-xs text-[#2e2145] space-y-1">
                   {piResult.mode === 'batch' ? (
                     <p className="font-semibold text-[#297a31]">
-                      Queued background personalised invite batch for {piResult.totalCount} guest(s).
+                      Queued background personalised invite batch for {piResult.totalCount} guest(s). They are saved to your Google Sheet and included in Reminders, Check-in &amp; Thank-you.
                     </p>
                   ) : (
                     <p className="font-semibold text-[#297a31]">
                       Sent {piResult.sentCount ?? 0} of {piResult.totalCount} personalised invite(s)
-                      {piResult.failedCount ? ` (${piResult.failedCount} failed)` : ''}. All Pass IDs are ready for door scanning.
+                      {Number(piResult.qrSentCount ?? 0) > 0 ? ` and auto-triggered ${piResult.qrSentCount} QR Pass(es)` : ''}
+                      {piResult.failedCount ? ` (${piResult.failedCount} failed)` : ''}. Saved to Google Sheet, ready for door QR scanning, and included in Reminders / Check-in / Thank-you.
                     </p>
                   )}
                   {piResult.errors && piResult.errors.length > 0 && (

@@ -77,6 +77,7 @@ import {
   sendCheckinMessageToGuest,
   sendInviteToGuest,
   sendPassToGuest,
+  sendPersonalisedInviteForGuest,
   sendReminderToGuest,
   sendThankyouToGuest,
 } from './workers.ts';
@@ -1837,6 +1838,146 @@ export function registerAppRoutes(
     res.status(201).json({ guest: serializeGuest(created) });
   });
 
+  async function extractRawGuestPairsFromRequest(req: Request): Promise<{
+    rawPairs: Array<{ rawName: string; rawPhone: string; remarks: string; rowNum: number }>;
+    error?: string;
+  }> {
+    const rawPairs: Array<{ rawName: string; rawPhone: string; remarks: string; rowNum: number }> = [];
+    const isPhoneHeader = (h: string) =>
+      h.includes('phone') ||
+      h.includes('mobile') ||
+      h.includes('whatsapp') ||
+      h.includes('contact') ||
+      h.includes('number');
+
+    if (req.file?.buffer) {
+      const ext = (req.file.originalname.split('.').pop() || '').toLowerCase();
+      if (ext === 'xlsx' || ext === 'xls') {
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
+        const sheet = workbook.worksheets[0];
+        if (!sheet) {
+          return { rawPairs, error: 'The uploaded Excel file has no worksheets.' };
+        }
+        const rows: string[][] = [];
+        sheet.eachRow((row) => {
+          const vals = (row.values as unknown[]).slice(1).map((v) => {
+            if (v && typeof v === 'object' && 'text' in (v as Record<string, unknown>)) {
+              return String((v as Record<string, unknown>).text ?? '');
+            }
+            return String(v ?? '');
+          });
+          rows.push(vals);
+        });
+        if (rows.length > 0) {
+          const header = rows[0].map((h) => h.trim().toLowerCase());
+          let nameIdx = header.findIndex((h) => h.includes('name'));
+          let phoneIdx = header.findIndex(isPhoneHeader);
+          const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
+          let startRow = 1;
+          if (nameIdx === -1 || phoneIdx === -1) {
+            nameIdx = 0;
+            phoneIdx = 1;
+            startRow = 0;
+          }
+          for (let i = startRow; i < rows.length; i++) {
+            const r = rows[i];
+            if (!r || r.every((c) => !c.trim())) continue;
+            rawPairs.push({
+              rawName: r[nameIdx] ?? '',
+              rawPhone: r[phoneIdx] ?? '',
+              remarks: remarksIdx !== -1 ? r[remarksIdx] ?? '' : '',
+              rowNum: i + 1,
+            });
+          }
+        }
+      } else {
+        const text = req.file.buffer.toString('utf8');
+        const parsed = Papa.parse<string[]>(text, { skipEmptyLines: true });
+        const rows = parsed.data;
+        if (rows.length > 0) {
+          const header = rows[0].map((h) => String(h ?? '').trim().toLowerCase());
+          let nameIdx = header.findIndex((h) => h.includes('name'));
+          let phoneIdx = header.findIndex(isPhoneHeader);
+          const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
+          let startRow = 1;
+          if (nameIdx === -1 || phoneIdx === -1) {
+            nameIdx = 0;
+            phoneIdx = 1;
+            startRow = 0;
+          }
+          for (let i = startRow; i < rows.length; i++) {
+            const r = rows[i];
+            if (!r || r.every((c) => !String(c ?? '').trim())) continue;
+            rawPairs.push({
+              rawName: String(r[nameIdx] ?? ''),
+              rawPhone: String(r[phoneIdx] ?? ''),
+              remarks: remarksIdx !== -1 ? String(r[remarksIdx] ?? '') : '',
+              rowNum: i + 1,
+            });
+          }
+        }
+      }
+      return { rawPairs };
+    }
+
+    const csvText = String(req.body?.csvText ?? '').trim();
+    if (csvText) {
+      const parsed = Papa.parse<string[]>(csvText, { skipEmptyLines: true });
+      const rows = parsed.data;
+      if (rows.length > 0) {
+        const header = rows[0].map((h) => String(h ?? '').trim().toLowerCase());
+        let nameIdx = header.findIndex((h) => h.includes('name'));
+        let phoneIdx = header.findIndex(isPhoneHeader);
+        const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
+        let startRow = 1;
+        if (nameIdx === -1 || phoneIdx === -1) {
+          nameIdx = 0;
+          phoneIdx = 1;
+          startRow = 0;
+        }
+        for (let i = startRow; i < rows.length; i++) {
+          const r = rows[i];
+          if (!r || r.every((c) => !String(c ?? '').trim())) continue;
+          rawPairs.push({
+            rawName: String(r[nameIdx] ?? ''),
+            rawPhone: String(r[phoneIdx] ?? ''),
+            remarks: remarksIdx !== -1 ? String(r[remarksIdx] ?? '') : '',
+            rowNum: i + 1,
+          });
+        }
+      }
+      return { rawPairs };
+    }
+
+    const pastedText = String(req.body?.text ?? '');
+    const lines = pastedText.split(/\r?\n/);
+    lines.forEach((line, idx) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parts = trimmed.split('\t');
+      if (parts.length < 2) {
+        parts = trimmed.split(',');
+      }
+      if (parts.length >= 2) {
+        rawPairs.push({
+          rawName: parts[0] ?? '',
+          rawPhone: parts[1] ?? '',
+          remarks: parts.slice(2).join(', '),
+          rowNum: idx + 1,
+        });
+      } else {
+        const match = trimmed.match(/^(.*?)[\s,;:-]+(\+?\d[\d\s\-()]{6,})$/);
+        if (match) {
+          rawPairs.push({ rawName: match[1], rawPhone: match[2], remarks: '', rowNum: idx + 1 });
+        } else {
+          rawPairs.push({ rawName: trimmed, rawPhone: '', remarks: '', rowNum: idx + 1 });
+        }
+      }
+    });
+    return { rawPairs };
+  }
+
   // Preview bulk import (pasted text, CSV, or Excel)
   app.post(
     '/api/organiser/events/:id/guests/preview-import',
@@ -1850,106 +1991,12 @@ export function registerAppRoutes(
         return;
       }
 
-      const rawPairs: Array<{ rawName: string; rawPhone: string; remarks: string; rowNum: number }> = [];
-
-      if (req.file?.buffer) {
-        const ext = (req.file.originalname.split('.').pop() || '').toLowerCase();
-        if (ext === 'xlsx' || ext === 'xls') {
-          const workbook = new ExcelJS.Workbook();
-          await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
-          const sheet = workbook.worksheets[0];
-          if (!sheet) {
-            res.status(400).json({ error: 'The uploaded Excel file has no worksheets.' });
-            return;
-          }
-          const rows: string[][] = [];
-          sheet.eachRow((row) => {
-            const vals = (row.values as unknown[]).slice(1).map((v) => {
-              if (v && typeof v === 'object' && 'text' in (v as Record<string, unknown>)) {
-                return String((v as Record<string, unknown>).text ?? '');
-              }
-              return String(v ?? '');
-            });
-            rows.push(vals);
-          });
-          if (rows.length > 0) {
-            const header = rows[0].map((h) => h.trim().toLowerCase());
-            let nameIdx = header.findIndex((h) => h.includes('name'));
-            let phoneIdx = header.findIndex((h) => h.includes('phone') || h.includes('mobile') || h.includes('whatsapp'));
-            const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
-            let startRow = 1;
-            if (nameIdx === -1 || phoneIdx === -1) {
-              nameIdx = 0;
-              phoneIdx = 1;
-              startRow = 0;
-            }
-            for (let i = startRow; i < rows.length; i++) {
-              const r = rows[i];
-              if (!r || r.every((c) => !c.trim())) continue;
-              rawPairs.push({
-                rawName: r[nameIdx] ?? '',
-                rawPhone: r[phoneIdx] ?? '',
-                remarks: remarksIdx !== -1 ? r[remarksIdx] ?? '' : '',
-                rowNum: i + 1,
-              });
-            }
-          }
-        } else {
-          // CSV
-          const text = req.file.buffer.toString('utf8');
-          const parsed = Papa.parse<string[]>(text, { skipEmptyLines: true });
-          const rows = parsed.data;
-          if (rows.length > 0) {
-            const header = rows[0].map((h) => String(h ?? '').trim().toLowerCase());
-            let nameIdx = header.findIndex((h) => h.includes('name'));
-            let phoneIdx = header.findIndex((h) => h.includes('phone') || h.includes('mobile') || h.includes('whatsapp'));
-            const remarksIdx = header.findIndex((h) => h.includes('remark') || h.includes('note'));
-            let startRow = 1;
-            if (nameIdx === -1 || phoneIdx === -1) {
-              nameIdx = 0;
-              phoneIdx = 1;
-              startRow = 0;
-            }
-            for (let i = startRow; i < rows.length; i++) {
-              const r = rows[i];
-              if (!r || r.every((c) => !String(c ?? '').trim())) continue;
-              rawPairs.push({
-                rawName: String(r[nameIdx] ?? ''),
-                rawPhone: String(r[phoneIdx] ?? ''),
-                remarks: remarksIdx !== -1 ? String(r[remarksIdx] ?? '') : '',
-                rowNum: i + 1,
-              });
-            }
-          }
-        }
-      } else {
-        const pastedText = String(req.body?.text ?? '');
-        const lines = pastedText.split(/\r?\n/);
-        lines.forEach((line, idx) => {
-          const trimmed = line.trim();
-          if (!trimmed) return;
-          // Support Tab, Comma, or trailing phone separator
-          let parts = trimmed.split('\t');
-          if (parts.length < 2) {
-            parts = trimmed.split(',');
-          }
-          if (parts.length >= 2) {
-            rawPairs.push({
-              rawName: parts[0] ?? '',
-              rawPhone: parts[1] ?? '',
-              remarks: parts.slice(2).join(', '),
-              rowNum: idx + 1,
-            });
-          } else {
-            const match = trimmed.match(/^(.*?)[\s,;:-]+(\+?\d[\d\s\-()]{6,})$/);
-            if (match) {
-              rawPairs.push({ rawName: match[1], rawPhone: match[2], remarks: '', rowNum: idx + 1 });
-            } else {
-              rawPairs.push({ rawName: trimmed, rawPhone: '', remarks: '', rowNum: idx + 1 });
-            }
-          }
-        });
+      const extracted = await extractRawGuestPairsFromRequest(req);
+      if (extracted.error) {
+        res.status(400).json({ error: extracted.error });
+        return;
       }
+      const rawPairs = extracted.rawPairs;
 
       const existingRows = db.prepare('SELECT name, phone FROM guests WHERE event_id = ?').all(id) as Array<{
         name: string;
@@ -2818,6 +2865,192 @@ export function registerAppRoutes(
     });
   });
 
+  // Import Name + Contact CSV/Excel directly for Personalised Invite (creates new guests + matches existing + queues GSheet sync)
+  app.post(
+    '/api/organiser/events/:id/personalised-invite/import-csv',
+    requireOrganiser,
+    upload.single('file'),
+    async (req: OrganiserRequest, res: Response) => {
+      const id = Number(req.params.id);
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+      if (!ev) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+
+      const extracted = await extractRawGuestPairsFromRequest(req);
+      if (extracted.error) {
+        res.status(400).json({ error: extracted.error });
+        return;
+      }
+      if (extracted.rawPairs.length === 0) {
+        res.status(400).json({ error: 'The uploaded file has no guest rows. Include Name and Contact columns.' });
+        return;
+      }
+
+      const invalidRows: Array<{ rowNum: number; rawName: string; rawPhone: string; reason: string }> = [];
+      const validEntries: Array<{ name: string; phone: string; last10: string; remarks: string }> = [];
+      const seenInFile = new Set<string>();
+
+      for (const item of extracted.rawPairs) {
+        const name = cleanGuestName(item.rawName);
+        if (!name) {
+          invalidRows.push({
+            rowNum: item.rowNum,
+            rawName: item.rawName,
+            rawPhone: item.rawPhone,
+            reason: 'Missing guest name',
+          });
+          continue;
+        }
+        const cleaned = cleanPhoneNumber(item.rawPhone);
+        if (!cleaned.ok) {
+          invalidRows.push({
+            rowNum: item.rowNum,
+            rawName: name,
+            rawPhone: item.rawPhone,
+            reason: cleaned.reason || 'Invalid contact number',
+          });
+          continue;
+        }
+        const key = `${name.toLowerCase()}|${cleaned.phone}`;
+        if (seenInFile.has(key)) continue;
+        seenInFile.add(key);
+        validEntries.push({
+          name,
+          phone: cleaned.phone,
+          last10: cleaned.last10,
+          remarks: item.remarks.trim(),
+        });
+      }
+
+      if (validEntries.length === 0) {
+        res.status(400).json({
+          error: invalidRows[0]?.reason
+            ? `No valid Name & Contact rows found (${invalidRows[0].reason}).`
+            : 'No valid Name & Contact rows found in the uploaded file.',
+          invalidRows,
+        });
+        return;
+      }
+
+      const now = nowUtcIso();
+      let addedCount = 0;
+      let matchedExistingCount = 0;
+      const selectedIds: number[] = [];
+
+      const tx = db.transaction(() => {
+        const existingRows = db
+          .prepare('SELECT id, name, phone, pass_id, remarks, sheet_excluded FROM guests WHERE event_id = ?')
+          .all(id) as Array<{
+          id: number;
+          name: string;
+          phone: string;
+          pass_id: string;
+          remarks: string;
+          sheet_excluded: number;
+        }>;
+
+        const existingByKey = new Map<
+          string,
+          { id: number; remarks: string; sheet_excluded: number }
+        >();
+        const existingPassIds = new Set<string>();
+        for (const existing of existingRows) {
+          existingByKey.set(`${existing.name.trim().toLowerCase()}|${existing.phone}`, {
+            id: existing.id,
+            remarks: existing.remarks || '',
+            sheet_excluded: existing.sheet_excluded || 0,
+          });
+          existingPassIds.add(existing.pass_id);
+        }
+
+        const insertGuestStmt = db.prepare(
+          `INSERT INTO guests
+           (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, sheet_excluded, needs_sheet_sync, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)`,
+        );
+        const unexcludeStmt = db.prepare(
+          `UPDATE guests
+           SET sheet_excluded = 0,
+               needs_sheet_sync = 1,
+               remarks = CASE WHEN COALESCE(remarks, '') = '' AND ? <> '' THEN ? ELSE remarks END,
+               updated_at = ?
+           WHERE id = ?`,
+        );
+
+        for (const entry of validEntries) {
+          const key = `${entry.name.toLowerCase()}|${entry.phone}`;
+          const existing = existingByKey.get(key);
+          if (existing) {
+            if (existing.sheet_excluded === 1 || (entry.remarks && !existing.remarks)) {
+              unexcludeStmt.run(entry.remarks, entry.remarks, now, existing.id);
+            }
+            selectedIds.push(existing.id);
+            matchedExistingCount++;
+            continue;
+          }
+
+          let passId = '';
+          let attempt = 0;
+          for (let a = 0; a < 50; a++) {
+            const candidate = computePassId(secrets.passIdSecret, ev.pass_prefix, entry.name, entry.phone, a);
+            if (!existingPassIds.has(candidate)) {
+              passId = candidate;
+              attempt = a;
+              break;
+            }
+          }
+          if (!passId) {
+            throw new Error('Could not allocate unique Pass ID after 50 attempts.');
+          }
+
+          existingPassIds.add(passId);
+          const info = insertGuestStmt.run(
+            id,
+            entry.name,
+            entry.phone,
+            entry.last10,
+            passId,
+            attempt,
+            entry.remarks,
+            now,
+            now,
+          );
+          const newId = Number(info.lastInsertRowid);
+          existingByKey.set(key, { id: newId, remarks: entry.remarks, sheet_excluded: 0 });
+          selectedIds.push(newId);
+          addedCount++;
+        }
+      });
+
+      tx();
+
+      const placeholders = selectedIds.map(() => '?').join(',');
+      const loadedGuests = db
+        .prepare(`SELECT * FROM guests WHERE event_id = ? AND id IN (${placeholders}) ORDER BY id ASC`)
+        .all(id, ...selectedIds) as GuestRow[];
+
+      logActivity(
+        db,
+        id,
+        req.organiser!.email,
+        'personalised_csv_imported',
+        `Loaded ${loadedGuests.length} guest(s) from CSV for personalised invite (${addedCount} new, ${matchedExistingCount} existing, ${invalidRows.length} invalid).`,
+      );
+      scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
+
+      res.json({
+        ok: true,
+        guests: loadedGuests.map((g) => serializeGuest(g)),
+        addedCount,
+        matchedExistingCount,
+        invalidRows,
+        counts: computeEventGuestCounts(id),
+      });
+    },
+  );
+
   // Send a personalised invite template to a few selected guests (keeps/allocates same Pass ID for shared QR scanner)
   app.post('/api/organiser/events/:id/send-personalised-invite', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
@@ -2875,6 +3108,14 @@ export function registerAppRoutes(
       return;
     }
 
+    const autoTriggerQr = Boolean(req.body?.autoTriggerQr) && headerMode !== 'guest_qr_pass';
+    if (autoTriggerQr && !(ev.template_pass || '').trim()) {
+      res.status(400).json({
+        error: 'Regular QR Pass template name is empty. Configure it in Settings before enabling Auto-trigger QR Pass.',
+      });
+      return;
+    }
+
     if (req.body?.saveAsEventDefault) {
       db.prepare(
         `UPDATE events
@@ -2893,12 +3134,15 @@ export function registerAppRoutes(
       headerMode,
       customHeaderImageUrl: headerMode === 'custom_url' ? customHeaderImageUrl : undefined,
       personalNote: personalNote || undefined,
+      autoTriggerQr,
     };
 
     if (targetGuests.length <= 15) {
       const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
       let sentCount = 0;
       let failedCount = 0;
+      let qrSentCount = 0;
+      let qrFailedCount = 0;
       const errors: Array<{ guestId: number; name: string; error: string }> = [];
 
       for (const guest of targetGuests) {
@@ -2915,9 +3159,19 @@ export function registerAppRoutes(
           }
         }
 
-        const sendRes = await sendInviteToGuest(db, refreshedEv, guest, baseUrl, sendOptions);
+        const sendRes = await sendPersonalisedInviteForGuest(db, refreshedEv, guest, baseUrl, sendOptions);
         if (sendRes.ok) {
           sentCount++;
+          if (sendRes.qrTriggered) {
+            qrSentCount++;
+          } else if (sendRes.qrError) {
+            qrFailedCount++;
+            errors.push({
+              guestId: guest.id,
+              name: guest.name,
+              error: `Invite sent, QR pass error: ${sendRes.qrError}`,
+            });
+          }
         } else {
           failedCount++;
           errors.push({
@@ -2933,15 +3187,17 @@ export function registerAppRoutes(
         eventId,
         req.organiser!.email,
         'personalised_invite_sent',
-        `Sent personalised invite (${templateName}, header: ${headerMode}) to ${sentCount}/${targetGuests.length} guest(s)${refreshedEv.practice_mode ? ' (Practice mode)' : ''}.`,
+        `Sent personalised invite (${templateName}, header: ${headerMode}${autoTriggerQr ? `, auto-QR: ${qrSentCount}` : ''}) to ${sentCount}/${targetGuests.length} guest(s)${refreshedEv.practice_mode ? ' (Practice mode)' : ''}.`,
       );
 
       res.json({
-        ok: failedCount === 0,
+        ok: failedCount === 0 && qrFailedCount === 0,
         mode: 'immediate',
         totalCount: targetGuests.length,
         sentCount,
         failedCount,
+        qrSentCount,
+        qrFailedCount,
         errors,
         counts: computeEventGuestCounts(eventId),
         event: serializeEvent(refreshedEv),
@@ -2981,7 +3237,7 @@ export function registerAppRoutes(
       eventId,
       req.organiser!.email,
       'batch_invite_personal_started',
-      `Started personalised invite (${templateName}) for ${targetGuests.length} guest(s).`,
+      `Started personalised invite (${templateName}${autoTriggerQr ? ' + auto-QR' : ''}) for ${targetGuests.length} guest(s).`,
     );
 
     res.status(201).json({
@@ -2989,6 +3245,7 @@ export function registerAppRoutes(
       mode: 'batch',
       batchId: Number(info.lastInsertRowid),
       totalCount: targetGuests.length,
+      autoTriggerQr,
       event: serializeEvent(refreshedEv),
     });
   });

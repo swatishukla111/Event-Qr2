@@ -577,6 +577,7 @@ export interface PersonalisedInviteSendOptions {
   headerMode?: 'invite_image' | 'guest_qr_pass' | 'custom_url';
   customHeaderImageUrl?: string;
   personalNote?: string;
+  autoTriggerQr?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -685,6 +686,7 @@ export async function sendInviteToGuest(
              pass_claimed_for_rsvp_at = COALESCE(pass_claimed_for_rsvp_at, ?),
              last_error = '',
              last_result = ?,
+             sheet_excluded = 0,
              needs_sheet_sync = 1,
              updated_at = ?
          WHERE id = ?`,
@@ -696,6 +698,7 @@ export async function sendInviteToGuest(
              invite_at = ?,
              last_error = '',
              last_result = ?,
+             sheet_excluded = 0,
              needs_sheet_sync = 1,
              updated_at = ?
          WHERE id = ?`,
@@ -724,6 +727,83 @@ export async function sendInviteToGuest(
   ).run(result.friendlyError ?? 'Invite send failed', result.rawSnippet.slice(0, 300), now, guest.id);
   scheduleImmediateSheetSync(db, event.id);
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
+}
+
+export async function sendPersonalisedInviteForGuest(
+  db: Database.Database,
+  event: EventRow,
+  guest: GuestRow,
+  baseUrl: string,
+  options: PersonalisedInviteSendOptions,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  limitReached?: boolean;
+  qrTriggered?: boolean;
+  qrError?: string;
+}> {
+  const inviteRes = await sendInviteToGuest(db, event, guest, baseUrl, options);
+  if (!inviteRes.ok) {
+    return inviteRes;
+  }
+
+  if (!options.autoTriggerQr || options.headerMode === 'guest_qr_pass') {
+    return { ok: true };
+  }
+
+  const freshGuest = db.prepare('SELECT * FROM guests WHERE id = ?').get(guest.id) as GuestRow | undefined;
+  if (!freshGuest) {
+    return { ok: true };
+  }
+
+  if (['sent', 'delivered', 'read', 'practice'].includes(freshGuest.pass_status)) {
+    return { ok: true, qrTriggered: false };
+  }
+
+  if (!(event.template_pass || '').trim()) {
+    return {
+      ok: true,
+      qrTriggered: false,
+      qrError: 'Regular QR Pass template name is empty in Settings.',
+    };
+  }
+
+  if (event.daily_cap != null && event.daily_cap > 0 && event.practice_mode !== 1) {
+    const sentToday = getTodaySendCount(db, event.id);
+    if (sentToday >= event.daily_cap) {
+      return {
+        ok: true,
+        qrTriggered: false,
+        limitReached: true,
+        qrError: `Daily limit (${event.daily_cap}) reached before QR pass could be sent.`,
+      };
+    }
+  }
+
+  const passRes = await sendPassToGuest(db, event, freshGuest, baseUrl, {
+    isAutomaticYes: true,
+    attemptNumber: 0,
+    actor: 'personalised_invite',
+    fetchImpl: options.fetchImpl,
+  });
+
+  if (passRes.ok) {
+    const claimedAt = freshGuest.rsvp_at || nowUtcIso();
+    db.prepare(
+      `UPDATE guests
+       SET pass_claimed_for_rsvp_at = COALESCE(pass_claimed_for_rsvp_at, ?),
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(claimedAt, nowUtcIso(), freshGuest.id);
+    return { ok: true, qrTriggered: true };
+  }
+
+  return {
+    ok: true,
+    qrTriggered: false,
+    limitReached: passRes.limitReached,
+    qrError: passRes.error || 'QR pass send failed',
+  };
 }
 
 export async function sendReminderToGuest(
@@ -1338,7 +1418,7 @@ export async function processNextRunningBatch(
       return sendInviteToGuest(db, event, guest, baseUrl);
     }
     if (batch.kind === 'invite_personal') {
-      return sendInviteToGuest(db, event, guest, baseUrl, batchMeta);
+      return sendPersonalisedInviteForGuest(db, event, guest, baseUrl, batchMeta);
     }
     if (batch.kind === 'pass') {
       return sendPassToGuest(db, event, guest, baseUrl, {
