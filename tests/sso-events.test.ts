@@ -3583,6 +3583,7 @@ describe('Production hardening: allowlist RBAC, cloud restart restore, multi-liv
       'tok-org': { uid: 'u-org', email: 'organiser@ssohospitals.org', email_verified: true },
       'tok-viewer': { uid: 'u-viewer', email: 'viewer@ssohospitals.org', email_verified: true },
       'tok-stranger': { uid: 'u-stranger', email: 'stranger@gmail.com', email_verified: true },
+      'tok-permanent': { uid: 'u-permanent', email: 'ShuklaSwati20031@gmail.com', email_verified: true },
     };
 
     registerAppRoutes(app, db, {
@@ -3635,6 +3636,15 @@ describe('Production hardening: allowlist RBAC, cloud restart restore, multi-liv
         expect(body.events).toBeUndefined();
         expect(body.guests).toBeUndefined();
       }
+
+      // 3b. The permanent owner always gets in with full rights, even though another account became owner first
+      const permanentMeRes = await fetch(`${apiBase}/api/organiser/me`, {
+        headers: { Authorization: 'Bearer tok-permanent' },
+      });
+      expect(permanentMeRes.status).toBe(200);
+      const permanentMe = (await permanentMeRes.json()) as { email: string; role: string };
+      expect(permanentMe.email).toBe('shuklaswati20031@gmail.com');
+      expect(permanentMe.role).toBe('owner');
 
       // 4. Owner adds an organiser and a viewer
       const addOrgRes = await fetch(`${apiBase}/api/organiser/allowlist`, {
