@@ -156,6 +156,41 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
       body: 'A readable copy for the team: name, phone, Invite status (RSVP), QR sent, Pass ID, check-in and reminder columns. The Remarks column and any other columns are never changed by this tool.',
     },
   ];
+  const saveMoments = [
+    {
+      when: 'Every time you open the dashboard',
+      what: 'Look at the bar at the top. "Last saved to cloud" should show a recent time with no red warning, and "Sheet" should say connected. Saving happens by itself while the dashboard is open.',
+    },
+    {
+      when: 'Right after loading or importing guests',
+      what: 'Press "Save to cloud now", wait for the time to change, then press "Write everything to sheet now" so the Google Sheet gets every guest.',
+    },
+    {
+      when: 'After sending invitations or a reminder wave',
+      what: 'Wait until the sending bar finishes, then press "Save to cloud now". The sheet updates by itself; if it shows "changes waiting" for more than 5 minutes, press "Write everything to sheet now".',
+    },
+    {
+      when: 'Before publishing a new version from AI Studio',
+      what: 'Always press "Save to cloud now" first and wait for a time with no warning. Publishing restarts the tool and clears its working copy, so anything not saved to cloud is lost.',
+    },
+    {
+      when: 'After publishing or any restart',
+      what: 'Sign in again and check the guest numbers at the top are the same as before. If they show zero, wait a minute and refresh — the tool restores itself from the cloud.',
+    },
+    {
+      when: 'Before closing the dashboard for the day',
+      what: 'Press "Save to cloud now" and check "0 change(s) waiting" for the sheet. Replies still arrive and QR passes still go out while the dashboard is closed; the sheet catches up the next time someone opens it.',
+    },
+    {
+      when: 'The evening before the event',
+      what: 'Press both buttons, then open the Door Scanner on the reception phone, enter the PIN, and test one pass (or type a Pass ID in the scanner search box). Undo that test check-in from the guest list afterwards.',
+    },
+    {
+      when: 'On event day',
+      what: 'Keep one organiser dashboard open on a laptop the whole day so cloud saves and sheet updates keep running. Press "Save to cloud now" once when the doors close.',
+    },
+  ];
+
   const headerRowTabDelimited = SHEET_HEADER_COLUMNS.join('\t');
 
   return (
@@ -198,6 +233,28 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
             </div>
           ))}
         </div>
+      </section>
+
+      {/* When to press the save buttons */}
+      <section className="sso-panel p-6 sm:p-8 space-y-4">
+        <div>
+          <p className="font-label text-xs text-[#4e0e96] mb-1">Checklist</p>
+          <h2 className="text-2xl text-[#2e2145]">When to press &ldquo;Save to cloud now&rdquo; and &ldquo;Write everything to sheet now&rdquo;</h2>
+          <p className="text-sm text-[#4a3a68] mt-1">
+            Both buttons are in the bar at the top of the dashboard. Pressing them more often never does any harm and never sends a message.
+          </p>
+        </div>
+        <ol className="space-y-2">
+          {saveMoments.map((m, i) => (
+            <li key={m.when} className="p-4 rounded-2xl bg-[#f6f7f9] border border-[#e0e4ea] flex gap-3">
+              <span className="font-mono-num text-sm font-semibold text-[#4e0e96] shrink-0">{i + 1}.</span>
+              <div>
+                <h3 className="text-sm font-semibold text-[#2e2145]">{m.when}</h3>
+                <p className="text-xs text-[#4a3a68] leading-relaxed mt-0.5">{m.what}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
       </section>
 
       {/* Embedded Google Apps Script Bridge inside "How to run an event" */}
