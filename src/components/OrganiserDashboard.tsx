@@ -345,7 +345,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [piUploadedImageReady, setPiUploadedImageReady] = useState(false);
   const [piUploadedImageVersion, setPiUploadedImageVersion] = useState('');
   const [piSaveDefault, setPiSaveDefault] = useState(false);
-  const [piAutoTriggerQr, setPiAutoTriggerQr] = useState(true);
+  const [piAutoTriggerQr, setPiAutoTriggerQr] = useState(false);
   const [piCsvBusy, setPiCsvBusy] = useState(false);
   const [piCsvSummary, setPiCsvSummary] = useState<{
     loadedCount: number;
@@ -1225,13 +1225,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           ? 'guest_name_and_note'
           : matchedTpl?.bodyParamCount === 1
             ? 'guest_name'
-            : currentEvent.templateInvitePersonal
-              ? (currentEvent.templateInvitePersonalBodyVars || 'guest_name')
-              : (currentEvent.templateInviteBodyVars || 'none');
-    const isMainInviteTpl =
-      Boolean(initialTpl) &&
-      initialTpl.toLowerCase() === (currentEvent.templateInvite || '').trim().toLowerCase() &&
-      !currentEvent.templateInvitePersonal;
+              : currentEvent.templateInvitePersonal
+                ? (currentEvent.templateInvitePersonalBodyVars || 'guest_name')
+                : (currentEvent.templateInviteBodyVars || 'none');
     const initialHeaderMode: PersonalInviteHeaderMode =
       matchedTpl && (matchedTpl.headerFormat === 'NONE' || matchedTpl.headerFormat === 'TEXT')
         ? 'no_image'
@@ -1250,7 +1246,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     setPiUploadedImageReady(Boolean(currentEvent.hasUploadedPersonalInviteImage));
     setPiUploadedImageVersion(currentEvent.updatedAt || '');
     setPiSaveDefault(false);
-    setPiAutoTriggerQr(!isMainInviteTpl && Boolean(currentEvent.templatePass?.trim()));
+    setPiAutoTriggerQr(false);
     setPiCsvBusy(false);
     setPiCsvSummary(null);
     setPiTestFeedback(null);
@@ -7153,11 +7149,6 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                                 : 'invite_image',
                             );
                           }
-                          if (currentEvent?.templatePass?.trim()) {
-                            setPiAutoTriggerQr(
-                              tpl.name.toLowerCase() !== (currentEvent.templateInvite || '').trim().toLowerCase(),
-                            );
-                          }
                         }}
                         className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
                       >
@@ -7189,11 +7180,6 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                                 piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage
                                   ? 'custom_upload'
                                   : 'invite_image',
-                              );
-                            }
-                            if (currentEvent?.templatePass?.trim()) {
-                              setPiAutoTriggerQr(
-                                tpl.name.toLowerCase() !== (currentEvent.templateInvite || '').trim().toLowerCase(),
                               );
                             }
                           }}
