@@ -3402,9 +3402,9 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
       expect(sendUploadJson.sentCount).toBe(1);
       expect(sentPayloads[1]?.header_params?.[0]).toContain('/personal-invite-image.png');
 
-      // 4. Send test + real personalised invite with no_image (uses template's own Tubelight image / no header_params override)
-      //    and confirm neither regular invite nor QR pass is sent
-      const sendNoImgRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+      // 4a. A template with a picture at the top must NOT go out with no_image: WhatsApp drops it.
+      //     The server refuses with a clear message and nothing is posted to Tubelight.
+      const blockedNoImgRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3416,22 +3416,72 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
           autoTriggerQr: false,
         }),
       });
+      expect(blockedNoImgRes.status).toBe(400);
+      expect(((await blockedNoImgRes.json()) as { error: string }).error).toContain('Upload personalised image');
+      const blockedTestRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/test-template`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'invite_personal',
+          phone: '9820771122',
+          templateName: 'vip_personal_img',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name',
+          headerMode: 'no_image',
+        }),
+      });
+      expect(blockedTestRes.status).toBe(400);
+      expect(sentPayloads).toHaveLength(2);
+
+      // 4b. The same picture template with the regular event invitation image is sent with a picture link.
+      const sendRegularImgRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [guestId],
+          templateName: 'vip_personal_img',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name',
+          headerMode: 'invite_image',
+          autoTriggerQr: false,
+        }),
+      });
+      expect(sendRegularImgRes.status).toBe(200);
+      expect(((await sendRegularImgRes.json()) as { sentCount: number }).sentCount).toBe(1);
+      expect(sentPayloads).toHaveLength(3);
+      expect(sentPayloads[2]?.template_name).toBe('vip_personal_img');
+      expect(sentPayloads[2]?.header_params?.[0]).toMatch(/^https?:\/\//);
+
+      // 4c. A text-only template with no_image is sent with no picture,
+      //     and neither regular invite nor QR pass is sent
+      const sendNoImgRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [guestId],
+          templateName: 'vip_personal_text_only',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name',
+          headerMode: 'no_image',
+          autoTriggerQr: false,
+        }),
+      });
       expect(sendNoImgRes.status).toBe(200);
       const sendNoImgJson = (await sendNoImgRes.json()) as { sentCount: number; qrSentCount: number };
       expect(sendNoImgJson.sentCount).toBe(1);
       expect(sendNoImgJson.qrSentCount).toBe(0);
-      expect(sentPayloads).toHaveLength(3);
-      expect(sentPayloads[2]?.template_name).toBe('vip_personal_img');
-      expect(sentPayloads[2]?.header_params).toEqual([]);
-      expect(sentPayloads[2]?.body_params).toEqual(['Dr. Custom Media Guest']);
+      expect(sentPayloads).toHaveLength(4);
+      expect(sentPayloads[3]?.template_name).toBe('vip_personal_text_only');
+      expect(sentPayloads[3]?.header_params).toEqual([]);
+      expect(sentPayloads[3]?.body_params).toEqual(['Dr. Custom Media Guest']);
       const guestAfterPersonal = db.prepare('SELECT invite_status, pass_status FROM guests WHERE id = ?').get(guestId) as {
         invite_status: string;
         pass_status: string;
       };
       expect(guestAfterPersonal.invite_status).toBe('sent');
       expect(guestAfterPersonal.pass_status).toBe('not_sent');
-      expect(explainWhatsAppError('header mismatch', '132012')).toContain("Template's own Tubelight image / No image");
-      expect(explainWhatsAppError('header localizable_params', '132000')).toContain("Template's own Tubelight image / No image");
+      expect(explainWhatsAppError('header mismatch', '132012')).toContain('Upload personalised image');
+      expect(explainWhatsAppError('header localizable_params', '132000')).toContain('Upload personalised image');
 
       // 5. Delete uploaded personalised image and confirm custom_upload is rejected again
       const delRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/personal-invite-image`, {
@@ -4115,7 +4165,9 @@ describe('Production hardening: allowlist RBAC, cloud restart restore, multi-liv
         expect(testCommonRes.status).toBe(400);
         expect(sentPayloads).toHaveLength(0);
 
-        // 4. Sending distinct personalised template without headerMode defaults to no_image (never common invite-image.png)
+        // 4. Sending a distinct personalised PICTURE template without headerMode never falls back to the
+        //    common invite-image.png, and is not posted with an empty picture either (WhatsApp would drop it):
+        //    the server refuses and asks for a picture.
         const distinctRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -4126,10 +4178,9 @@ describe('Production hardening: allowlist RBAC, cloud restart restore, multi-liv
             saveAsEventDefault: true,
           }),
         });
-        expect(distinctRes.status).toBe(200);
-        expect(sentPayloads).toHaveLength(1);
-        expect(sentPayloads[0].template_name).toBe('sso_vip_personal_invite');
-        expect(sentPayloads[0].header_params).toEqual([]);
+        expect(distinctRes.status).toBe(400);
+        expect(((await distinctRes.json()) as { error: string }).error).toContain('Upload personalised image');
+        expect(sentPayloads).toHaveLength(0);
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
