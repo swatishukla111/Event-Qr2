@@ -85,6 +85,8 @@ import {
 } from './sheets.ts';
 import { formatIst, getIstDayUtcBounds, nowUtcIso } from './time.ts';
 import {
+  HEADER_IMAGE_REQUIRED_MESSAGE,
+  templateNeedsHeaderImage,
   fetchTubelightTemplates,
   getTubelightCredentials,
   loginTubelight,
@@ -3818,6 +3820,10 @@ export function registerAppRoutes(
       bodyVarsMode = normalizeBodyVars(req.body?.bodyVarsMode, personalFallbackVars);
       const headerMode = normalizePersonalHeaderMode(req.body?.headerMode);
       if (headerMode === 'no_image') {
+        if (ev.practice_mode !== 1 && (await templateNeedsHeaderImage(db, templateName, templateLanguage))) {
+          res.status(400).json({ error: HEADER_IMAGE_REQUIRED_MESSAGE });
+          return;
+        }
         headerUrl = undefined;
       } else if (headerMode === 'custom_upload') {
         if (!ev.personal_invite_image_blob || ev.personal_invite_image_blob.length === 0) {
@@ -4226,6 +4232,16 @@ export function registerAppRoutes(
     const customHeaderImageUrl = String(req.body?.customHeaderImageUrl ?? '').trim();
     if (headerMode === 'custom_url' && !/^https?:\/\//i.test(customHeaderImageUrl)) {
       refusePersonalisedInvite(400, 'Custom header image link is invalid (must start with http:// or https://).');
+      return;
+    }
+
+    // A template with a picture at the top cannot be sent without a picture: WhatsApp drops it.
+    if (
+      headerMode === 'no_image' &&
+      ev.practice_mode !== 1 &&
+      (await templateNeedsHeaderImage(db, templateName, templateLanguage))
+    ) {
+      refusePersonalisedInvite(400, HEADER_IMAGE_REQUIRED_MESSAGE);
       return;
     }
 

@@ -482,6 +482,34 @@ async function getTemplateSpec(
   );
 }
 
+/**
+ * True when the approved WhatsApp template has a picture at the top.
+ * WhatsApp rejects such a template if no picture link is sent with it.
+ * Returns false when the template details are not known.
+ */
+export async function templateNeedsHeaderImage(
+  db: Database.Database,
+  templateName: string,
+  language: string,
+): Promise<boolean> {
+  try {
+    let spec = await getTemplateSpec(db, templateName, language);
+    if (!spec) {
+      // Not in the remembered list (for example a template approved a minute ago): ask Tubelight once more.
+      const fresh = await fetchTubelightTemplates(db);
+      if (fresh.ok) {
+        spec = await getTemplateSpec(db, templateName, language);
+      }
+    }
+    return spec?.headerFormat === 'IMAGE';
+  } catch {
+    return false;
+  }
+}
+
+export const HEADER_IMAGE_REQUIRED_MESSAGE =
+  'This WhatsApp template has a picture at the top, so a picture must be sent with it. Under "Header image / QR attachment" choose "Upload personalised image" and upload the picture (or pick another picture option), then send again.';
+
 export function resolveTemplateBodyParams(
   bodyVarsMode: TemplateBodyVarsMode | undefined,
   guestName: string,
