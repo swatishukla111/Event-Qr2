@@ -108,7 +108,8 @@ export function computePassId(
  * - restores exact PREFIX + 4 digits + lowercase suffix casing even if Caps Lock was ON
  */
 export function normalizeScannedPassId(raw: string): string {
-  const cleaned = String(raw ?? '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  // Passes sent by the previous tool may carry an old "SSOEVT:" start before the Pass ID
+  const cleaned = String(raw ?? '').replace(/[\u0000-\u001F\u007F]/g, '').trim().replace(/^SSOEVT:\s*/i, '');
   if (!cleaned) return '';
 
   const passPathMatch = cleaned.match(/\/pass\/([A-Za-z]{2,4}\d{4}[A-Za-z]{3})(?:\.png)?/i);
