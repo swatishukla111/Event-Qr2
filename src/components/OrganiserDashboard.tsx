@@ -11,6 +11,7 @@ import {
   Download,
   ExternalLink,
   FileSpreadsheet,
+  History,
   MessageSquare,
   Pencil,
   PlugZap,
@@ -64,6 +65,43 @@ interface PreviewImportResult {
   newRows: Array<{ rowNum: number; name: string; phone: string; remarks: string }>;
   duplicateRows: Array<{ rowNum: number; name: string; phone: string; reason: string }>;
   invalidRows: Array<{ rowNum: number; rawName: string; rawPhone: string; reason: string }>;
+}
+
+interface LegacyImportResult {
+  ok: boolean;
+  eventName: string;
+  eventSlug: string;
+  passIdSecretSource: 'env' | 'custom' | 'server_default';
+  summary: {
+    totalRows: number;
+    imported: number;
+    updated: number;
+    skipped: number;
+    rejectedCount: number;
+    invitesSent: number;
+    saidYes: number;
+    saidNo: number;
+    qrPassesSent: number;
+    remindersSent: number;
+    checkedIn: number;
+    passIdTotal: number;
+    passIdMatched: number;
+    passIdMismatchCount: number;
+    passIdMismatches: Array<{
+      rowNum: number;
+      name: string;
+      phone: string;
+      filePassId: string;
+      expectedPassId: string;
+    }>;
+    rejectedRows: Array<{
+      rowNum: number;
+      rawName: string;
+      rawPhone: string;
+      rawPassId: string;
+      reason: string;
+    }>;
+  };
 }
 
 interface DeliveryLogItem {
@@ -211,6 +249,15 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [importPreview, setImportPreview] = useState<PreviewImportResult | null>(null);
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState('');
+
+  // One-time "Import from previous tool" modal
+  const [legacyImportOpen, setLegacyImportOpen] = useState(false);
+  const [legacyCsvFile, setLegacyCsvFile] = useState<File | null>(null);
+  const [legacyCsvText, setLegacyCsvText] = useState('');
+  const [legacyPassIdSecret, setLegacyPassIdSecret] = useState('');
+  const [legacyImportBusy, setLegacyImportBusy] = useState(false);
+  const [legacyImportError, setLegacyImportError] = useState('');
+  const [legacyImportResult, setLegacyImportResult] = useState<LegacyImportResult | null>(null);
 
   // Edit / Delete / Bulk Confirm Modals
   const [editingGuest, setEditingGuest] = useState<GuestItem | null>(null);
@@ -861,6 +908,52 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setImportError(err instanceof Error ? err.message : 'Commit failed.');
     } finally {
       setImportBusy(false);
+    }
+  };
+
+  const handleRunLegacyImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentEvent) return;
+    if (!legacyCsvFile && !legacyCsvText.trim()) {
+      setLegacyImportError('Please select the CSV file from the previous tool or paste its CSV content.');
+      return;
+    }
+    setLegacyImportBusy(true);
+    setLegacyImportError('');
+    try {
+      let res: Response;
+      if (legacyCsvFile) {
+        const form = new FormData();
+        form.append('file', legacyCsvFile);
+        if (legacyPassIdSecret.trim()) {
+          form.append('passIdSecret', legacyPassIdSecret.trim());
+        }
+        res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/import-previous`, {
+          method: 'POST',
+          body: form,
+        });
+      } else {
+        res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/import-previous`, {
+          method: 'POST',
+          body: JSON.stringify({
+            csvText: legacyCsvText,
+            passIdSecret: legacyPassIdSecret.trim() || undefined,
+          }),
+        });
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Import from previous tool failed.');
+      setLegacyImportResult(data as LegacyImportResult);
+      const s = (data as LegacyImportResult).summary;
+      setBannerNotice(
+        `Previous-tool import complete for ${data.eventName}: ${s.imported} imported, ${s.updated} updated, ${s.saidYes} Yes, ${s.qrPassesSent} QR passes sent (${s.passIdMatched}/${s.passIdTotal} Pass IDs matched).`,
+      );
+      await loadGuests();
+      void silentSheetMirror();
+    } catch (err) {
+      setLegacyImportError(err instanceof Error ? err.message : 'Import from previous tool failed.');
+    } finally {
+      setLegacyImportBusy(false);
     }
   };
 
@@ -1747,6 +1840,21 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span>Import CSV / Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegacyCsvFile(null);
+                      setLegacyCsvText('');
+                      setLegacyPassIdSecret('');
+                      setLegacyImportError('');
+                      setLegacyImportResult(null);
+                      setLegacyImportOpen(true);
+                    }}
+                    className="px-3.5 py-1.5 rounded-full border border-[#4e0e96] bg-[#f4efff] hover:bg-[#e7dcfb] text-[11px] font-label text-[#4e0e96] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    <span>Import from previous tool</span>
                   </button>
                   <button
                     type="button"
@@ -4271,6 +4379,234 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               )}
 
               {importError && <p className="text-sm text-[#ce0035]">{importError}</p>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* IMPORT FROM PREVIOUS TOOL MODAL */}
+      {legacyImportOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="p-6 border-b border-[#e0e4ea] flex items-center justify-between gap-3">
+              <div>
+                <p className="font-label text-xs text-[#4e0e96]">History-only migration</p>
+                <h2 className="text-2xl text-[#2e2145]">Import from previous tool</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLegacyImportOpen(false)}
+                className="text-xs font-label text-[#656c78] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-5">
+              {!legacyImportResult ? (
+                <form onSubmit={handleRunLegacyImport} className="space-y-4">
+                  <div className="p-4 rounded-xl bg-[#f4efff] border border-[#cdb4f4] text-xs text-[#2e2145] space-y-1.5">
+                    <p className="font-semibold">
+                      Target event: <span className="text-[#4e0e96]">{currentEvent.name}</span>
+                    </p>
+                    <ul className="list-disc list-inside space-y-1 text-[#4a3a68]">
+                      <li>Keeps every Pass ID verbatim from the CSV so existing QR passes keep scanning at the door.</li>
+                      <li>Copies statuses as history only (IST timestamps converted cleanly) and never sends WhatsApp messages.</li>
+                      <li>Safe to re-run: matches guests by phone and name and never overwrites a newer status with an older one.</li>
+                    </ul>
+                  </div>
+
+                  <div>
+                    <label className="block border-2 border-dashed border-[#cdb4f4] rounded-2xl p-6 text-center cursor-pointer hover:bg-[#f4efff]/40">
+                      <Upload className="w-7 h-7 text-[#4e0e96] mx-auto mb-2" />
+                      <p className="text-sm font-medium text-[#2e2145]">
+                        {legacyCsvFile ? legacyCsvFile.name : 'Choose the previous tool .csv export'}
+                      </p>
+                      <p className="text-xs text-[#656c78] mt-1">
+                        Columns: Name, Phone, Pass ID, Invite sent at, RSVP, RSVP at, QR pass sent at, Reminder sent at, Checked in at, Checked in by
+                      </p>
+                      <input
+                        type="file"
+                        accept=".csv,.txt"
+                        className="hidden"
+                        onChange={(e) => {
+                          setLegacyCsvFile(e.target.files?.[0] ?? null);
+                          setLegacyImportError('');
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">
+                      Or paste CSV rows directly (optional if file is chosen above)
+                    </label>
+                    <textarea
+                      rows={4}
+                      value={legacyCsvText}
+                      onChange={(e) => setLegacyCsvText(e.target.value)}
+                      placeholder="Name,Phone,Pass ID,Invite sent at,RSVP,RSVP at,QR pass sent at,Reminder sent at,Checked in at,Checked in by"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#4a3a68] mb-1">
+                      PASS_ID_SECRET for verification (optional — leave blank to use server PASS_ID_SECRET)
+                    </label>
+                    <input
+                      type="password"
+                      value={legacyPassIdSecret}
+                      onChange={(e) => setLegacyPassIdSecret(e.target.value)}
+                      placeholder={
+                        organiser.secretsConfiguredInEnv.passIdSecret
+                          ? 'Using PASS_ID_SECRET from server environment'
+                          : 'Enter PASS_ID_SECRET if verifying against previous tool secret'
+                      }
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                    />
+                  </div>
+
+                  {legacyImportError && (
+                    <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2.5 rounded-xl">{legacyImportError}</p>
+                  )}
+
+                  <div className="flex justify-end gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setLegacyImportOpen(false)}
+                      className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={legacyImportBusy || (!legacyCsvFile && !legacyCsvText.trim())}
+                      className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
+                    >
+                      {legacyImportBusy ? 'Importing...' : 'Run import (history only)'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-center">
+                    <div className="p-3 rounded-xl bg-[#f4efff] text-[#4e0e96]">
+                      <p className="font-mono-num text-2xl">{legacyImportResult.summary.imported.toLocaleString()}</p>
+                      <p className="text-xs font-label">Guests imported</p>
+                      {legacyImportResult.summary.updated > 0 && (
+                        <p className="text-[11px] text-[#4a3a68] mt-0.5">
+                          +{legacyImportResult.summary.updated.toLocaleString()} updated
+                        </p>
+                      )}
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#f6f7f9] text-[#2e2145]">
+                      <p className="font-mono-num text-2xl">{legacyImportResult.summary.invitesSent.toLocaleString()}</p>
+                      <p className="text-xs font-label">Invites sent</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#edf9ee] text-[#297a31]">
+                      <p className="font-mono-num text-2xl">{legacyImportResult.summary.saidYes.toLocaleString()}</p>
+                      <p className="text-xs font-label">Said Yes</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#fdeef1] text-[#ce0035]">
+                      <p className="font-mono-num text-2xl">{legacyImportResult.summary.saidNo.toLocaleString()}</p>
+                      <p className="text-xs font-label">Said No</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#eaf5fb] text-[#0d6fa8]">
+                      <p className="font-mono-num text-2xl">{legacyImportResult.summary.qrPassesSent.toLocaleString()}</p>
+                      <p className="text-xs font-label">QR passes sent</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#fff2ea] text-[#d24a00]">
+                      <p className="font-mono-num text-2xl">{legacyImportResult.summary.checkedIn.toLocaleString()}</p>
+                      <p className="text-xs font-label">Checked in</p>
+                    </div>
+                  </div>
+
+                  {/* Pass ID verification */}
+                  <div
+                    className={`p-4 rounded-xl border text-xs space-y-2 ${
+                      legacyImportResult.summary.passIdMismatchCount === 0
+                        ? 'bg-[#edf9ee] border-[#297a31]/30 text-[#2e2145]'
+                        : 'bg-[#fff2ea] border-[#d24a00]/30 text-[#2e2145]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-semibold">
+                        Pass ID Verification:{' '}
+                        <span className="font-mono-num">
+                          {legacyImportResult.summary.passIdMatched.toLocaleString()} /{' '}
+                          {legacyImportResult.summary.passIdTotal.toLocaleString()}
+                        </span>{' '}
+                        match HMAC-SHA256 formula
+                      </p>
+                      <span className="text-[11px] font-label px-2.5 py-0.5 rounded-full bg-white border border-[#e0e4ea]">
+                        {legacyImportResult.passIdSecretSource === 'env'
+                          ? 'Server .env secret'
+                          : legacyImportResult.passIdSecretSource === 'custom'
+                            ? 'Entered secret'
+                            : 'Auto-generated secret'}
+                      </span>
+                    </div>
+
+                    {legacyImportResult.summary.passIdMismatchCount > 0 ? (
+                      <>
+                        <p className="text-[#d24a00]">
+                          {legacyImportResult.summary.passIdMismatchCount} guest(s) did not match the recomputed ID. The Pass ID from your CSV file was kept for all of them:
+                        </p>
+                        <div className="max-h-44 overflow-y-auto bg-white rounded-lg border border-[#e0e4ea] divide-y divide-[#e0e4ea]">
+                          {legacyImportResult.summary.passIdMismatches.map((m) => (
+                            <div key={`${m.rowNum}-${m.filePassId}`} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <p className="font-semibold text-[#2e2145]">{m.name}</p>
+                                <p className="font-mono-num text-[11px] text-[#656c78]">Row {m.rowNum} · {m.phone}</p>
+                              </div>
+                              <div className="text-right font-mono-num text-[11px]">
+                                <p className="text-[#297a31]">Kept file ID: {m.filePassId}</p>
+                                <p className="text-[#656c78]">Recomputed: {m.expectedPassId}</p>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <p className="text-[#297a31]">All imported Pass IDs matched the recomputed secret check.</p>
+                    )}
+                  </div>
+
+                  {legacyImportResult.summary.rejectedRows.length > 0 && (
+                    <div className="p-3.5 rounded-xl bg-[#fdeef1] space-y-1 max-h-40 overflow-y-auto">
+                      <p className="font-label text-xs text-[#ce0035]">
+                        Skipped rows ({legacyImportResult.summary.rejectedRows.length})
+                      </p>
+                      {legacyImportResult.summary.rejectedRows.map((r) => (
+                        <p key={`${r.rowNum}-${r.rawPhone}`} className="text-xs text-[#2e2145]">
+                          Row {r.rowNum}: {r.rawName} ({r.rawPhone}) — {r.reason}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex justify-between items-center gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLegacyImportResult(null);
+                        setLegacyImportError('');
+                      }}
+                      className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+                    >
+                      Run another import
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLegacyImportOpen(false)}
+                      className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer"
+                    >
+                      Done
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

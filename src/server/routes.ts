@@ -35,9 +35,11 @@ import {
   cleanGuestName,
   cleanPhoneNumber,
   computePassId,
+  normalizeScannedPassId,
   sanitizePassPrefix,
   type PassLayout,
 } from './domain.ts';
+import { importPreviousToolCsv } from './legacyImport.ts';
 import {
   evictCachedPassesForEvent,
   renderDefaultPassArtwork,
@@ -407,8 +409,9 @@ export function registerAppRoutes(
         res.status(404).send('Not found');
         return;
       }
-      const passId = rawFile.slice(0, -4).trim();
-      if (!/^[A-Z]{2,4}\d{4}[a-z]{3}$/.test(passId)) {
+      const rawToken = rawFile.slice(0, -4).trim();
+      const passId = normalizeScannedPassId(rawToken);
+      if (!passId || !/^[A-Za-z]{2,6}\d{4}[A-Za-z]{3}$/.test(passId)) {
         res.status(404).send('Not found');
         return;
       }
@@ -418,7 +421,7 @@ export function registerAppRoutes(
           `SELECT g.*, e.status AS event_status
            FROM guests g
            JOIN events e ON e.id = g.event_id
-           WHERE g.pass_id = ?
+           WHERE LOWER(g.pass_id) = LOWER(?)
            ORDER BY CASE WHEN e.status = 'live' THEN 0 ELSE 1 END, g.id DESC
            LIMIT 1`,
         )
@@ -2021,6 +2024,58 @@ export function registerAppRoutes(
     scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
     res.json({ added, rejectedRecorded: invalidRows.length });
   });
+
+  // One-time (and idempotent re-runnable) history-only import from previous tool CSV
+  app.post(
+    '/api/organiser/events/:id/guests/import-previous',
+    requireOrganiser,
+    upload.single('file'),
+    (req: OrganiserRequest, res: Response) => {
+      const id = Number(req.params.id);
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+      if (!ev) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+
+      const csvText = req.file?.buffer
+        ? req.file.buffer.toString('utf8')
+        : String(req.body?.csvText ?? req.body?.text ?? '');
+
+      if (!csvText.trim()) {
+        res.status(400).json({ error: 'Please upload a CSV file or paste the CSV contents.' });
+        return;
+      }
+
+      const secretOverride = typeof req.body?.passIdSecret === 'string' ? req.body.passIdSecret.trim() : '';
+      const effectivePassIdSecret = secretOverride || secrets.passIdSecret;
+
+      try {
+        const summary = importPreviousToolCsv(db, ev, csvText, {
+          passIdSecret: effectivePassIdSecret,
+          actor: req.organiser!.email,
+        });
+        const eventCounts = computeEventGuestCounts(id);
+        scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
+        res.json({
+          ok: true,
+          eventName: ev.name,
+          eventSlug: ev.slug,
+          passIdSecretSource: secretOverride
+            ? 'custom'
+            : process.env['PASS_ID_SECRET']?.trim()
+              ? 'env'
+              : 'server_default',
+          summary,
+          eventCounts,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Unable to import CSV from previous tool.',
+        });
+      }
+    },
+  );
 
   // Edit guest (recomputes Pass ID if name or phone changes; optional immediate re-send)
   app.patch('/api/organiser/events/:id/guests/:guestId', requireOrganiser, async (req: OrganiserRequest, res: Response) => {

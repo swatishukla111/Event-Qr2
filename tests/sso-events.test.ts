@@ -48,7 +48,8 @@ import {
   pushUpdatesToAppsScript,
   syncGoogleSheetForEvent,
 } from '../src/server/sheets.ts';
-import { formatIst } from '../src/server/time.ts';
+import { importPreviousToolCsv } from '../src/server/legacyImport.ts';
+import { formatIst, parseIstTimestampToUtcIso } from '../src/server/time.ts';
 import {
   inspectTemplateMetadata,
   isLimitOrQuotaError,
@@ -1581,6 +1582,243 @@ describe('SSO Events Core Guarantees', () => {
     },
   );
 });
+
+describe('Import from previous tool (legacy CSV migration & scanner compatibility)', () => {
+  it('converts IST timestamps across common export formats to UTC ISO regardless of host TZ', () => {
+    expect(parseIstTimestampToUtcIso('')).toBeNull();
+    expect(parseIstTimestampToUtcIso('-')).toBeNull();
+    expect(parseIstTimestampToUtcIso('Not sent')).toBeNull();
+    expect(parseIstTimestampToUtcIso('2026-12-11 14:30:00')).toBe('2026-12-11T09:00:00.000Z');
+    expect(parseIstTimestampToUtcIso('11 Dec 2026, 14:30')).toBe('2026-12-11T09:00:00.000Z');
+    expect(parseIstTimestampToUtcIso('11/12/2026 02:30 PM')).toBe('2026-12-11T09:00:00.000Z');
+    expect(parseIstTimestampToUtcIso('11-12-2026 14:30:45')).toBe('2026-12-11T09:00:45.000Z');
+    expect(parseIstTimestampToUtcIso('Dec 11, 2026, 2:30 PM')).toBe('2026-12-11T09:00:00.000Z');
+    expect(parseIstTimestampToUtcIso('2026-12-11T14:30:00+05:30')).toBe('2026-12-11T09:00:00.000Z');
+  });
+
+  it('imports history verbatim, verifies HMAC Pass IDs, skips WhatsApp sends, stays non-downgrading on re-import, and scans bare Pass IDs case-insensitively', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json({ limit: '10mb' }));
+    const passSecret = 'legacy-shared-hmac-secret';
+    registerAppRoutes(app, db, {
+      passIdSecret: passSecret,
+      webhookToken: 'test-webhook',
+    });
+
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+
+    try {
+      const ev = ensureDefaultEvent(db);
+      db.prepare("UPDATE events SET status = 'live' WHERE id = ?").run(ev.id);
+      expect(ev.slug).toBe('sso-andheri');
+
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const apiBase = `http://127.0.0.1:${port}`;
+
+      // Compute authentic legacy Pass IDs using exact formula: lowercase(single-spaced name) + "|" + phone
+      const passA = computePassId(passSecret, 'SSO', 'Dr. Asha Mehta', '919820011223', 0);
+      const passB = computePassId(passSecret, 'SSO', 'Dr. Vikram Patel', '919820044556', 0);
+      const passC = computePassId(passSecret, 'SSO', 'Dr. Neha Kulkarni', '919820077889', 0);
+      // Intentional mismatch (e.g., created with old spelling or manual override) — MUST keep file Pass ID verbatim
+      const mismatchedPassD = 'SSO9999zzz';
+
+      const csvText = [
+        'Name,Phone,Pass ID,Invite sent at,RSVP,RSVP at,QR pass sent at,Reminder sent at,Checked in at,Checked in by',
+        `"Dr.   Asha Mehta",919820011223,${passA},"2026-12-11 10:00:00",Yes,"2026-12-11 11:15:00","2026-12-11 11:16:00",,,`,
+        `"Dr. Vikram Patel",919820044556,${passB},"11/12/2026 10:05 AM",No,"11/12/2026 12:00 PM",,,,`,
+        `"Dr. Neha Kulkarni",919820077889,${passC},"11 Dec 2026, 10:10",,,"",12 Dec 2026 09:00,,`,
+        `"Dr. Rohan Joshi",919820099001,${mismatchedPassD},"2026-12-11 10:20:00",yes,"2026-12-11 13:00:00","2026-12-11 13:01:00",,,`,
+      ].join('\n');
+
+      // Upload via multipart/form-data just like the UI modal
+      const formData = new FormData();
+      formData.append('file', new Blob([csvText], { type: 'text/csv' }), 'previous_export.csv');
+
+      const importRes = await fetch(`${apiBase}/api/organiser/events/${ev.id}/guests/import-previous`, {
+        method: 'POST',
+        body: formData,
+      });
+      expect(importRes.status).toBe(200);
+      const importJson = (await importRes.json()) as {
+        ok: boolean;
+        summary: {
+          totalRows: number;
+          imported: number;
+          updated: number;
+          invitesSent: number;
+          saidYes: number;
+          saidNo: number;
+          qrPassesSent: number;
+          remindersSent: number;
+          checkedIn: number;
+          passIdTotal: number;
+          passIdMatched: number;
+          passIdMismatchCount: number;
+          passIdMismatches: Array<{ name: string; filePassId: string; expectedPassId: string }>;
+        };
+      };
+
+      expect(importJson.ok).toBe(true);
+      expect(importJson.summary.imported).toBe(4);
+      expect(importJson.summary.updated).toBe(0);
+      expect(importJson.summary.invitesSent).toBe(4);
+      expect(importJson.summary.saidYes).toBe(2);
+      expect(importJson.summary.saidNo).toBe(1);
+      expect(importJson.summary.qrPassesSent).toBe(2);
+      expect(importJson.summary.remindersSent).toBe(1);
+      expect(importJson.summary.checkedIn).toBe(0);
+      expect(importJson.summary.passIdTotal).toBe(4);
+      expect(importJson.summary.passIdMatched).toBe(3);
+      expect(importJson.summary.passIdMismatchCount).toBe(1);
+      expect(importJson.summary.passIdMismatches[0]).toMatchObject({
+        name: 'Dr. Rohan Joshi',
+        filePassId: mismatchedPassD,
+      });
+
+      // Verify Rule 2, 4 & 5 in DB
+      const rohan = db
+        .prepare('SELECT * FROM guests WHERE event_id = ? AND phone = ?')
+        .get(ev.id, '919820099001') as GuestRow;
+      expect(rohan.pass_id).toBe(mismatchedPassD);
+      expect(rohan.pass_status).toBe('sent');
+      expect(rohan.rsvp).toBe('yes');
+      expect(rohan.pass_at).toBe('2026-12-11T07:31:00.000Z');
+
+      const asha = db
+        .prepare('SELECT * FROM guests WHERE event_id = ? AND phone = ?')
+        .get(ev.id, '919820011223') as GuestRow;
+      expect(asha.invite_at).toBe('2026-12-11T04:30:00.000Z'); // 10:00 IST -> 04:30 UTC
+      expect(asha.rsvp_at).toBe('2026-12-11T05:45:00.000Z');
+      expect(asha.pass_claimed_for_rsvp_at).toBe('2026-12-11T05:45:00.000Z');
+
+      // Zero WhatsApp messages logged or batches queued
+      const logCount = (db.prepare('SELECT COUNT(*) AS c FROM message_logs').get() as { c: number }).c;
+      const batchCount = (db.prepare('SELECT COUNT(*) AS c FROM send_batches').get() as { c: number }).c;
+      expect(logCount).toBe(0);
+      expect(batchCount).toBe(0);
+
+      // Neither Asha nor Rohan may ever be auto-sent a QR pass again
+      expect(claimPassForYes(db, asha.id, asha.rsvp_at ?? '')).toBe(false);
+      expect(claimPassForYes(db, rohan.id, rohan.rsvp_at ?? '')).toBe(false);
+      const pendingQrCount = (
+        db
+          .prepare(
+            "SELECT COUNT(*) AS c FROM guests WHERE event_id = ? AND rsvp = 'yes' AND pass_status = 'not_sent'",
+          )
+          .get(ev.id) as { c: number }
+      ).c;
+      expect(pendingQrCount).toBe(0);
+
+      // Verify Rule 6: advance statuses on existing rows, re-run CSV import -> zero duplicates & zero downgrades
+      const newerRsvpIso = '2026-12-15T10:00:00.000Z';
+      const gateCheckinIso = '2026-12-20T09:00:00.000Z';
+      db.prepare(
+        `UPDATE guests
+         SET invite_status = 'delivered',
+             pass_status = 'read',
+             checked_in_at = ?,
+             checked_in_by = 'Main Desk'
+         WHERE id = ?`,
+      ).run(gateCheckinIso, asha.id);
+
+      db.prepare(
+        `UPDATE guests
+         SET rsvp = 'yes',
+             rsvp_at = ?,
+             invite_status = 'read'
+         WHERE id = ?`,
+      ).run(
+        newerRsvpIso,
+        (db.prepare('SELECT id FROM guests WHERE event_id = ? AND phone = ?').get(ev.id, '919820044556') as { id: number }).id,
+      );
+
+      const rerunSummary = importPreviousToolCsv(db, ev, csvText, {
+        passIdSecret: passSecret,
+        actor: 'organiser@test',
+      });
+      expect(rerunSummary.imported).toBe(0);
+      expect(rerunSummary.updated).toBe(4);
+      const totalGuestsAfterRerun = (
+        db.prepare('SELECT COUNT(*) AS c FROM guests WHERE event_id = ?').get(ev.id) as { c: number }
+      ).c;
+      expect(totalGuestsAfterRerun).toBe(4);
+
+      const ashaAfter = db.prepare('SELECT * FROM guests WHERE id = ?').get(asha.id) as GuestRow;
+      expect(ashaAfter.invite_status).toBe('delivered');
+      expect(ashaAfter.pass_status).toBe('read');
+      expect(ashaAfter.checked_in_at).toBe(gateCheckinIso);
+      expect(ashaAfter.checked_in_by).toBe('Main Desk');
+
+      const vikramAfter = db
+        .prepare('SELECT * FROM guests WHERE event_id = ? AND phone = ?')
+        .get(ev.id, '919820044556') as GuestRow;
+      expect(vikramAfter.rsvp).toBe('yes'); // Newer 'yes' was NOT overwritten by older CSV 'No'
+      expect(vikramAfter.rsvp_at).toBe(newerRsvpIso);
+      expect(vikramAfter.invite_status).toBe('read');
+
+      // Verify Rule 2 & 8: Door scanner accepts bare imported Pass IDs in uppercase or lowercase and returns Welcome
+      const loginRes = await fetch(`${apiBase}/api/scan/${ev.slug}/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: DEFAULT_SCANNER_PIN, staffName: 'Andheri Gate 1' }),
+      });
+      expect(loginRes.status).toBe(200);
+      const { token: staffToken } = (await loginRes.json()) as { token: string };
+
+      // Scan Neha's imported Pass ID in ALL LOWERCASE and Rohan's mismatched Pass ID in UPPERCASE
+      const nehaScanRes = await fetch(`${apiBase}/api/scan/${ev.slug}/checkin`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${staffToken}`,
+        },
+        body: JSON.stringify({ passId: passC.toLowerCase() }),
+      });
+      expect(nehaScanRes.status).toBe(200);
+      const nehaScan = (await nehaScanRes.json()) as { outcome: string; name?: string; passId?: string };
+      expect(nehaScan.outcome).toBe('welcome');
+      expect(nehaScan.passId).toBe(passC);
+
+      const rohanScanRes = await fetch(`${apiBase}/api/scan/${ev.slug}/checkin`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${staffToken}`,
+        },
+        body: JSON.stringify({ passId: mismatchedPassD.toUpperCase() }),
+      });
+      expect(rohanScanRes.status).toBe(200);
+      const rohanScan = (await rohanScanRes.json()) as { outcome: string; name?: string; passId?: string };
+      expect(rohanScan.outcome).toBe('welcome');
+      expect(rohanScan.passId).toBe(mismatchedPassD);
+
+      // Re-scanning lowercase passC should now recognize already_checked_in
+      const dupScanRes = await fetch(`${apiBase}/api/scan/${ev.slug}/checkin`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${staffToken}`,
+        },
+        body: JSON.stringify({ passId: passC.toUpperCase() }),
+      });
+      expect(dupScanRes.status).toBe(200);
+      expect(((await dupScanRes.json()) as { outcome: string }).outcome).toBe('already_checked_in');
+
+      // Pass PNG route also resolves case-insensitively
+      const pngRes = await fetch(`${apiBase}/pass/${passC.toLowerCase()}.png`);
+      expect(pngRes.status).toBe(200);
+      expect(pngRes.headers.get('content-type')).toContain('image/png');
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
 
 
 
