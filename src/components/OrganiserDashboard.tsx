@@ -1442,7 +1442,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         ? 'no_image'
         : currentEvent.hasUploadedPersonalInviteImage
           ? 'custom_upload'
-          : 'no_image';
+          : matchedTpl?.headerFormat === 'IMAGE'
+            ? 'custom_upload'
+            : 'no_image';
     setPiSelectedGuests(initial);
     setPiSearch('');
     setPiSearchResults(guests.slice(0, 25));
@@ -1488,6 +1490,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
     if (matched.headerFormat === 'NONE' || matched.headerFormat === 'TEXT') {
       setPiHeaderMode('no_image');
+    } else if (matched.headerFormat === 'IMAGE') {
+      // A template with a picture at the top must be sent with a picture, or WhatsApp drops it.
+      setPiHeaderMode((prev) => (prev === 'no_image' ? 'custom_upload' : prev));
     }
   }, [personalInviteOpen, piTemplateName, tlTemplates]);
 
@@ -5415,7 +5420,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     <option value="guest_name_and_note">{'Guest name + note ({{1}}, {{2}})'}</option>
                   </select>
                   <p className="text-[11px] text-[#656c78] mt-1">
-                    Sent from <span className="font-semibold">Personalised invite (CSV)</span> — if this template already has its own image saved in Tubelight, pick &ldquo;Template&apos;s own Tubelight image / No image&rdquo; there.
+                    Sent from <span className="font-semibold">Personalised invite (CSV)</span> — if this template has a picture at the top, pick &ldquo;Upload personalised image&rdquo; and upload the picture there.
                   </p>
                 </div>
               </div>
@@ -7900,8 +7905,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     } else if (tpl.headerFormat === 'IMAGE') {
                       if (piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage) {
                         setPiHeaderMode('custom_upload');
-                      } else if (piHeaderMode === 'invite_image') {
-                        setPiHeaderMode('no_image');
+                      } else if (piHeaderMode === 'no_image' || piHeaderMode === 'invite_image') {
+                        // A picture template must go out with a picture, or WhatsApp drops it.
+                        setPiHeaderMode('custom_upload');
                       }
                     } else if (piHeaderMode === 'invite_image') {
                       setPiHeaderMode('no_image');
@@ -8029,7 +8035,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       onChange={(e) => setPiHeaderMode(e.target.value as PersonalInviteHeaderMode)}
                       className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs"
                     >
-                      <option value="no_image">Template&apos;s own Tubelight image / No image</option>
+                      <option value="no_image">No image (only for templates without a picture)</option>
                       <option value="custom_upload">Upload personalised image (PNG / JPEG)</option>
                       <option value="guest_qr_pass">Guest&apos;s own scannable QR Pass PNG</option>
                       <option value="custom_url">Custom header image URL</option>
