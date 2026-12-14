@@ -1,6 +1,10 @@
 import type Database from 'better-sqlite3';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
+import { getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 import { nowUtcIso } from './time.ts';
 
 export interface OrganiserRequest extends Request {
@@ -18,12 +22,83 @@ export interface StaffRequest extends Request {
   };
 }
 
+export interface OrganiserMiddlewareOptions {
+  requireFirebaseAuth?: boolean;
+  verifyIdTokenOverride?: (token: string) => Promise<{ uid: string; email?: string; email_verified?: boolean }>;
+}
+
+let cachedFirebaseProjectId: string | null | undefined;
+
+function getConfiguredFirebaseProjectId(): string | null {
+  if (cachedFirebaseProjectId !== undefined) return cachedFirebaseProjectId;
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: unknown };
+      const pid = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+      if (pid && pid !== 'remixed-project-id') {
+        cachedFirebaseProjectId = pid;
+        return pid;
+      }
+    }
+  } catch {
+    // ignore malformed config
+  }
+  cachedFirebaseProjectId = null;
+  return null;
+}
+
+function getFirebaseAdminAuth() {
+  const projectId = getConfiguredFirebaseProjectId();
+  if (!projectId) return null;
+  const existing = getApps().find((a) => a.name === 'sso-events-verifier');
+  const app = existing ?? initializeApp({ projectId }, 'sso-events-verifier');
+  return getAuth(app);
+}
+
 export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function createOrganiserMiddleware(_db: Database.Database) {
-  return (req: OrganiserRequest, _res: Response, next: NextFunction): void => {
+export function createOrganiserMiddleware(_db: Database.Database, options: OrganiserMiddlewareOptions = {}) {
+  const requireAuth = Boolean(options.requireFirebaseAuth);
+
+  return async (req: OrganiserRequest, res: Response, next: NextFunction): Promise<void> => {
+    const authHeader = req.headers.authorization;
+    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+
+    if (token) {
+      try {
+        const decoded = options.verifyIdTokenOverride
+          ? await options.verifyIdTokenOverride(token)
+          : await getFirebaseAdminAuth()?.verifyIdToken(token);
+
+        if (!decoded) {
+          res.status(503).json({ error: 'Firebase authentication verifier is not configured on the server.' });
+          return;
+        }
+        if (!decoded.email || decoded.email_verified !== true) {
+          res.status(403).json({ error: 'Please sign in with a verified Google account.' });
+          return;
+        }
+        req.organiser = {
+          uid: decoded.uid,
+          email: decoded.email.toLowerCase(),
+          role: 'owner',
+        };
+        next();
+        return;
+      } catch {
+        res.status(401).json({ error: 'Your Google sign-in session expired. Please sign in again.' });
+        return;
+      }
+    }
+
+    if (requireAuth) {
+      res.status(401).json({ error: 'Please sign in with Google to access the organiser dashboard.' });
+      return;
+    }
+
     req.organiser = {
       uid: 'organiser',
       email: 'Organiser',

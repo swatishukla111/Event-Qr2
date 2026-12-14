@@ -826,7 +826,9 @@ describe('SSO Events Core Guarantees', () => {
       expect(code).toContain("TAB_NAME: \"qr_invite\"");
       expect(code).toContain("'Name', 'Phone Number', 'Invite status (RSVP)', 'QR sent'");
       expect(code).toContain("'Pass ID', 'Checked in', 'Check-in time', 'Checked in by'");
-      expect(code).toContain("'Reminder Sent', 'Remarks'");
+      expect(code).toContain("'Reminder Sent', 'Remarks', 'Check-in Welcome', 'Thank-you Sent'");
+      expect(code).toContain('CHECKIN_WELCOME: 10');
+      expect(code).toContain('THANKYOU_SENT: 11');
       expect(code).toContain('LockService.getScriptLock()');
       expect(code).toContain('CacheService.getScriptCache()');
       expect(code).toContain('300');
@@ -1119,31 +1121,46 @@ describe('SSO Events Core Guarantees', () => {
          WHERE id = ?`,
       ).run(`http://127.0.0.1:${bridgeAddr.port}`, eventId);
 
-      // Guest has needs_sheet_sync = 1 initially -> pushUpdatesToAppsScript sends QR sent status
+      // Guest has needs_sheet_sync = 1 initially -> pushUpdatesToAppsScript sends QR sent, Check-in Welcome & Thank-you Sent statuses
       db.prepare(
-        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, rsvp, invite_status, pass_status, pass_at, needs_sheet_sync, created_at, updated_at)
-         VALUES (?, 'Dr. Kavita Mehta', '919820444555', '9820444555', 'SSO4455abc', 'yes', 'sent', 'sent', ?, 1, ?, ?)`,
-      ).run(eventId, now, now, now);
+        `INSERT INTO guests
+         (event_id, name, phone, phone_last10, pass_id, rsvp, invite_status, pass_status, pass_at, checkin_msg_status, checkin_msg_at, thankyou_status, thankyou_at, needs_sheet_sync, created_at, updated_at)
+         VALUES (?, 'Dr. Kavita Mehta', '919820444555', '9820444555', 'SSO4455abc', 'yes', 'sent', 'sent', ?, 'sent', ?, 'delivered', ?, 1, ?, ?)`,
+      ).run(eventId, now, now, now, now, now);
 
       const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow;
       const code = generateAppsScriptCode(ev, 'https://events.example.org');
       expect(code).toContain("body.action === 'sync_updates'");
       expect(code).toContain('handleToolSyncPush_');
+      expect(code).toContain("'Check-in Welcome', 'Thank-you Sent'");
 
       const pushed = await pushUpdatesToAppsScript(db, ev);
       expect(pushed).toBe(1);
       const sentPayload = capturedAppsScriptPayload as Record<string, unknown> | null;
       expect(sentPayload?.action).toBe('sync_updates');
-      const pushedUpdates = sentPayload?.updates as Array<{ qrSent: string; passId: string }>;
+      const pushedUpdates = sentPayload?.updates as Array<{
+        qrSent: string;
+        passId: string;
+        checkinWelcome: string;
+        thankyouSent: string;
+      }>;
       expect(pushedUpdates?.[0]?.passId).toBe('SSO4455abc');
       expect(pushedUpdates?.[0]?.qrSent).toBeTruthy();
+      expect(pushedUpdates?.[0]?.checkinWelcome).toBeTruthy();
+      expect(pushedUpdates?.[0]?.thankyouSent).toBeTruthy();
 
+      let updatedHeaderRow: string[] = [];
       // Now simulate Google Sheets REST API where Pass ID is already in sheet, needs_sheet_sync is 0,
-      // but 'QR sent' cell in sheet is STILL blank -> syncGoogleSheetForEvent MUST detect the cell diff and write it!
+      // and legacy 10-column sheet is missing Check-in Welcome / Thank-you Sent headers & values
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
         if (url.includes('fields=sheets.properties.title')) {
           return new Response(JSON.stringify({ sheets: [{ properties: { title: 'qr_invite' } }] }), { status: 200 });
+        }
+        if (url.includes('/values/') && init?.method === 'PUT') {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as { values?: string[][] };
+          updatedHeaderRow = parsed.values?.[0] ?? [];
+          return new Response(JSON.stringify({ updatedCells: updatedHeaderRow.length }), { status: 200 });
         }
         if (url.includes('/values/') && (!init?.method || init.method === 'GET')) {
           return new Response(
@@ -1179,8 +1196,13 @@ describe('SSO Events Core Guarantees', () => {
 
       const syncOut = await syncGoogleSheetForEvent(db, ev, 'fake-oauth-token', 'secret-1', 'test@sso.org');
       expect(syncOut.mirrored).toBe(1);
+      expect(updatedHeaderRow.slice(-2)).toEqual(['Check-in Welcome', 'Thank-you Sent']);
       const qrCellUpdate = capturedSheetBatch.find((c) => c.range === "'qr_invite'!D2");
+      const welcomeCellUpdate = capturedSheetBatch.find((c) => c.range === "'qr_invite'!K2");
+      const thankyouCellUpdate = capturedSheetBatch.find((c) => c.range === "'qr_invite'!L2");
       expect(qrCellUpdate?.values?.[0]?.[0]).toBeTruthy();
+      expect(welcomeCellUpdate?.values?.[0]?.[0]).toBeTruthy();
+      expect(thankyouCellUpdate?.values?.[0]?.[0]).toBeTruthy();
     } finally {
       globalThis.fetch = originalFetch;
       db.close();
@@ -1817,7 +1839,500 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('enforces Firebase Google ID tokens when requireFirebaseAuth is enabled and restores full backups over pristine default seed', async () => {
+    const db = createDatabase(':memory:');
+    ensureDefaultEvent(db);
+
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, {
+      passIdSecret: 'test-pass-secret-for-auth',
+      webhookToken: 'test-webhook-token-for-auth',
+      requireFirebaseAuth: true,
+      verifyIdTokenOverride: async (token: string) => {
+        if (token === 'valid-google-token') {
+          return { uid: 'uid-google-123', email: 'Doctor.Admin@Hospital.org', email_verified: true };
+        }
+        if (token === 'unverified-google-token') {
+          return { uid: 'uid-unverified', email: 'unverified@hospital.org', email_verified: false };
+        }
+        throw new Error('Invalid token');
+      },
+    });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // 1. Missing token -> 401
+      const noTokenRes = await fetch(`${apiBase}/api/organiser/me`);
+      expect(noTokenRes.status).toBe(401);
+
+      // 2. Invalid/expired token -> 401
+      const badTokenRes = await fetch(`${apiBase}/api/organiser/me`, {
+        headers: { Authorization: 'Bearer expired-token' },
+      });
+      expect(badTokenRes.status).toBe(401);
+
+      // 3. Unverified email -> 403
+      const unverifiedRes = await fetch(`${apiBase}/api/organiser/me`, {
+        headers: { Authorization: 'Bearer unverified-google-token' },
+      });
+      expect(unverifiedRes.status).toBe(403);
+
+      // 4. Verified Google account -> 200 and pristine default seed detected
+      const meRes = await fetch(`${apiBase}/api/organiser/me`, {
+        headers: { Authorization: 'Bearer valid-google-token' },
+      });
+      expect(meRes.status).toBe(200);
+      const meJson = (await meRes.json()) as {
+        email: string;
+        isPristineDefault: boolean;
+        totalGuests: number;
+      };
+      expect(meJson.email).toBe('doctor.admin@hospital.org');
+      expect(meJson.isPristineDefault).toBe(true);
+      expect(meJson.totalGuests).toBe(0);
+
+      // 5. Restore backup replaces blank default seed and preserves all extended templates & guest fields
+      const restoreRes = await fetch(`${apiBase}/api/organiser/restore-backup`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid-google-token',
+        },
+        body: JSON.stringify({
+          replacePristineDefault: true,
+          events: [
+            {
+              slug: 'oncology-annual-2026',
+              name: 'Oncology Annual Summit 2026',
+              payload: {
+                slug: 'oncology-annual-2026',
+                name: 'Oncology Annual Summit 2026',
+                status: 'live',
+                templateInvite: 'invite_v2',
+                templatePass: 'pass_v2',
+                templateReminder: 'rem_1',
+                templateReminder2: 'rem_2',
+                templateReminder3: 'rem_3',
+                templateCheckin: 'welcome_door',
+                sendOnCheckin: true,
+                templateThankyou: 'thankyou_v1',
+                sendConcurrency: 4,
+                appsScriptUrl: 'https://script.google.com/macros/s/test/exec',
+              },
+              guests: [
+                {
+                  name: 'Dr. Kavita Rao',
+                  phone: '919820112233',
+                  passId: 'LEGACY9001xyz',
+                  rsvp: 'yes',
+                  rsvpAt: '2026-12-10T10:00:00.000Z',
+                  inviteStatus: 'delivered',
+                  passStatus: 'sent',
+                  reminderStatus: 'delivered',
+                  reminderCount: 2,
+                  reminder1At: '2026-12-11T08:00:00.000Z',
+                  reminder2At: '2026-12-12T08:00:00.000Z',
+                  checkinMsgStatus: 'sent',
+                  checkinMsgAt: '2026-12-13T05:00:00.000Z',
+                  thankyouStatus: 'delivered',
+                  thankyouAt: '2026-12-13T12:00:00.000Z',
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      expect(restoreRes.status).toBe(200);
+      const restoreJson = (await restoreRes.json()) as { restoredEvents: number; restoredGuests: number };
+      expect(restoreJson.restoredEvents).toBe(1);
+      expect(restoreJson.restoredGuests).toBe(1);
+
+      const evListRes = await fetch(`${apiBase}/api/organiser/events`, {
+        headers: { Authorization: 'Bearer valid-google-token' },
+      });
+      const evList = (await evListRes.json()) as { events: Array<Record<string, unknown>> };
+      expect(evList.events).toHaveLength(1);
+      expect(evList.events[0].slug).toBe('oncology-annual-2026');
+      expect(evList.events[0].templateReminder2).toBe('rem_2');
+      expect(evList.events[0].templateReminder3).toBe('rem_3');
+      expect(evList.events[0].templateCheckin).toBe('welcome_door');
+      expect(evList.events[0].sendOnCheckin).toBe(true);
+      expect(evList.events[0].templateThankyou).toBe('thankyou_v1');
+      expect(evList.events[0].sendConcurrency).toBe(4);
+      expect(evList.events[0].appsScriptUrl).toBe('https://script.google.com/macros/s/test/exec');
+
+      const restoredGuest = db
+        .prepare('SELECT pass_id, reminder_count, checkin_msg_status, thankyou_status FROM guests WHERE phone = ?')
+        .get('919820112233') as {
+        pass_id: string;
+        reminder_count: number;
+        checkin_msg_status: string;
+        thankyou_status: string;
+      };
+      expect(restoredGuest.pass_id).toBe('LEGACY9001xyz');
+      expect(restoredGuest.reminder_count).toBe(2);
+      expect(restoredGuest.checkin_msg_status).toBe('sent');
+      expect(restoredGuest.thankyou_status).toBe('delivered');
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('preserves existing Sheet/Bridge Pass IDs and keeps Pass ID stable across letter-casing guest edits', async () => {
+    const db = createDatabase(':memory:');
+    const evId = seedTestEvent(db, 'live');
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, {
+      passIdSecret: 'different-random-secret',
+      webhookToken: 'test-webhook',
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // 1. Bridge sync with pre-existing Pass ID on sheet preserves that exact Pass ID
+      const bridgeRes = processBridgeSync(db, ev, 'different-random-secret', {
+        fullSnapshot: false,
+        dirtyOnly: false,
+        rows: [
+          {
+            rowIndex: 2,
+            name: 'dr. kavita rao',
+            phone: '9820777888',
+            passId: 'SSO7788abc',
+            remarks: 'Speaker',
+          },
+        ],
+      });
+      expect(bridgeRes.imported).toBe(1);
+      const guest = db.prepare('SELECT * FROM guests WHERE event_id = ?').get(evId) as GuestRow;
+      expect(guest.pass_id).toBe('SSO7788abc');
+
+      // 2. Editing capitalization ('dr. kavita rao' -> 'Dr. Kavita Rao') keeps the exact same Pass ID
+      const patchRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests/${guest.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Dr. Kavita Rao',
+          phone: '919820777888',
+          remarks: 'Keynote Speaker',
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patchJson = (await patchRes.json()) as { passIdChanged: boolean; guest: { passId: string } };
+      expect(patchJson.passIdChanged).toBe(false);
+      expect(patchJson.guest.passId).toBe('SSO7788abc');
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('never re-appends guests whose rows were removed from the connected Google Sheet (untouched or already invited)', async () => {
+    const db = createDatabase(':memory:');
+    const evId = seedTestEvent(db, 'live');
+    db.prepare("UPDATE events SET sheet_id = 'sheet-del-test-123', sheet_tab = 'qr_invite' WHERE id = ?").run(evId);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+    const now = new Date().toISOString();
+
+    // Seed: 1 untouched guest previously synced to row 2, 1 invited guest previously synced to row 3, 1 staying guest at row 4,
+    // and 1 brand-new tool-only guest never added to the sheet yet.
+    db.prepare(
+      `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, sheet_row_index, invite_status, rsvp, created_at, updated_at)
+       VALUES
+       (?, 'Dr. Sheet Removed Untouched', '919820111001', '9820111001', 'SSO1001aaa', 2, 'not_invited', '', ?, ?),
+       (?, 'Dr. Sheet Removed Invited', '919820111002', '9820111002', 'SSO1002bbb', 3, 'sent', '', ?, ?),
+       (?, 'Dr. Staying Guest', '919820111003', '9820111003', 'SSO1003ccc', 4, 'sent', 'yes', ?, ?),
+       (?, 'Dr. New Tool Only', '919820111004', '9820111004', 'SSO1004ddd', NULL, 'not_invited', '', ?, ?)`,
+    ).run(evId, now, now, evId, now, now, evId, now, now, evId, now, now);
+
+    const appendedRowsHistory: unknown[][][] = [];
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('fields=sheets.properties.title')) {
+          return new Response(JSON.stringify({ sheets: [{ properties: { title: 'qr_invite' } }] }), { status: 200 });
+        }
+        if (url.includes('/values/') && url.includes(':append')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { values?: unknown[][] };
+          appendedRowsHistory.push(parsed.values ?? []);
+          return new Response(
+            JSON.stringify({ updates: { updatedRange: "'qr_invite'!A3:L3" } }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/values/') && (!init?.method || init.method === 'GET')) {
+          // Sheet now ONLY contains Dr. Staying Guest (rows for Untouched & Invited were deleted by the user in Google Sheets)
+          return new Response(
+            JSON.stringify({
+              values: [
+                [
+                  'Name',
+                  'Phone Number',
+                  'Invite status (RSVP)',
+                  'QR sent',
+                  'Pass ID',
+                  'Checked in',
+                  'Check-in time',
+                  'Checked in by',
+                  'Reminder Sent',
+                  'Remarks',
+                  'Check-in Welcome',
+                  'Thank-you Sent',
+                ],
+                ['Dr. Staying Guest', '919820111003', 'Yes', '', 'SSO1003ccc', 'FALSE', '', '', '', '', '', ''],
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes(':batchUpdate')) {
+          return new Response(JSON.stringify({ totalUpdatedCells: 0 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch;
+
+      // Sync #1: Only Dr. New Tool Only is appended; the two sheet-deleted rows MUST NOT be re-appended!
+      const sync1 = await syncGoogleSheetForEvent(db, ev, 'fake-token', 'secret-1', 'organiser@sso.org');
+      expect(sync1.removedUntouched).toBe(1);
+      expect(sync1.appendedToSheet).toBe(1);
+      expect(appendedRowsHistory).toHaveLength(1);
+      expect(appendedRowsHistory[0]).toHaveLength(1);
+      expect(appendedRowsHistory[0][0][0]).toBe('Dr. New Tool Only');
+
+      expect(db.prepare('SELECT id FROM guests WHERE pass_id = ?').get('SSO1001aaa')).toBeUndefined();
+      const keptExcluded = db.prepare('SELECT sheet_excluded, sheet_row_index FROM guests WHERE pass_id = ?').get('SSO1002bbb') as {
+        sheet_excluded: number;
+        sheet_row_index: number | null;
+      };
+      expect(keptExcluded.sheet_excluded).toBe(1);
+      expect(keptExcluded.sheet_row_index).toBeNull();
+
+      // Sync #2 (assuming user sees New Tool Only on row 3, still deleted Untouched & Invited): zero appends!
+      const updatedEv = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+      appendedRowsHistory.length = 0;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('fields=sheets.properties.title')) {
+          return new Response(JSON.stringify({ sheets: [{ properties: { title: 'qr_invite' } }] }), { status: 200 });
+        }
+        if (url.includes('/values/') && url.includes(':append')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { values?: unknown[][] };
+          appendedRowsHistory.push(parsed.values ?? []);
+          return new Response(JSON.stringify({}), { status: 200 });
+        }
+        if (url.includes('/values/') && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              values: [
+                [
+                  'Name',
+                  'Phone Number',
+                  'Invite status (RSVP)',
+                  'QR sent',
+                  'Pass ID',
+                  'Checked in',
+                  'Check-in time',
+                  'Checked in by',
+                  'Reminder Sent',
+                  'Remarks',
+                  'Check-in Welcome',
+                  'Thank-you Sent',
+                ],
+                ['Dr. Staying Guest', '919820111003', 'Yes', '', 'SSO1003ccc', 'FALSE', '', '', '', '', '', ''],
+                ['Dr. New Tool Only', '919820111004', '', '', 'SSO1004ddd', 'FALSE', '', '', '', '', '', ''],
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch;
+
+      const sync2 = await syncGoogleSheetForEvent(db, updatedEv, 'fake-token', 'secret-1', 'organiser@sso.org');
+      expect(sync2.appendedToSheet).toBe(0);
+      expect(appendedRowsHistory).toHaveLength(0);
+
+      // Apps Script Bridge sync also omits sheet_excluded rows so Apps Script does not re-append them
+      const bridgeRes = processBridgeSync(db, updatedEv, 'secret-1', {
+        fullSnapshot: true,
+        dirtyOnly: false,
+        rows: [
+          { rowIndex: 2, name: 'Dr. Staying Guest', phone: '919820111003', passId: 'SSO1003ccc', rsvp: 'Yes' },
+          { rowIndex: 3, name: 'Dr. New Tool Only', phone: '919820111004', passId: 'SSO1004ddd', rsvp: '' },
+        ],
+      });
+      expect(bridgeRes.updates.some((u) => u.passId === 'SSO1002bbb')).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      db.close();
+    }
+  });
+
+  it('fixes unreceived invites on previous-tool import, supports history-only mark-invited, and sends personalised invites scannable at the door', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-personal-secret', webhookToken: 'test-webhook' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+
+      // 1. CSV exported with "Invite status (RSVP)" & "Invite Status" headers + blank invite inferred from RSVP/QR/checkin + untouched row
+      const sheetLikeCsv = [
+        'Name,Phone Number,Invite status (RSVP),QR sent,Pass ID,Checked in,Remarks',
+        'Dr. Alpha,919820222001,delivered,,SSO2001aaa,FALSE,Speaker',
+        'Dr. Beta,919820222002,Yes,12 Dec 2026 10:00,SSO2002bbb,FALSE,',
+        'Dr. Gamma,919820222003,,12 Dec 2026 10:05,SSO2003ccc,FALSE,',
+        'Dr. Delta,919820222004,,,SSO2004ddd,FALSE,No timestamp column',
+      ].join('\n');
+
+      const summaryInferred = importPreviousToolCsv(db, ev, sheetLikeCsv, {
+        passIdSecret: 'test-personal-secret',
+        actor: 'organiser@sso.org',
+      });
+      expect(summaryInferred.invitesSent).toBe(3); // Alpha (delivered), Beta (Yes), Gamma (QR sent inferred)
+      expect(summaryInferred.saidYes).toBe(1);
+
+      // Re-run with assumeAllInvited: true -> Delta is also marked invited with 0 WhatsApp sends
+      const summaryAll = importPreviousToolCsv(db, ev, sheetLikeCsv, {
+        passIdSecret: 'test-personal-secret',
+        actor: 'organiser@sso.org',
+        assumeAllInvited: true,
+      });
+      expect(summaryAll.invitesSent).toBe(4);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM message_logs').get() as { c: number }).c).toBe(0);
+
+      // 2. Test mark-invited endpoint on fresh unreceived/failed guests
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, created_at, updated_at)
+         VALUES
+         (?, 'Dr. Unreceived 1', '919820333001', '9820333001', 'SSO3001aaa', 'not_invited', ?, ?),
+         (?, 'Dr. Failed 2', '919820333002', '9820333002', 'SSO3002bbb', 'failed', ?, ?)`,
+      ).run(evId, now, now, evId, now, now);
+
+      const selectedRow = db.prepare('SELECT id FROM guests WHERE pass_id = ?').get('SSO3002bbb') as { id: number };
+      const markSelRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests/mark-invited`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'selected', guestIds: [selectedRow.id] }),
+      });
+      expect(markSelRes.status).toBe(200);
+      const markSelJson = (await markSelRes.json()) as { updatedCount: number; counts: { inviteUnreceived: number } };
+      expect(markSelJson.updatedCount).toBe(1);
+      expect(markSelJson.counts.inviteUnreceived).toBe(1);
+
+      const markAllRes = await fetch(`${apiBase}/api/organiser/events/${evId}/guests/mark-invited`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'all_unreceived' }),
+      });
+      expect(markAllRes.status).toBe(200);
+      const markAllJson = (await markAllRes.json()) as { updatedCount: number; counts: { inviteUnreceived: number } };
+      expect(markAllJson.updatedCount).toBe(1);
+      expect(markAllJson.counts.inviteUnreceived).toBe(0);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM message_logs').get() as { c: number }).c).toBe(0);
+
+      // Verify Pass IDs untouched
+      expect(
+        (db.prepare('SELECT pass_id FROM guests WHERE id = ?').get(selectedRow.id) as { pass_id: string }).pass_id,
+      ).toBe('SSO3002bbb');
+
+      // 3. Send personalised invite (in practice mode) with guest_name_and_note + guest_qr_pass to already-invited Dr. Alpha & Dr. Beta
+      db.prepare('UPDATE events SET practice_mode = 1 WHERE id = ?').run(evId);
+      const alpha = db.prepare('SELECT id, pass_id FROM guests WHERE pass_id = ?').get('SSO2001aaa') as {
+        id: number;
+        pass_id: string;
+      };
+      const beta = db.prepare('SELECT id, pass_id FROM guests WHERE pass_id = ?').get('SSO2002bbb') as {
+        id: number;
+        pass_id: string;
+      };
+
+      const persRes = await fetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestIds: [alpha.id, beta.id],
+          templateName: 'sso_vip_personal_invite',
+          templateLanguage: 'en',
+          bodyVarsMode: 'guest_name_and_note',
+          personalNote: 'Honoured to invite you as Guest of Honour.',
+          headerMode: 'guest_qr_pass',
+          saveAsEventDefault: true,
+        }),
+      });
+      expect(persRes.status).toBe(200);
+      const persJson = (await persRes.json()) as {
+        ok: boolean;
+        mode: string;
+        sentCount: number;
+        failedCount: number;
+        event: { templateInvitePersonal: string; templateInvitePersonalBodyVars: string };
+      };
+      expect(persJson.ok).toBe(true);
+      expect(persJson.mode).toBe('immediate');
+      expect(persJson.sentCount).toBe(2);
+      expect(persJson.failedCount).toBe(0);
+      expect(persJson.event.templateInvitePersonal).toBe('sso_vip_personal_invite');
+      expect(persJson.event.templateInvitePersonalBodyVars).toBe('guest_name_and_note');
+
+      // Verify logs recorded exact personalised template & Alpha pass_status updated from guest_qr_pass header
+      const persLogs = db
+        .prepare("SELECT template_name FROM message_logs WHERE event_id = ? AND template_name = 'sso_vip_personal_invite'")
+        .all(evId) as Array<{ template_name: string }>;
+      expect(persLogs).toHaveLength(2);
+
+      const alphaAfter = db.prepare('SELECT pass_id, pass_status FROM guests WHERE id = ?').get(alpha.id) as {
+        pass_id: string;
+        pass_status: string;
+      };
+      expect(alphaAfter.pass_id).toBe('SSO2001aaa');
+      expect(alphaAfter.pass_status).toBe('practice');
+
+      // 4. Verify door scanner checks in Dr. Alpha with the exact same Pass ID
+      const scanLogin = await fetch(`${apiBase}/api/scan/${ev.slug}/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: ev.staff_pin, staffName: 'VIP Gate' }),
+      });
+      const { token } = (await scanLogin.json()) as { token: string };
+      const checkinRes = await fetch(`${apiBase}/api/scan/${ev.slug}/checkin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ passId: alphaAfter.pass_id }),
+      });
+      expect(checkinRes.status).toBe(200);
+      const checkinJson = (await checkinRes.json()) as { outcome: string; name: string };
+      expect(checkinJson.outcome).toBe('welcome');
+      expect(checkinJson.name).toBe('Dr. Alpha');
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
+
 
 
 

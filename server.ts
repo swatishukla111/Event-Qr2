@@ -19,7 +19,7 @@ async function startServer() {
   const webhookToken = getOrCreateSecret(db, 'webhook_token', 'WEBHOOK_TOKEN', 24);
   ensureDefaultEvent(db);
 
-  registerAppRoutes(app, db, { passIdSecret, webhookToken, localPort: port });
+  registerAppRoutes(app, db, { passIdSecret, webhookToken, localPort: port, requireFirebaseAuth: true });
 
   startBackgroundWorkers(db, () => getPublicBaseUrl());
   startSheetsBackgroundPoller(db, passIdSecret);

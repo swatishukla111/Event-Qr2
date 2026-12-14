@@ -8,7 +8,14 @@ import {
   type GuestRow,
 } from './db.ts';
 import { cleanGuestName, cleanPhoneNumber } from './domain.ts';
-import { formatInviteRsvpCell, formatQrSentCell, formatReminderCell, isGuestCompletelyUntouched } from './sheets.ts';
+import {
+  formatCheckinWelcomeCell,
+  formatInviteRsvpCell,
+  formatQrSentCell,
+  formatReminderCell,
+  formatThankyouCell,
+  isGuestCompletelyUntouched,
+} from './sheets.ts';
 import { formatIst, nowUtcIso } from './time.ts';
 
 export interface SignedCheckinNote {
@@ -88,6 +95,8 @@ export interface BridgeSyncResult {
     checkedInBy: string;
     reminderSent: string;
     remarks: string;
+    checkinWelcome: string;
+    thankyouSent: string;
   }>;
   deletedKeys: Array<{ nameLower: string; phoneLast10: string; passId: string }>;
   syncedAtIst: string;
@@ -119,10 +128,12 @@ export function processBridgeSync(
   const existingGuests = db.prepare('SELECT * FROM guests WHERE event_id = ?').all(event.id) as GuestRow[];
   const byKey = new Map<string, GuestRow>();
   const byPassId = new Map<string, GuestRow>();
+  const byPassIdLower = new Map<string, GuestRow>();
   const byPhone10 = new Map<string, GuestRow[]>();
   for (const g of existingGuests) {
     byKey.set(`${g.name.trim().toLowerCase()}|${g.phone_last10}`, g);
     byPassId.set(g.pass_id, g);
+    byPassIdLower.set(g.pass_id.toLowerCase(), g);
     const list = byPhone10.get(g.phone_last10) ?? [];
     list.push(g);
     byPhone10.set(g.phone_last10, list);
@@ -150,8 +161,11 @@ export function processBridgeSync(
         (phoneHits.length === 1 ? phoneHits[0] : undefined);
       if (existing) {
         seenKeys.add(`${existing.name.trim().toLowerCase()}|${existing.phone_last10}`);
-        if (r.rowIndex && existing.sheet_row_index !== r.rowIndex) {
-          db.prepare('UPDATE guests SET sheet_row_index = ? WHERE id = ?').run(r.rowIndex, existing.id);
+        if ((r.rowIndex && existing.sheet_row_index !== r.rowIndex) || existing.sheet_excluded !== 0) {
+          db.prepare('UPDATE guests SET sheet_row_index = ?, sheet_excluded = 0 WHERE id = ?').run(
+            r.rowIndex ?? existing.sheet_row_index,
+            existing.id,
+          );
         }
         // Safety rule: old Yes/No sitting in a row before an invite was sent is ignored/wiped
         if (existing.invite_status === 'not_invited' && existing.rsvp === '' && r.rsvp && r.rsvp.trim() !== '') {
@@ -166,14 +180,23 @@ export function processBridgeSync(
         continue;
       }
 
-      const { passId, attempt } = generateUniquePassIdForEvent(
-        db,
-        passIdSecret,
-        event.id,
-        event.pass_prefix,
-        name,
-        cleaned.phone,
-      );
+      const sheetPassId = String(r.passId ?? '').trim();
+      let passId = '';
+      let attempt = 0;
+      if (/^[A-Za-z0-9_-]{4,32}$/.test(sheetPassId) && !byPassIdLower.has(sheetPassId.toLowerCase())) {
+        passId = sheetPassId;
+      } else {
+        const alloc = generateUniquePassIdForEvent(
+          db,
+          passIdSecret,
+          event.id,
+          event.pass_prefix,
+          name,
+          cleaned.phone,
+        );
+        passId = alloc.passId;
+        attempt = alloc.attempt;
+      }
 
       // Safety rule: adding a row in the sheet creates a Pass ID only; NEVER sends messages and ignores any stale RSVP
       const info = db
@@ -198,6 +221,7 @@ export function processBridgeSync(
       const inserted = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(info.lastInsertRowid)) as GuestRow;
       byKey.set(key, inserted);
       byPassId.set(inserted.pass_id, inserted);
+      byPassIdLower.set(inserted.pass_id.toLowerCase(), inserted);
       const list = byPhone10.get(inserted.phone_last10) ?? [];
       list.push(inserted);
       byPhone10.set(inserted.phone_last10, list);
@@ -231,13 +255,26 @@ export function processBridgeSync(
       repliesCollected++;
     }
 
-    // Safety rule: row removed from sheet removes guest from tool ONLY if nothing was ever sent to them
+    // Safety rule: row removed from sheet removes guest from tool if untouched,
+    // or marks sheet_excluded = 1 so active/invited guests are not re-appended back into the sheet.
     if (input.fullSnapshot) {
+      const lastSyncIso = event.sheet_last_sync_at || '';
+      const sheetHasExistingRows = seenKeys.size > 0;
       for (const g of existingGuests) {
         const key = `${g.name.trim().toLowerCase()}|${g.phone_last10}`;
-        if (g.sheet_row_index != null && !seenKeys.has(key) && isGuestCompletelyUntouched(g)) {
+        if (seenKeys.has(key) || g.sheet_excluded === 1) continue;
+        const wasInSheet =
+          g.sheet_row_index != null ||
+          (Boolean(lastSyncIso) && g.created_at <= lastSyncIso && sheetHasExistingRows);
+        if (!wasInSheet) continue;
+
+        if (isGuestCompletelyUntouched(g)) {
           db.prepare('DELETE FROM guests WHERE id = ? AND event_id = ?').run(g.id, event.id);
           removedUntouched++;
+        } else {
+          db.prepare('UPDATE guests SET sheet_excluded = 1, sheet_row_index = NULL, needs_sheet_sync = 0 WHERE id = ?').run(
+            g.id,
+          );
         }
       }
     }
@@ -248,8 +285,8 @@ export function processBridgeSync(
   // Flow 2: tool -> sheet updates (dirty-only by default for 20k+ performance)
   const latestGuests = (
     input.dirtyOnly
-      ? db.prepare('SELECT * FROM guests WHERE event_id = ? AND needs_sheet_sync = 1 ORDER BY id ASC LIMIT 500').all(event.id)
-      : db.prepare('SELECT * FROM guests WHERE event_id = ? ORDER BY id ASC LIMIT 5000').all(event.id)
+      ? db.prepare('SELECT * FROM guests WHERE event_id = ? AND sheet_excluded = 0 AND needs_sheet_sync = 1 ORDER BY id ASC LIMIT 500').all(event.id)
+      : db.prepare('SELECT * FROM guests WHERE event_id = ? AND sheet_excluded = 0 ORDER BY id ASC LIMIT 5000').all(event.id)
   ) as GuestRow[];
 
   const updates = latestGuests.map((g) => ({
@@ -263,6 +300,8 @@ export function processBridgeSync(
     checkedInBy: g.checked_in_by ?? '',
     reminderSent: formatReminderCell(g),
     remarks: g.remarks,
+    checkinWelcome: formatCheckinWelcomeCell(g),
+    thankyouSent: formatThankyouCell(g),
   }));
 
   if (latestGuests.length > 0) {
@@ -363,7 +402,21 @@ const COL = {
   CHECKED_IN_BY: 7,
   REMINDER_SENT: 8,
   REMARKS: 9,
+  CHECKIN_WELCOME: 10,
+  THANKYOU_SENT: 11,
 };
+
+function ensureHeaders_(sh) {
+  const expected = ['Check-in Welcome', 'Thank-you Sent'];
+  const lastCol = Math.max(10, sh.getLastColumn());
+  const hdrs = sh.getRange(1, 1, 1, lastCol).getValues()[0];
+  if (String(hdrs[COL.CHECKIN_WELCOME] || '').trim() !== expected[0]) {
+    sh.getRange(1, COL.CHECKIN_WELCOME + 1).setValue(expected[0]);
+  }
+  if (String(hdrs[COL.THANKYOU_SENT] || '').trim() !== expected[1]) {
+    sh.getRange(1, COL.THANKYOU_SENT + 1).setValue(expected[1]);
+  }
+}
 
 function getSheet_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -373,8 +426,10 @@ function getSheet_() {
     sh.appendRow([
       'Name', 'Phone Number', 'Invite status (RSVP)', 'QR sent',
       'Pass ID', 'Checked in', 'Check-in time', 'Checked in by',
-      'Reminder Sent', 'Remarks'
+      'Reminder Sent', 'Remarks', 'Check-in Welcome', 'Thank-you Sent'
     ]);
+  } else if (sh.getLastRow() >= 1) {
+    ensureHeaders_(sh);
   }
   return sh;
 }
@@ -470,16 +525,21 @@ function syncWithTool() {
           u.checkedInBy,
           u.reminderSent
         ]]);
+        sh.getRange(rowNum, COL.CHECKIN_WELCOME + 1, 1, 2).setValues([[
+          u.checkinWelcome || '',
+          u.thankyouSent || ''
+        ]]);
       } else {
         toAppend.push([
           u.name, u.phone, u.inviteRsvp, u.qrSent, u.passId,
-          u.checkedIn, u.checkInTime, u.checkedInBy, u.reminderSent, u.remarks || ''
+          u.checkedIn, u.checkInTime, u.checkedInBy, u.reminderSent, u.remarks || '',
+          u.checkinWelcome || '', u.thankyouSent || ''
         ]);
       }
     });
 
     if (toAppend.length > 0) {
-      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 10).setValues(toAppend);
+      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 12).setValues(toAppend);
     }
   } finally {
     lock.releaseLock();
@@ -529,17 +589,22 @@ function handleToolSyncPush_(body) {
           u.checkedInBy,
           u.reminderSent
         ]]);
+        sh.getRange(rowNum, COL.CHECKIN_WELCOME + 1, 1, 2).setValues([[
+          u.checkinWelcome || '',
+          u.thankyouSent || ''
+        ]]);
         updatedCount++;
       } else {
         toAppend.push([
           u.name, u.phone, u.inviteRsvp, u.qrSent, u.passId,
-          u.checkedIn, u.checkInTime, u.checkedInBy, u.reminderSent, u.remarks || ''
+          u.checkedIn, u.checkInTime, u.checkedInBy, u.reminderSent, u.remarks || '',
+          u.checkinWelcome || '', u.thankyouSent || ''
         ]);
       }
     });
 
     if (toAppend.length > 0) {
-      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 10).setValues(toAppend);
+      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 12).setValues(toAppend);
     }
     return jsonOut_({ ok: true, updated: updatedCount, appended: toAppend.length });
   } finally {

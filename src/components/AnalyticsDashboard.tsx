@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Activity, RefreshCw, ShieldAlert, TrendingUp, Users } from 'lucide-react';
+import { apiFetch } from '../lib/firebase.ts';
 import type { AnalyticsSummary, EventItem } from '../types.ts';
 
 interface AnalyticsDashboardProps {
@@ -20,7 +21,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({ event, r
 
   const loadAnalytics = useCallback(async () => {
     try {
-      const res = await fetch(`/api/organiser/events/${event.id}/analytics`, { credentials: 'include' });
+      const res = await apiFetch(`/api/organiser/events/${event.id}/analytics`);
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Could not load analytics.');
       setData(json as AnalyticsSummary);

@@ -22,6 +22,8 @@ export const SHEET_COLUMNS = [
   'Checked in by',
   'Reminder Sent',
   'Remarks',
+  'Check-in Welcome',
+  'Thank-you Sent',
 ] as const;
 
 const MIRROR_HEADERS = [
@@ -32,6 +34,8 @@ const MIRROR_HEADERS = [
   'Check-in time',
   'Checked in by',
   'Reminder Sent',
+  'Check-in Welcome',
+  'Thank-you Sent',
 ];
 
 export function extractSpreadsheetId(raw: string): string {
@@ -82,6 +86,32 @@ export function formatInviteRsvpCell(guest: GuestRow): string {
   if (guest.rsvp === 'no') return 'No';
   if (guest.invite_status === 'not_invited') return '';
   return guest.invite_status;
+}
+
+export function formatCheckinWelcomeCell(guest: GuestRow): string {
+  if (
+    guest.checkin_msg_status === 'sent' ||
+    guest.checkin_msg_status === 'delivered' ||
+    guest.checkin_msg_status === 'read'
+  ) {
+    return formatIst(guest.checkin_msg_at) || 'Yes';
+  }
+  if (guest.checkin_msg_status === 'practice') return `Practice (${formatIst(guest.checkin_msg_at)})`;
+  if (guest.checkin_msg_status === 'failed') return 'Failed';
+  return '';
+}
+
+export function formatThankyouCell(guest: GuestRow): string {
+  if (
+    guest.thankyou_status === 'sent' ||
+    guest.thankyou_status === 'delivered' ||
+    guest.thankyou_status === 'read'
+  ) {
+    return formatIst(guest.thankyou_at) || 'Yes';
+  }
+  if (guest.thankyou_status === 'practice') return `Practice (${formatIst(guest.thankyou_at)})`;
+  if (guest.thankyou_status === 'failed') return 'Failed';
+  return '';
 }
 
 export function isGuestCompletelyUntouched(g: GuestRow): boolean {
@@ -307,10 +337,12 @@ export async function syncGoogleSheetForEvent(
   const existingGuests = db.prepare('SELECT * FROM guests WHERE event_id = ?').all(event.id) as GuestRow[];
   const existingKeyMap = new Map<string, GuestRow>();
   const existingPassMap = new Map<string, GuestRow>();
+  const existingPassLowerMap = new Map<string, GuestRow>();
   const existingPhone10Map = new Map<string, GuestRow[]>();
   for (const g of existingGuests) {
     existingKeyMap.set(`${g.name.trim().toLowerCase()}|${g.phone_last10}`, g);
     existingPassMap.set(g.pass_id, g);
+    existingPassLowerMap.set(g.pass_id.toLowerCase(), g);
     const list = existingPhone10Map.get(g.phone_last10) ?? [];
     list.push(g);
     existingPhone10Map.set(g.phone_last10, list);
@@ -356,8 +388,8 @@ export async function syncGoogleSheetForEvent(
       skippedDuplicates++;
       matchedGuestIds.add(existingGuest.id);
       seenKeysInSheet.add(`${existingGuest.name.trim().toLowerCase()}|${existingGuest.phone_last10}`);
-      if (existingGuest.sheet_row_index !== r + 1) {
-        db.prepare('UPDATE guests SET sheet_row_index = ? WHERE id = ?').run(r + 1, existingGuest.id);
+      if (existingGuest.sheet_row_index !== r + 1 || existingGuest.sheet_excluded !== 0) {
+        db.prepare('UPDATE guests SET sheet_row_index = ?, sheet_excluded = 0 WHERE id = ?').run(r + 1, existingGuest.id);
       }
       rowMapping.set(r + 1, existingGuest);
       continue;
@@ -370,14 +402,23 @@ export async function syncGoogleSheetForEvent(
     }
 
     // Safety rule: old Yes/No sitting in a new sheet row before any invite is ignored/wiped; never triggers send.
-    const { passId, attempt } = generateUniquePassIdForEvent(
-      db,
-      passIdSecret,
-      event.id,
-      event.pass_prefix,
-      rawName,
-      cleaned.phone,
-    );
+    // Preserve valid existing Pass ID on the sheet row if not already assigned to another guest in this event.
+    let passId = '';
+    let attempt = 0;
+    if (/^[A-Za-z0-9_-]{4,32}$/.test(sheetPassId) && !existingPassLowerMap.has(sheetPassId.toLowerCase())) {
+      passId = sheetPassId;
+    } else {
+      const alloc = generateUniquePassIdForEvent(
+        db,
+        passIdSecret,
+        event.id,
+        event.pass_prefix,
+        rawName,
+        cleaned.phone,
+      );
+      passId = alloc.passId;
+      attempt = alloc.attempt;
+    }
 
     const rawRemarks = remarksColIdx !== -1 ? String(rowArr[remarksColIdx] ?? '').trim() : '';
 
@@ -392,17 +433,37 @@ export async function syncGoogleSheetForEvent(
     const inserted = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(insertInfo.lastInsertRowid)) as GuestRow;
     existingKeyMap.set(dupKey, inserted);
     existingPassMap.set(inserted.pass_id, inserted);
+    existingPassLowerMap.set(inserted.pass_id.toLowerCase(), inserted);
     matchedGuestIds.add(inserted.id);
     rowMapping.set(r + 1, inserted);
     imported++;
   }
 
-  // Safety rule: row removed from sheet removes guest from tool ONLY if nothing was ever sent to them
+  // Safety rule: row removed from sheet removes guest from tool if untouched,
+  // or excludes them from re-appearing in the sheet if invites/passes were already sent.
+  const removedOrExcludedIds = new Set<number>();
+  const lastSyncIso = event.sheet_last_sync_at || '';
+  const sheetHasExistingRows = matchedGuestIds.size > 0 || rows.length > 1;
   for (const g of existingGuests) {
-    if (!matchedGuestIds.has(g.id) && g.sheet_row_index != null && isGuestCompletelyUntouched(g)) {
+    if (matchedGuestIds.has(g.id)) continue;
+    if (g.sheet_excluded === 1) {
+      removedOrExcludedIds.add(g.id);
+      continue;
+    }
+    const wasInSheet =
+      g.sheet_row_index != null ||
+      (Boolean(lastSyncIso) && g.created_at <= lastSyncIso && sheetHasExistingRows);
+    if (!wasInSheet) continue;
+
+    removedOrExcludedIds.add(g.id);
+    if (isGuestCompletelyUntouched(g)) {
       db.prepare('DELETE FROM guests WHERE id = ? AND event_id = ?').run(g.id, event.id);
       existingKeyMap.delete(`${g.name.trim().toLowerCase()}|${g.phone_last10}`);
       removedUntouched++;
+    } else {
+      db.prepare('UPDATE guests SET sheet_excluded = 1, sheet_row_index = NULL, needs_sheet_sync = 0 WHERE id = ?').run(
+        g.id,
+      );
     }
   }
 
@@ -420,6 +481,8 @@ export async function syncGoogleSheetForEvent(
     const expectedCheckInTime = formatIst(guest.checked_in_at);
     const expectedCheckedInBy = guest.checked_in_by ?? '';
     const expectedReminder = formatReminderCell(guest);
+    const expectedCheckinWelcome = formatCheckinWelcomeCell(guest);
+    const expectedThankyou = formatThankyouCell(guest);
 
     const getCellStr = (headerName: string) => {
       const idx = mirrorColMap.get(headerName);
@@ -433,7 +496,9 @@ export async function syncGoogleSheetForEvent(
       normalizeSheetBool(getCellStr('Checked in')) !== expectedCheckedIn ||
       getCellStr('Check-in time') !== expectedCheckInTime.trim() ||
       getCellStr('Checked in by') !== expectedCheckedInBy.trim() ||
-      getCellStr('Reminder Sent') !== expectedReminder.trim();
+      getCellStr('Reminder Sent') !== expectedReminder.trim() ||
+      getCellStr('Check-in Welcome') !== expectedCheckinWelcome.trim() ||
+      getCellStr('Thank-you Sent') !== expectedThankyou.trim();
 
     if (guest.needs_sheet_sync !== 1 && !anyCellDiffers) continue;
 
@@ -445,6 +510,8 @@ export async function syncGoogleSheetForEvent(
       ['Check-in time', expectedCheckInTime],
       ['Checked in by', expectedCheckedInBy],
       ['Reminder Sent', expectedReminder],
+      ['Check-in Welcome', expectedCheckinWelcome],
+      ['Thank-you Sent', expectedThankyou],
     ];
 
     for (const [headerName, val] of colValues) {
@@ -483,8 +550,10 @@ export async function syncGoogleSheetForEvent(
     }
   }
 
-  // Append doctors added directly in the tool (not yet present in sheet)
-  const toolOnlyGuests = existingGuests.filter((g) => !matchedGuestIds.has(g.id));
+  // Append doctors added directly in the tool (not yet present in sheet and not removed from sheet)
+  const toolOnlyGuests = existingGuests.filter(
+    (g) => !matchedGuestIds.has(g.id) && !removedOrExcludedIds.has(g.id) && g.sheet_excluded !== 1,
+  );
   let appendedToSheet = 0;
   if (toolOnlyGuests.length > 0) {
     const rowsToAppend = toolOnlyGuests.map((g) => {
@@ -503,11 +572,15 @@ export async function syncGoogleSheetForEvent(
       setCol('Check-in time', formatIst(g.checked_in_at));
       setCol('Checked in by', g.checked_in_by ?? '');
       setCol('Reminder Sent', formatReminderCell(g));
+      setCol('Check-in Welcome', formatCheckinWelcomeCell(g));
+      setCol('Thank-you Sent', formatThankyouCell(g));
       return out;
     });
 
+    let nextSheetRow = rows.length + 1;
     for (let i = 0; i < rowsToAppend.length; i += 500) {
       const chunkRows = rowsToAppend.slice(i, i + 500);
+      const chunkGuests = toolOnlyGuests.slice(i, i + 500);
       const appendRes = await fetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(`'${tab}'!A1`)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
         {
@@ -524,6 +597,16 @@ export async function syncGoogleSheetForEvent(
         const errText = await appendRes.text();
         throw new Error(`Sheet append rows error (${appendRes.status}): ${errText.slice(0, 180)}`);
       }
+      const appendJson = (await appendRes.json().catch(() => ({}))) as {
+        updates?: { updatedRange?: string };
+      };
+      const rangeMatch = String(appendJson.updates?.updatedRange ?? '').match(/![A-Z]+(\d+):/i);
+      const startRowNum = rangeMatch ? Number.parseInt(rangeMatch[1], 10) : nextSheetRow;
+      const stmtRowIdx = db.prepare('UPDATE guests SET sheet_row_index = ?, sheet_excluded = 0 WHERE id = ?');
+      for (let j = 0; j < chunkGuests.length; j++) {
+        stmtRowIdx.run(startRowNum + j, chunkGuests[j].id);
+      }
+      nextSheetRow = startRowNum + chunkGuests.length;
       appendedToSheet += chunkRows.length;
     }
   }
@@ -561,9 +644,9 @@ export async function pushUpdatesToAppsScript(
 
   const dirty = (
     options?.pushAll
-      ? db.prepare('SELECT * FROM guests WHERE event_id = ? ORDER BY id ASC LIMIT 2000').all(event.id)
+      ? db.prepare('SELECT * FROM guests WHERE event_id = ? AND sheet_excluded = 0 ORDER BY id ASC LIMIT 2000').all(event.id)
       : db
-          .prepare('SELECT * FROM guests WHERE event_id = ? AND needs_sheet_sync = 1 ORDER BY id ASC LIMIT 250')
+          .prepare('SELECT * FROM guests WHERE event_id = ? AND sheet_excluded = 0 AND needs_sheet_sync = 1 ORDER BY id ASC LIMIT 250')
           .all(event.id)
   ) as GuestRow[];
   if (dirty.length === 0) return 0;
@@ -579,6 +662,8 @@ export async function pushUpdatesToAppsScript(
     checkedInBy: g.checked_in_by ?? '',
     reminderSent: formatReminderCell(g),
     remarks: g.remarks,
+    checkinWelcome: formatCheckinWelcomeCell(g),
+    thankyouSent: formatThankyouCell(g),
   }));
 
   const res = await fetch(url, {

@@ -33,20 +33,22 @@ export interface EventRow {
   pass_artwork_mime: string | null;
   pass_layout_json: string;
   template_invite: string;
-  template_invite_body_vars: 'none' | 'guest_name';
+  template_invite_body_vars: 'none' | 'guest_name' | 'guest_name_and_note';
+  template_invite_personal: string;
+  template_invite_personal_body_vars: 'none' | 'guest_name' | 'guest_name_and_note';
   template_pass: string;
-  template_pass_body_vars: 'none' | 'guest_name';
+  template_pass_body_vars: 'none' | 'guest_name' | 'guest_name_and_note';
   template_reminder: string;
-  template_reminder_body_vars: 'none' | 'guest_name';
+  template_reminder_body_vars: 'none' | 'guest_name' | 'guest_name_and_note';
   template_reminder_2: string;
-  template_reminder_2_body_vars: 'none' | 'guest_name';
+  template_reminder_2_body_vars: 'none' | 'guest_name' | 'guest_name_and_note';
   template_reminder_3: string;
-  template_reminder_3_body_vars: 'none' | 'guest_name';
+  template_reminder_3_body_vars: 'none' | 'guest_name' | 'guest_name_and_note';
   template_checkin: string;
-  template_checkin_body_vars: 'none' | 'guest_name';
+  template_checkin_body_vars: 'none' | 'guest_name' | 'guest_name_and_note';
   send_on_checkin: number;
   template_thankyou: string;
-  template_thankyou_body_vars: 'none' | 'guest_name';
+  template_thankyou_body_vars: 'none' | 'guest_name' | 'guest_name_and_note';
   template_language: string;
   daily_cap: number | null;
   send_rate_ms: number;
@@ -100,6 +102,7 @@ export interface GuestRow {
   last_result: string;
   sheet_row_index: number | null;
   needs_sheet_sync: number;
+  sheet_excluded: number;
   created_at: string;
   updated_at: string;
 }
@@ -149,6 +152,8 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       pass_layout_json TEXT NOT NULL,
       template_invite TEXT NOT NULL DEFAULT 'sso_andheri_invite_ver4',
       template_invite_body_vars TEXT NOT NULL DEFAULT 'none',
+      template_invite_personal TEXT NOT NULL DEFAULT '',
+      template_invite_personal_body_vars TEXT NOT NULL DEFAULT 'guest_name',
       template_pass TEXT NOT NULL DEFAULT 'sso_andheri_pass_attendance_confirm_v3',
       template_pass_body_vars TEXT NOT NULL DEFAULT 'guest_name',
       template_reminder TEXT NOT NULL DEFAULT '',
@@ -215,6 +220,7 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       last_result TEXT NOT NULL DEFAULT '',
       sheet_row_index INTEGER,
       needs_sheet_sync INTEGER NOT NULL DEFAULT 0,
+      sheet_excluded INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE(event_id, pass_id)
@@ -301,6 +307,7 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       failed_count INTEGER NOT NULL DEFAULT 0,
       deferred_count INTEGER NOT NULL DEFAULT 0,
       started_by TEXT NOT NULL,
+      meta_json TEXT NOT NULL DEFAULT '{}',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -389,6 +396,19 @@ export function createDatabase(dbFilePath?: string): Database.Database {
   if (!eventCols.has('bridge_token')) {
     db.exec("ALTER TABLE events ADD COLUMN bridge_token TEXT NOT NULL DEFAULT ''");
   }
+  if (!eventCols.has('template_invite_personal')) {
+    db.exec("ALTER TABLE events ADD COLUMN template_invite_personal TEXT NOT NULL DEFAULT ''");
+  }
+  if (!eventCols.has('template_invite_personal_body_vars')) {
+    db.exec("ALTER TABLE events ADD COLUMN template_invite_personal_body_vars TEXT NOT NULL DEFAULT 'guest_name'");
+  }
+
+  const batchCols = new Set(
+    (db.prepare('PRAGMA table_info(send_batches)').all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  if (!batchCols.has('meta_json')) {
+    db.exec("ALTER TABLE send_batches ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'");
+  }
 
   const guestCols = new Set(
     (db.prepare('PRAGMA table_info(guests)').all() as Array<{ name: string }>).map((c) => c.name),
@@ -416,6 +436,9 @@ export function createDatabase(dbFilePath?: string): Database.Database {
   }
   if (!guestCols.has('thankyou_at')) {
     db.exec('ALTER TABLE guests ADD COLUMN thankyou_at TEXT');
+  }
+  if (!guestCols.has('sheet_excluded')) {
+    db.exec('ALTER TABLE guests ADD COLUMN sheet_excluded INTEGER NOT NULL DEFAULT 0');
   }
 
   // Ensure every existing event has a bridge_token and default qr_invite tab if still default legacy 'qr+invite' with empty sheet_id
@@ -784,6 +807,8 @@ export function getDefaultEventPayload(name = 'SSO Andheri Centre Inauguration')
     pass_layout_json: JSON.stringify(DEFAULT_PASS_LAYOUT),
     template_invite: 'sso_andheri_invite_ver4',
     template_invite_body_vars: 'none' as const,
+    template_invite_personal: '',
+    template_invite_personal_body_vars: 'guest_name' as const,
     template_pass: 'sso_andheri_pass_attendance_confirm_v3',
     template_pass_body_vars: 'guest_name' as const,
     template_reminder: '',

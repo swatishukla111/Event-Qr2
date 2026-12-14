@@ -49,7 +49,33 @@ function normalizeHeaderKey(raw: unknown): string {
 function isTruthyHistoryMarker(raw: string): boolean {
   const s = raw.trim().toLowerCase();
   if (!s) return false;
-  return !new Set(['-', 'null', 'na', 'n/a', 'no', 'false', '0', 'not sent', 'not_sent', 'not invited', 'not_invited', 'none']).has(s);
+  return !new Set([
+    '-',
+    'null',
+    'na',
+    'n/a',
+    'no',
+    'false',
+    '0',
+    'not sent',
+    'not_sent',
+    'not invited',
+    'not_invited',
+    'none',
+    'waiting',
+    'pending',
+    'failed',
+  ]).has(s);
+}
+
+function parseExplicitMessageStatus(raw: string): 'read' | 'delivered' | 'sent' | 'practice' | 'failed' | '' {
+  const s = raw.trim().toLowerCase();
+  if (s === 'read') return 'read';
+  if (s === 'delivered') return 'delivered';
+  if (s === 'sent' || s === 'accepted' || s === 'invited' || s === 'yes' || s === 'true' || s === '1') return 'sent';
+  if (s === 'practice') return 'practice';
+  if (s === 'failed') return 'failed';
+  return '';
 }
 
 function parseRsvpValue(raw: string): '' | 'yes' | 'no' {
@@ -111,12 +137,15 @@ interface ParsedLegacyRow {
   phoneLast10: string;
   passId: string;
   inviteSent: boolean;
+  inviteStatus: 'not_invited' | 'sent' | 'delivered' | 'read' | 'practice';
   inviteAt: string | null;
   rsvp: '' | 'yes' | 'no';
   rsvpAt: string | null;
   passSent: boolean;
+  passStatus: 'not_sent' | 'sent' | 'delivered' | 'read' | 'practice';
   passAt: string | null;
   reminderSent: boolean;
+  reminderStatus: 'not_sent' | 'sent' | 'delivered' | 'read' | 'practice';
   reminderAt: string | null;
   checkedIn: boolean;
   checkedInAt: string | null;
@@ -130,6 +159,7 @@ export function importPreviousToolCsv(
   options: {
     passIdSecret: string;
     actor: string;
+    assumeAllInvited?: boolean;
   },
 ): LegacyImportSummary {
   const cleanText = String(csvText ?? '').replace(/^\uFEFF/, '');
@@ -147,12 +177,54 @@ export function importPreviousToolCsv(
   const idxName = findColumnIndex(headers, ['name', 'guest name', 'doctor name', 'full name']);
   const idxPhone = findColumnIndex(headers, ['phone', 'phone number', 'mobile', 'mobile number', 'whatsapp', 'whatsapp number']);
   const idxPassId = findColumnIndex(headers, ['pass id', 'passid']);
-  const idxInviteAt = findColumnIndex(headers, ['invite sent at', 'invite at', 'invited at', 'invite time', 'invite time ist']);
+  const idxInviteAt = findColumnIndex(headers, [
+    'invite sent at',
+    'invite at',
+    'invited at',
+    'invite time',
+    'invite time ist',
+    'invite time (ist)',
+  ]);
+  const idxInviteStatus = findColumnIndex(headers, [
+    'invite status',
+    'invite status (rsvp)',
+    'invite status rsvp',
+    'invite sent',
+    'invited',
+    'invite',
+    'invitation status',
+    'invitation sent',
+    'invitation sent at',
+  ]);
   const idxRsvp = findColumnIndex(headers, ['rsvp', 'rsvp status']);
-  const idxRsvpAt = findColumnIndex(headers, ['rsvp at', 'rsvp time', 'rsvp time ist']);
-  const idxPassAt = findColumnIndex(headers, ['qr pass sent at', 'qr sent at', 'pass sent at', 'qr pass time', 'pass at', 'qr sent']);
-  const idxReminderAt = findColumnIndex(headers, ['reminder sent at', 'reminder at', 'reminder time', 'reminder time ist']);
-  const idxCheckedInAt = findColumnIndex(headers, ['checked in at', 'checked in time', 'check in time', 'checked in time ist']);
+  const idxRsvpAt = findColumnIndex(headers, ['rsvp at', 'rsvp time', 'rsvp time ist', 'rsvp time (ist)']);
+  const idxPassAt = findColumnIndex(headers, [
+    'qr pass sent at',
+    'qr sent at',
+    'pass sent at',
+    'qr pass time',
+    'qr pass time (ist)',
+    'pass at',
+    'qr sent',
+  ]);
+  const idxPassStatus = findColumnIndex(headers, ['qr pass status', 'pass status']);
+  const idxReminderAt = findColumnIndex(headers, [
+    'reminder sent at',
+    'reminder at',
+    'reminder time',
+    'reminder time ist',
+    'reminder time (ist)',
+    'reminder sent',
+  ]);
+  const idxReminderStatus = findColumnIndex(headers, ['reminder status']);
+  const idxCheckedInAt = findColumnIndex(headers, [
+    'checked in at',
+    'checked in time',
+    'checked in time (ist)',
+    'check in time',
+    'checked in time ist',
+    'checked in',
+  ]);
   const idxCheckedInBy = findColumnIndex(headers, ['checked in by', 'check in by', 'scanned by', 'staff']);
 
   if (idxName === -1 || idxPhone === -1 || idxPassId === -1) {
@@ -209,26 +281,72 @@ export function importPreviousToolCsv(
     }
 
     const rawInviteAt = idxInviteAt !== -1 ? String(rawRow[idxInviteAt] ?? '').trim() : '';
-    const inviteAt = parseIstTimestampToUtcIso(rawInviteAt);
-    const inviteSent = Boolean(inviteAt || isTruthyHistoryMarker(rawInviteAt));
+    const rawInviteStatus = idxInviteStatus !== -1 ? String(rawRow[idxInviteStatus] ?? '').trim() : '';
+    const inviteAt = parseIstTimestampToUtcIso(rawInviteAt) ?? parseIstTimestampToUtcIso(rawInviteStatus);
+    const parsedInviteExplicit = parseExplicitMessageStatus(rawInviteStatus);
 
-    const rawRsvp = idxRsvp !== -1 ? String(rawRow[idxRsvp] ?? '').trim() : '';
-    const rsvp = parseRsvpValue(rawRsvp);
+    const rawRsvpDirect = idxRsvp !== -1 ? String(rawRow[idxRsvp] ?? '').trim() : '';
+    // Support combined "Invite status (RSVP)" column containing Yes / No when no separate RSVP column is present
+    const rsvp =
+      parseRsvpValue(rawRsvpDirect) ||
+      (idxRsvp === -1 && idxInviteStatus !== -1 ? parseRsvpValue(rawInviteStatus) : '');
     const rawRsvpAt = idxRsvpAt !== -1 ? String(rawRow[idxRsvpAt] ?? '').trim() : '';
     const rsvpAt = parseIstTimestampToUtcIso(rawRsvpAt);
 
     const rawPassAt = idxPassAt !== -1 ? String(rawRow[idxPassAt] ?? '').trim() : '';
+    const rawPassStatus = idxPassStatus !== -1 ? String(rawRow[idxPassStatus] ?? '').trim() : '';
     const passAt = parseIstTimestampToUtcIso(rawPassAt);
-    const passSent = Boolean(passAt || isTruthyHistoryMarker(rawPassAt));
+    const parsedPassExplicit = parseExplicitMessageStatus(rawPassStatus || rawPassAt);
+    const passSent = Boolean(
+      passAt ||
+        (parsedPassExplicit && parsedPassExplicit !== 'failed') ||
+        isTruthyHistoryMarker(rawPassAt) ||
+        isTruthyHistoryMarker(rawPassStatus),
+    );
+    const passStatus: ParsedLegacyRow['passStatus'] = passSent
+      ? parsedPassExplicit === 'read' || parsedPassExplicit === 'delivered' || parsedPassExplicit === 'practice'
+        ? parsedPassExplicit
+        : 'sent'
+      : 'not_sent';
 
     const rawReminderAt = idxReminderAt !== -1 ? String(rawRow[idxReminderAt] ?? '').trim() : '';
+    const rawReminderStatus = idxReminderStatus !== -1 ? String(rawRow[idxReminderStatus] ?? '').trim() : '';
     const reminderAt = parseIstTimestampToUtcIso(rawReminderAt);
-    const reminderSent = Boolean(reminderAt || isTruthyHistoryMarker(rawReminderAt));
+    const parsedReminderExplicit = parseExplicitMessageStatus(rawReminderStatus || rawReminderAt);
+    const reminderSent = Boolean(
+      reminderAt ||
+        (parsedReminderExplicit && parsedReminderExplicit !== 'failed') ||
+        isTruthyHistoryMarker(rawReminderAt) ||
+        isTruthyHistoryMarker(rawReminderStatus),
+    );
+    const reminderStatus: ParsedLegacyRow['reminderStatus'] = reminderSent
+      ? parsedReminderExplicit === 'read' ||
+        parsedReminderExplicit === 'delivered' ||
+        parsedReminderExplicit === 'practice'
+        ? parsedReminderExplicit
+        : 'sent'
+      : 'not_sent';
 
     const rawCheckedInAt = idxCheckedInAt !== -1 ? String(rawRow[idxCheckedInAt] ?? '').trim() : '';
     const checkedInAt = parseIstTimestampToUtcIso(rawCheckedInAt);
     const checkedIn = Boolean(checkedInAt || isTruthyHistoryMarker(rawCheckedInAt));
     const checkedInBy = idxCheckedInBy !== -1 ? cleanGuestName(rawRow[idxCheckedInBy] ?? '') || null : null;
+
+    // Determine inviteSent from explicit timestamp/status, downstream interactions, or explicit assumeAllInvited flag
+    const inviteMarkerTrue =
+      Boolean(inviteAt) ||
+      (Boolean(parsedInviteExplicit) && parsedInviteExplicit !== 'failed') ||
+      isTruthyHistoryMarker(rawInviteAt) ||
+      isTruthyHistoryMarker(rawInviteStatus);
+    const hasDownstreamActivity = Boolean(rsvp || passSent || reminderSent || checkedIn);
+    const inviteSent = Boolean(inviteMarkerTrue || hasDownstreamActivity || options.assumeAllInvited);
+    const inviteStatus: ParsedLegacyRow['inviteStatus'] = inviteSent
+      ? parsedInviteExplicit === 'read' ||
+        parsedInviteExplicit === 'delivered' ||
+        parsedInviteExplicit === 'practice'
+        ? parsedInviteExplicit
+        : 'sent'
+      : 'not_invited';
 
     validRows.push({
       rowNum,
@@ -237,12 +355,15 @@ export function importPreviousToolCsv(
       phoneLast10: cleanedPhone.last10,
       passId: rawPassId,
       inviteSent,
+      inviteStatus,
       inviteAt,
       rsvp,
       rsvpAt,
       passSent,
+      passStatus,
       passAt,
       reminderSent,
+      reminderStatus,
       reminderAt,
       checkedIn,
       checkedInAt,
@@ -330,13 +451,13 @@ export function importPreviousToolCsv(
       }
 
       if (!existing) {
-        const inviteStatus = row.inviteSent ? 'sent' : 'not_invited';
+        const inviteStatus = row.inviteSent ? row.inviteStatus : 'not_invited';
         const inviteAt = row.inviteSent ? (row.inviteAt ?? now) : null;
-        const passStatus = row.passSent ? 'sent' : 'not_sent';
+        const passStatus = row.passSent ? row.passStatus : 'not_sent';
         const passAt = row.passSent ? (row.passAt ?? now) : null;
         const passClaimedForRsvpAt =
           row.rsvp === 'yes' && row.passSent ? (row.rsvpAt ?? passAt ?? now) : null;
-        const reminderStatus = row.reminderSent ? 'sent' : 'not_sent';
+        const reminderStatus = row.reminderSent ? row.reminderStatus : 'not_sent';
         const reminderAt = row.reminderSent ? (row.reminderAt ?? now) : null;
         const reminderCount = row.reminderSent ? 1 : 0;
         const reminder1At = row.reminderSent ? (row.reminderAt ?? now) : null;
@@ -381,14 +502,14 @@ export function importPreviousToolCsv(
       let nextInviteAt = existing.invite_at;
       if (row.inviteSent) {
         const incomingAt = row.inviteAt ?? existing.invite_at ?? now;
-        if (statusRank(existing.invite_status) >= 2) {
-          // Never downgrade 'delivered'/'read'/'sent'/'practice' back to 'sent'
+        if (statusRank(row.inviteStatus) > statusRank(existing.invite_status)) {
+          nextInviteStatus = row.inviteStatus;
+        } else if (statusRank(existing.invite_status) >= 2) {
           nextInviteStatus = existing.invite_status;
-          nextInviteAt = pickNewerIso(existing.invite_at, incomingAt);
         } else {
-          nextInviteStatus = 'sent';
-          nextInviteAt = pickNewerIso(existing.invite_at, incomingAt);
+          nextInviteStatus = row.inviteStatus;
         }
+        nextInviteAt = pickNewerIso(existing.invite_at, incomingAt);
       }
 
       // 2. RSVP

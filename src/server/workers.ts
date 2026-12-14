@@ -17,7 +17,7 @@ import {
 import { renderOrLoadPassPng } from './passRenderer.ts';
 import { scheduleImmediateSheetSync } from './sheets.ts';
 import { formatIst, getIstDayUtcBounds, nowUtcIso } from './time.ts';
-import { fetchTubelightDeliveryStatus, sendWhatsAppTemplate } from './tubelight.ts';
+import { fetchTubelightDeliveryStatus, sendWhatsAppTemplate, type TemplateBodyVarsMode } from './tubelight.ts';
 
 export function getPublicBaseUrl(fallbackBaseUrl?: string): string {
   const fromEnv = process.env['APP_URL']?.trim();
@@ -570,22 +570,88 @@ export async function applyGuestRsvpDecision(
   };
 }
 
+export interface PersonalisedInviteSendOptions {
+  templateNameOverride?: string;
+  templateLanguageOverride?: string;
+  bodyVarsModeOverride?: TemplateBodyVarsMode;
+  headerMode?: 'invite_image' | 'guest_qr_pass' | 'custom_url';
+  customHeaderImageUrl?: string;
+  personalNote?: string;
+  fetchImpl?: typeof fetch;
+}
+
 export async function sendInviteToGuest(
   db: Database.Database,
   event: EventRow,
   guest: GuestRow,
   baseUrl: string,
+  options?: PersonalisedInviteSendOptions,
 ): Promise<{ ok: boolean; error?: string; limitReached?: boolean }> {
   const now = nowUtcIso();
-  const headerUrl = buildEventInviteImageUrl(baseUrl, event);
+  const templateName = (options?.templateNameOverride ?? event.template_invite).trim();
+  const templateLanguage = (options?.templateLanguageOverride ?? event.template_language).trim() || 'en';
+  const bodyVarsMode = options?.bodyVarsModeOverride ?? event.template_invite_body_vars ?? 'none';
+  const headerMode = options?.headerMode ?? 'invite_image';
+
+  let headerUrl = buildEventInviteImageUrl(baseUrl, event);
+  if (headerMode === 'guest_qr_pass') {
+    try {
+      await ensureGuestPassPngReady(event, guest);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Unable to generate QR pass image.';
+      db.prepare(
+        `INSERT INTO message_logs
+         (event_id, guest_id, guest_name, phone, kind, template_name, provider_message_id, status, error_code, error_detail, raw_response, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'invite', ?, '', 'failed', 'PASS_RENDER_FAILED', ?, ?, ?, ?)`,
+      ).run(event.id, guest.id, guest.name, guest.phone, templateName, reason.slice(0, 300), reason.slice(0, 400), now, now);
+      db.prepare(
+        `UPDATE guests
+         SET invite_status = 'failed',
+             last_error = ?,
+             last_result = ?,
+             needs_sheet_sync = 1,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(reason.slice(0, 300), reason.slice(0, 300), now, guest.id);
+      scheduleImmediateSheetSync(db, event.id);
+      return { ok: false, error: reason };
+    }
+    headerUrl = buildGuestPassImageUrl(baseUrl, guest.pass_id);
+    if (event.practice_mode !== 1) {
+      const check = await verifyPublicPassUrl(headerUrl, options?.fetchImpl);
+      if (!check.ok) {
+        const reason = check.reason || 'Pass picture link is not publicly reachable.';
+        db.prepare(
+          `INSERT INTO message_logs
+           (event_id, guest_id, guest_name, phone, kind, template_name, provider_message_id, status, error_code, error_detail, raw_response, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'invite', ?, '', 'failed', 'PASS_IMAGE_CHECK_FAILED', ?, ?, ?, ?)`,
+        ).run(event.id, guest.id, guest.name, guest.phone, templateName, reason, headerUrl.slice(0, 400), now, now);
+        db.prepare(
+          `UPDATE guests
+           SET invite_status = 'failed',
+               last_error = ?,
+               last_result = ?,
+               needs_sheet_sync = 1,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(reason.slice(0, 300), reason.slice(0, 300), now, guest.id);
+        scheduleImmediateSheetSync(db, event.id);
+        return { ok: false, error: reason };
+      }
+    }
+  } else if (headerMode === 'custom_url' && options?.customHeaderImageUrl?.trim()) {
+    headerUrl = options.customHeaderImageUrl.trim();
+  }
+
   const result = await sendWhatsAppTemplate(db, {
     toPhone: guest.phone,
     guestName: guest.name,
-    templateName: event.template_invite,
-    language: event.template_language,
+    templateName,
+    language: templateLanguage,
     headerImageUrl: headerUrl,
     practiceMode: event.practice_mode === 1,
-    bodyVarsMode: event.template_invite_body_vars ?? 'none',
+    bodyVarsMode,
+    personalNote: options?.personalNote,
   });
 
   db.prepare(
@@ -597,7 +663,7 @@ export async function sendInviteToGuest(
     guest.id,
     guest.name,
     guest.phone,
-    event.template_invite,
+    templateName,
     result.providerMessageId ?? '',
     result.ok ? (result.practice ? 'practice' : 'sent') : 'failed',
     result.errorCode ?? '',
@@ -608,21 +674,40 @@ export async function sendInviteToGuest(
   );
 
   if (result.ok) {
-    db.prepare(
-      `UPDATE guests
-       SET invite_status = ?,
-           invite_at = ?,
-           last_error = '',
-           last_result = ?,
-           needs_sheet_sync = 1,
-           updated_at = ?
-       WHERE id = ?`,
-    ).run(result.practice ? 'practice' : 'sent', now, result.rawSnippet.slice(0, 300), now, guest.id);
-    // Prepare the 1600x1600 pass PNG ahead of time so Yes -> QR send is immediate
-    try {
-      await ensureGuestPassPngReady(event, guest);
-    } catch {
-      // Non-fatal: pass will still be rendered on demand if pre-warm fails
+    const sentState = result.practice ? 'practice' : 'sent';
+    if (headerMode === 'guest_qr_pass') {
+      db.prepare(
+        `UPDATE guests
+         SET invite_status = ?,
+             invite_at = ?,
+             pass_status = CASE WHEN pass_status IN ('not_sent', 'failed', 'retry_wait', 'claiming') THEN ? ELSE pass_status END,
+             pass_at = COALESCE(pass_at, ?),
+             pass_claimed_for_rsvp_at = COALESCE(pass_claimed_for_rsvp_at, ?),
+             last_error = '',
+             last_result = ?,
+             needs_sheet_sync = 1,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(sentState, now, sentState, now, now, result.rawSnippet.slice(0, 300), now, guest.id);
+    } else {
+      db.prepare(
+        `UPDATE guests
+         SET invite_status = ?,
+             invite_at = ?,
+             last_error = '',
+             last_result = ?,
+             needs_sheet_sync = 1,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(sentState, now, result.rawSnippet.slice(0, 300), now, guest.id);
+    }
+    // Prepare the 1600x1600 pass PNG ahead of time so Yes -> QR send or door scan is immediate
+    if (headerMode !== 'guest_qr_pass') {
+      try {
+        await ensureGuestPassPngReady(event, guest);
+      } catch {
+        // Non-fatal: pass will still be rendered on demand if pre-warm fails
+      }
     }
     scheduleImmediateSheetSync(db, event.id);
     return { ok: true };
@@ -1194,9 +1279,19 @@ export async function processNextRunningBatch(
     | {
         id: number;
         event_id: number;
-        kind: 'invite' | 'pass' | 'reminder' | 'reminder_1' | 'reminder_2' | 'reminder_3' | 'checkin_msg' | 'thankyou';
+        kind:
+          | 'invite'
+          | 'invite_personal'
+          | 'pass'
+          | 'reminder'
+          | 'reminder_1'
+          | 'reminder_2'
+          | 'reminder_3'
+          | 'checkin_msg'
+          | 'thankyou';
         status: string;
         guest_ids_json: string;
+        meta_json?: string;
         total_count: number;
         processed_count: number;
         sent_count: number;
@@ -1211,6 +1306,18 @@ export async function processNextRunningBatch(
   if (!event) {
     db.prepare("UPDATE send_batches SET status = 'stopped', updated_at = ? WHERE id = ?").run(nowUtcIso(), batch.id);
     return true;
+  }
+
+  let batchMeta: PersonalisedInviteSendOptions = {};
+  if (batch.meta_json) {
+    try {
+      const parsedMeta = JSON.parse(batch.meta_json);
+      if (parsedMeta && typeof parsedMeta === 'object') {
+        batchMeta = parsedMeta as PersonalisedInviteSendOptions;
+      }
+    } catch {
+      batchMeta = {};
+    }
   }
 
   const guestIds = JSON.parse(batch.guest_ids_json) as number[];
@@ -1229,6 +1336,9 @@ export async function processNextRunningBatch(
     }
     if (batch.kind === 'invite') {
       return sendInviteToGuest(db, event, guest, baseUrl);
+    }
+    if (batch.kind === 'invite_personal') {
+      return sendInviteToGuest(db, event, guest, baseUrl, batchMeta);
     }
     if (batch.kind === 'pass') {
       return sendPassToGuest(db, event, guest, baseUrl, {

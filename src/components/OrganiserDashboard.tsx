@@ -12,6 +12,8 @@ import {
   ExternalLink,
   FileSpreadsheet,
   History,
+  LogIn,
+  LogOut,
   MessageSquare,
   Pencil,
   PlugZap,
@@ -59,6 +61,8 @@ interface OrganiserDashboardProps {
   organiser: OrganiserInfo;
   events: EventItem[];
   onReloadOrganiser: () => Promise<void>;
+  onSignIn?: () => Promise<void> | void;
+  onSignOut?: () => Promise<void> | void;
 }
 
 interface PreviewImportResult {
@@ -129,7 +133,9 @@ interface ActivityItem {
 
 function formatBodyVarsLabel(mode: TemplateBodyVars | undefined, fallback: TemplateBodyVars): string {
   const m = mode ?? fallback;
-  return m === 'none' ? 'None' : 'Guest name ({{1}})';
+  if (m === 'none') return 'None';
+  if (m === 'guest_name_and_note') return 'Guest name + note ({{1}}, {{2}})';
+  return 'Guest name ({{1}})';
 }
 
 function StatusLabel({ status, kind }: { status: string; kind?: 'rsvp' | 'delivery' | 'checkin' }) {
@@ -168,6 +174,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   organiser,
   events,
   onReloadOrganiser,
+  onSignIn,
+  onSignOut,
 }) => {
   const [navTab, setNavTab] = useState<NavTab>('flow');
   const [flowSection, setFlowSection] = useState<FlowSection>('guests');
@@ -255,9 +263,47 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [legacyCsvFile, setLegacyCsvFile] = useState<File | null>(null);
   const [legacyCsvText, setLegacyCsvText] = useState('');
   const [legacyPassIdSecret, setLegacyPassIdSecret] = useState('');
+  const [legacyAssumeAllInvited, setLegacyAssumeAllInvited] = useState(false);
   const [legacyImportBusy, setLegacyImportBusy] = useState(false);
   const [legacyImportError, setLegacyImportError] = useState('');
   const [legacyImportResult, setLegacyImportResult] = useState<LegacyImportResult | null>(null);
+
+  // History-only "Mark already invited (no WhatsApp send)" confirmation modal
+  const [markInvitedModal, setMarkInvitedModal] = useState<{
+    scope: 'all_unreceived' | 'selected';
+    count: number;
+    guestIds?: number[];
+  } | null>(null);
+  const [markingInvitedBusy, setMarkingInvitedBusy] = useState(false);
+
+  // Personalised Invite Modal (few guests, same scanner Pass ID)
+  const [personalInviteOpen, setPersonalInviteOpen] = useState(false);
+  const [piSelectedGuests, setPiSelectedGuests] = useState<GuestItem[]>([]);
+  const [piSearch, setPiSearch] = useState('');
+  const [piSearchResults, setPiSearchResults] = useState<GuestItem[]>([]);
+  const [piSearchLoading, setPiSearchLoading] = useState(false);
+  const [piTemplateName, setPiTemplateName] = useState('');
+  const [piLanguage, setPiLanguage] = useState('en');
+  const [piBodyVarsMode, setPiBodyVarsMode] = useState<TemplateBodyVars>('guest_name');
+  const [piPersonalNote, setPiPersonalNote] = useState('');
+  const [piHeaderMode, setPiHeaderMode] = useState<'invite_image' | 'guest_qr_pass' | 'custom_url'>('invite_image');
+  const [piCustomHeaderUrl, setPiCustomHeaderUrl] = useState('');
+  const [piSaveDefault, setPiSaveDefault] = useState(false);
+  const [piTestPhone, setPiTestPhone] = useState('');
+  const [piTestFeedback, setPiTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [piBusy, setPiBusy] = useState(false);
+  const [piError, setPiError] = useState('');
+  const [piResult, setPiResult] = useState<{
+    mode: 'immediate' | 'batch';
+    totalCount: number;
+    sentCount?: number;
+    failedCount?: number;
+    errors?: string[];
+  } | null>(null);
+  const [piAddName, setPiAddName] = useState('');
+  const [piAddPhone, setPiAddPhone] = useState('');
+  const [piAddRemarks, setPiAddRemarks] = useState('');
+  const [piAddBusy, setPiAddBusy] = useState(false);
 
   // Edit / Delete / Bulk Confirm Modals
   const [editingGuest, setEditingGuest] = useState<GuestItem | null>(null);
@@ -490,36 +536,47 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const lastFirestoreBackupAtRef = useRef<number>(0);
   const hasRunningBatchForBackup = batches.some((b) => b.status === 'running');
 
+  const flushBackup = useCallback(() => {
+    if (!auth.currentUser?.emailVerified) return;
+    lastFirestoreBackupAtRef.current = Date.now();
+    void backupSnapshotToFirestore(auth.currentUser).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes('quota exceeded')) {
+        setBannerError(
+          'Daily Firestore free-tier backup quota reached. Your data stays on the server and backups will resume tomorrow.',
+        );
+      } else {
+        console.warn('Firestore backup skipped:', err);
+      }
+    });
+  }, []);
+
   // Debounced & throttled incremental backup to free-tier Firestore (batch-friendly at 20k+ scale)
   useEffect(() => {
     if (events.length === 0 || !auth.currentUser?.emailVerified) return;
-    const minIntervalMs = hasRunningBatchForBackup ? 25000 : 4000;
+    const minIntervalMs = hasRunningBatchForBackup ? 25000 : 2000;
     const elapsed = Date.now() - lastFirestoreBackupAtRef.current;
-    const delayMs = hasRunningBatchForBackup ? Math.max(4000, minIntervalMs - elapsed) : 3000;
+    const delayMs = hasRunningBatchForBackup ? Math.max(4000, minIntervalMs - elapsed) : 1500;
 
     const timer = window.setTimeout(() => {
-      if (!auth.currentUser?.emailVerified) return;
-      lastFirestoreBackupAtRef.current = Date.now();
-      void backupSnapshotToFirestore(auth.currentUser).catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes('quota exceeded')) {
-          setBannerError(
-            'Daily Firestore free-tier backup quota reached. Your data stays on the server and backups will resume tomorrow.',
-          );
-        } else {
-          console.warn('Firestore backup skipped:', err);
-        }
-      });
+      flushBackup();
     }, delayMs);
     return () => window.clearTimeout(timer);
   }, [
     events,
+    currentEvent?.updatedAt,
     counts.total,
     counts.inviteSent,
     counts.saidYes,
     counts.qrSent,
+    counts.reminder1Sent,
+    counts.reminder2Sent,
+    counts.reminder3Sent,
+    counts.checkinMsgSent,
+    counts.thankyouSent,
     counts.checkedIn,
     hasRunningBatchForBackup,
+    flushBackup,
   ]);
 
   const loadDeliveryReport = useCallback(async () => {
@@ -599,6 +656,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       if (data.event) {
         setNewEventOpen(false);
         await onReloadOrganiser();
+        flushBackup();
         setSelectedEventId(data.event.id);
         setNavTab('flow');
         setFlowSection('guests');
@@ -618,6 +676,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     const data = await res.json();
     if (res.ok && data.event) {
       await onReloadOrganiser();
+      flushBackup();
       setSelectedEventId(data.event.id);
       setBannerNotice(`Duplicated settings into "${data.event.name}".`);
     }
@@ -680,6 +739,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not copy setup.');
       await onReloadOrganiser();
+      flushBackup();
       const sourceName = events.find((e) => e.id === sourceEventId)?.name || 'selected event';
       const msg = `Copied Tubelight templates${includeArtwork ? ' & pass design' : ''} from "${sourceName}".`;
       setTemplatesModalMsg(msg);
@@ -714,7 +774,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       }>;
       setTlTemplates(loaded);
 
-      const detectMode = (tplName: string | undefined, lang: string | undefined): TemplateBodyVars | null => {
+      const detectMode = (
+        tplName: string | undefined,
+        lang: string | undefined,
+        allowNote = false,
+      ): TemplateBodyVars | null => {
         const target = (tplName ?? '').trim().toLowerCase();
         if (!target) return null;
         const targetLang = (lang ?? 'en').trim().toLowerCase();
@@ -722,6 +786,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           loaded.find((t) => t.name.toLowerCase() === target && t.language.toLowerCase() === targetLang) ??
           loaded.find((t) => t.name.toLowerCase() === target);
         if (!match || match.bodyParamCount === null) return null;
+        if (allowNote && match.bodyParamCount >= 2) return 'guest_name_and_note';
         return match.bodyParamCount === 0 ? 'none' : 'guest_name';
       };
 
@@ -729,6 +794,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setSettingsForm((f) => {
         const next = { ...f };
         const invMode = detectMode(f.templateInvite, f.templateLanguage);
+        const personalInvMode = detectMode(f.templateInvitePersonal, f.templateLanguage, true);
         const passMode = detectMode(f.templatePass, f.templateLanguage);
         const remMode = detectMode(f.templateReminder, f.templateLanguage);
         const rem2Mode = detectMode(f.templateReminder2, f.templateLanguage);
@@ -737,6 +803,10 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         const tyMode = detectMode(f.templateThankyou, f.templateLanguage);
         if (invMode !== null) {
           next.templateInviteBodyVars = invMode;
+          autoDetectedCount++;
+        }
+        if (personalInvMode !== null) {
+          next.templateInvitePersonalBodyVars = personalInvMode;
           autoDetectedCount++;
         }
         if (passMode !== null) {
@@ -791,6 +861,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         body: JSON.stringify({
           templateInvite: settingsForm.templateInvite ?? '',
           templateInviteBodyVars: settingsForm.templateInviteBodyVars ?? 'none',
+          templateInvitePersonal: settingsForm.templateInvitePersonal ?? '',
+          templateInvitePersonalBodyVars: settingsForm.templateInvitePersonalBodyVars ?? 'guest_name',
           templatePass: settingsForm.templatePass ?? '',
           templatePassBodyVars: settingsForm.templatePassBodyVars ?? 'guest_name',
           templateReminder: settingsForm.templateReminder ?? '',
@@ -811,6 +883,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not save templates.');
       await onReloadOrganiser();
+      flushBackup();
       setTemplatesModalMsg('All WhatsApp message templates saved.');
       setBannerNotice('Updated WhatsApp message templates.');
     } catch (err) {
@@ -836,6 +909,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setAddPhone('');
       setAddRemarks('');
       await loadGuests();
+      flushBackup();
       void silentSheetMirror();
     } catch (err) {
       setAddError(err instanceof Error ? err.message : 'Unable to add guest.');
@@ -903,6 +977,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setPasteText('');
       setBannerNotice(`Added ${data.added} guest(s) to the list.`);
       await loadGuests();
+      flushBackup();
       void silentSheetMirror();
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Commit failed.');
@@ -928,6 +1003,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         if (legacyPassIdSecret.trim()) {
           form.append('passIdSecret', legacyPassIdSecret.trim());
         }
+        if (legacyAssumeAllInvited) {
+          form.append('assumeAllInvited', 'true');
+        }
         res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/import-previous`, {
           method: 'POST',
           body: form,
@@ -938,6 +1016,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           body: JSON.stringify({
             csvText: legacyCsvText,
             passIdSecret: legacyPassIdSecret.trim() || undefined,
+            assumeAllInvited: legacyAssumeAllInvited,
           }),
         });
       }
@@ -949,11 +1028,216 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         `Previous-tool import complete for ${data.eventName}: ${s.imported} imported, ${s.updated} updated, ${s.saidYes} Yes, ${s.qrPassesSent} QR passes sent (${s.passIdMatched}/${s.passIdTotal} Pass IDs matched).`,
       );
       await loadGuests();
+      flushBackup();
       void silentSheetMirror();
     } catch (err) {
       setLegacyImportError(err instanceof Error ? err.message : 'Import from previous tool failed.');
     } finally {
       setLegacyImportBusy(false);
+    }
+  };
+
+  const handleConfirmMarkInvited = async () => {
+    if (!currentEvent || !markInvitedModal) return;
+    setMarkingInvitedBusy(true);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/mark-invited`, {
+        method: 'POST',
+        body: JSON.stringify({
+          scope: markInvitedModal.scope,
+          guestIds: markInvitedModal.guestIds,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update invite status.');
+      setMarkInvitedModal(null);
+      if (markInvitedModal.scope === 'selected') {
+        setSelectedGuestIds(new Set());
+      }
+      setBannerNotice(
+        `Marked ${Number(data.updatedCount ?? 0).toLocaleString()} guest(s) as already invited (history-only, zero WhatsApp messages sent).`,
+      );
+      await loadGuests();
+      flushBackup();
+      void silentSheetMirror();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Could not update invite status.');
+    } finally {
+      setMarkingInvitedBusy(false);
+    }
+  };
+
+  const openPersonalInviteModal = (preselectedGuests?: GuestItem[]) => {
+    if (!currentEvent) return;
+    const initial = preselectedGuests && preselectedGuests.length > 0 ? preselectedGuests : [];
+    setPiSelectedGuests(initial);
+    setPiSearch('');
+    setPiSearchResults(guests.slice(0, 25));
+    setPiTemplateName(currentEvent.templateInvitePersonal || currentEvent.templateInvite || '');
+    setPiLanguage(currentEvent.templateLanguage || 'en');
+    setPiBodyVarsMode(currentEvent.templateInvitePersonalBodyVars || 'guest_name');
+    setPiPersonalNote('');
+    setPiHeaderMode('invite_image');
+    setPiCustomHeaderUrl('');
+    setPiSaveDefault(false);
+    setPiTestFeedback(null);
+    setPiError('');
+    setPiResult(null);
+    setPiAddName('');
+    setPiAddPhone('');
+    setPiAddRemarks('');
+    setPersonalInviteOpen(true);
+  };
+
+  useEffect(() => {
+    if (!personalInviteOpen || !currentEvent) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setPiSearchLoading(true);
+      try {
+        const res = await apiFetch(
+          `/api/organiser/events/${currentEvent.id}/guests?search=${encodeURIComponent(piSearch.trim())}&page=1&pageSize=25`,
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { guests?: GuestItem[] };
+        if (!cancelled) {
+          setPiSearchResults(Array.isArray(data.guests) ? data.guests : []);
+        }
+      } finally {
+        if (!cancelled) setPiSearchLoading(false);
+      }
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [personalInviteOpen, piSearch, currentEvent]);
+
+  const togglePersonalInviteGuest = (guest: GuestItem) => {
+    setPiSelectedGuests((prev) =>
+      prev.some((g) => g.id === guest.id) ? prev.filter((g) => g.id !== guest.id) : [...prev, guest],
+    );
+  };
+
+  const handlePersonalInviteAddGuest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentEvent) return;
+    setPiAddBusy(true);
+    setPiError('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests`, {
+        method: 'POST',
+        body: JSON.stringify({ name: piAddName, phone: piAddPhone, remarks: piAddRemarks }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not add guest.');
+      const created = data.guest as GuestItem | undefined;
+      if (created) {
+        setPiSelectedGuests((prev) => (prev.some((g) => g.id === created.id) ? prev : [created, ...prev]));
+        setPiSearchResults((prev) => (prev.some((g) => g.id === created.id) ? prev : [created, ...prev]));
+      }
+      setPiAddName('');
+      setPiAddPhone('');
+      setPiAddRemarks('');
+      await loadGuests();
+      flushBackup();
+      void silentSheetMirror();
+    } catch (err) {
+      setPiError(err instanceof Error ? err.message : 'Unable to add guest.');
+    } finally {
+      setPiAddBusy(false);
+    }
+  };
+
+  const handlePersonalInviteTestSend = async () => {
+    if (!currentEvent) return;
+    setPiTestFeedback(null);
+    setPiError('');
+    const phone = piTestPhone.trim() || testPhones.invite.trim();
+    if (!phone) {
+      setPiTestFeedback({ ok: false, text: 'Enter a 10-digit WhatsApp test number first.' });
+      return;
+    }
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/test-template`, {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'invite_personal',
+          phone,
+          sampleName: piSelectedGuests[0]?.name || 'Dr. Ananya Deshmukh',
+          templateName: piTemplateName.trim(),
+          templateLanguage: piLanguage.trim() || 'en',
+          bodyVarsMode: piBodyVarsMode,
+          personalNote: piPersonalNote,
+          headerMode: piHeaderMode,
+          customHeaderImageUrl: piCustomHeaderUrl.trim(),
+        }),
+      });
+      const data = await res.json();
+      setPiTestFeedback({ ok: Boolean(data.ok), text: data.message || data.error || 'Test finished.' });
+    } catch (err) {
+      setPiTestFeedback({ ok: false, text: err instanceof Error ? err.message : 'Test send failed.' });
+    }
+  };
+
+  const handleSendPersonalisedInviteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentEvent) return;
+    if (piSelectedGuests.length === 0) {
+      setPiError('Select or add at least one recipient.');
+      return;
+    }
+    if (!piTemplateName.trim()) {
+      setPiError('Enter your approved Tubelight personalised template name.');
+      return;
+    }
+    setPiBusy(true);
+    setPiError('');
+    setPiResult(null);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/send-personalised-invite`, {
+        method: 'POST',
+        body: JSON.stringify({
+          guestIds: piSelectedGuests.map((g) => g.id),
+          templateName: piTemplateName.trim(),
+          templateLanguage: piLanguage.trim() || 'en',
+          bodyVarsMode: piBodyVarsMode,
+          personalNote: piPersonalNote,
+          headerMode: piHeaderMode,
+          customHeaderImageUrl: piCustomHeaderUrl.trim(),
+          saveAsEventDefault: piSaveDefault,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not send personalised invites.');
+      setPiResult({
+        mode: data.mode === 'batch' ? 'batch' : 'immediate',
+        totalCount: Number(data.totalCount ?? piSelectedGuests.length),
+        sentCount: data.sentCount,
+        failedCount: data.failedCount,
+        errors: Array.isArray(data.errors)
+          ? data.errors.map((item: unknown) =>
+              typeof item === 'string'
+                ? item
+                : `${(item as { name?: string }).name ?? 'Guest'}: ${(item as { error?: string }).error ?? 'Send failed'}`,
+            )
+          : undefined,
+      });
+      if (piSaveDefault) {
+        await onReloadOrganiser();
+      }
+      await loadGuests();
+      flushBackup();
+      void silentSheetMirror();
+      setBannerNotice(
+        data.mode === 'batch'
+          ? `Queued personalised invite batch (${piTemplateName.trim()}) for ${data.totalCount} guest(s).`
+          : `Personalised invite (${piTemplateName.trim()}): ${data.sentCount} sent${data.failedCount ? `, ${data.failedCount} failed` : ''}. Pass IDs kept ready for door scanner.`,
+      );
+    } catch (err) {
+      setPiError(err instanceof Error ? err.message : 'Personalised invite failed.');
+    } finally {
+      setPiBusy(false);
     }
   };
 
@@ -981,6 +1265,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       if (!res.ok) throw new Error(data.error || 'Could not update guest.');
       setEditingGuest(null);
       await loadGuests();
+      flushBackup();
     } catch (err) {
       setEditError(err instanceof Error ? err.message : 'Update failed.');
     } finally {
@@ -999,6 +1284,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         setDeletingGuest(null);
         setDeleteTypedConfirm('');
         await loadGuests();
+        flushBackup();
       }
     } finally {
       setDeletingBusy(false);
@@ -1040,6 +1326,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setBannerNotice(`Checked in ${guest.name} (${guest.passId}).`);
     }
     await loadGuests();
+    flushBackup();
     void silentSheetMirror();
   };
 
@@ -1051,6 +1338,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     if (res.ok) {
       setBannerNotice(`Undid door check-in for ${guest.name}.`);
       await loadGuests();
+      flushBackup();
       void silentSheetMirror();
     }
   };
@@ -1232,6 +1520,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     });
     if (res.ok) {
       await onReloadOrganiser();
+      flushBackup();
     }
   };
 
@@ -1370,6 +1659,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setBannerNotice(summary);
       await onReloadOrganiser();
       await loadGuests();
+      if (Number(data.imported ?? 0) > 0 || Number(data.removedUntouched ?? 0) > 0) {
+        flushBackup();
+      }
       return { ok: true };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Google Sheets sync failed.';
@@ -1399,6 +1691,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not save event settings.');
       await onReloadOrganiser();
+      flushBackup();
       setSettingsMsg('Event settings saved.');
     } catch (err) {
       setSettingsMsg(err instanceof Error ? err.message : 'Save failed.');
@@ -1410,9 +1703,63 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   if (showSetupWizard || !currentEvent) {
     return (
       <div className="min-h-screen bg-[#f6f7f9]">
-        <header className="bg-white border-b border-[#e0e4ea] px-6 py-3 flex items-center justify-between gap-8">
+        <header className="bg-white border-b border-[#e0e4ea] px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
           <SsoLogo />
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="hidden sm:inline text-xs text-[#656c78] truncate max-w-[200px]" title={organiser.email}>
+              {organiser.email}
+            </span>
+            {onSignIn && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await onSignIn();
+                  } catch (err) {
+                    setBannerError(err instanceof Error ? err.message : 'Google sign-in failed.');
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[#4e0e96]/30 bg-[#f4efff] hover:bg-[#e7dcfb] text-xs font-ui font-semibold text-[#4e0e96] cursor-pointer"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign in</span>
+              </button>
+            )}
+            {onSignOut && (
+              <button
+                type="button"
+                onClick={() => void onSignOut()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f6f7f9] text-xs font-ui font-medium text-[#2e2145] cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5 text-[#4e0e96]" />
+                <span>Sign out</span>
+              </button>
+            )}
+          </div>
         </header>
+        {bannerError && (
+          <div className="max-w-4xl mx-auto px-4 sm:px-6 pt-4">
+            <div className="px-4 py-2.5 rounded-xl bg-[#fdeef1] text-[#ce0035] text-xs flex flex-wrap items-center justify-between gap-3">
+              <span>{bannerError}</span>
+              <div className="flex items-center gap-3">
+                {bannerError.toLowerCase().includes('popup') && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-label text-[#4e0e96] underline"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open in New Tab</span>
+                  </a>
+                )}
+                <button type="button" onClick={() => setBannerError('')} className="font-label cursor-pointer">
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         <FirstRunSetup
           organiser={organiser}
           events={events}
@@ -1421,6 +1768,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             setSelectedEventId(evId);
             setShowSetupWizard(false);
             setNavTab('flow');
+            flushBackup();
           }}
         />
       </div>
@@ -1468,7 +1816,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     <div className="min-h-screen bg-[#f6f7f9]">
       {/* Strict 3-Zone Top Bar */}
       <header className="bg-white border-b border-[#e0e4ea] sticky top-0 z-30">
-        <div className="max-w-[1200px] mx-auto px-4 sm:px-6 h-[68px] flex items-center justify-between gap-6">
+        <div className="max-w-[1320px] mx-auto px-4 sm:px-6 min-h-[64px] py-2 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => setNavTab('flow')}
@@ -1477,7 +1825,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             <SsoLogo compact />
           </button>
 
-          <nav className="hidden md:flex items-center gap-5 text-[15px] font-ui font-medium text-[#4a3a68]">
+          <nav className="hidden xl:flex items-center gap-4 text-[14px] font-ui font-medium text-[#4a3a68]">
             {(
               [
                 ['flow', 'Event flow'],
@@ -1504,12 +1852,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             ))}
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 min-w-0">
             <select
               aria-label="Select event"
               value={currentEvent.id}
               onChange={(e) => setSelectedEventId(Number(e.target.value))}
-              className="max-w-[190px] px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white text-[#2e2145] truncate"
+              className="max-w-[135px] sm:max-w-[180px] px-2.5 sm:px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs sm:text-sm bg-white text-[#2e2145] truncate"
             >
               {events.map((ev) => (
                 <option key={ev.id} value={ev.id}>
@@ -1517,11 +1865,39 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </option>
               ))}
             </select>
+            {onSignIn && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await onSignIn();
+                  } catch (err) {
+                    setBannerError(err instanceof Error ? err.message : 'Google sign-in failed.');
+                  }
+                }}
+                title={`Signed in as ${organiser.email}. Click to sign in or switch Google account.`}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border border-[#4e0e96]/30 bg-[#f4efff] hover:bg-[#e7dcfb] text-xs font-ui font-semibold text-[#4e0e96] cursor-pointer whitespace-nowrap"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign in</span>
+              </button>
+            )}
+            {onSignOut && (
+              <button
+                type="button"
+                onClick={() => void onSignOut()}
+                title={`Signed in as ${organiser.email}. Click to sign out.`}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white hover:bg-[#f6f7f9] text-xs font-ui font-medium text-[#2e2145] cursor-pointer whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5 text-[#4e0e96]" />
+                <span>Sign out</span>
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Mobile Secondary Nav */}
-        <div className="md:hidden px-4 pb-2 flex gap-2 overflow-x-auto border-t border-[#e0e4ea]/60 pt-2">
+        {/* Tablet & Mobile Secondary Nav */}
+        <div className="xl:hidden px-4 pb-2 flex gap-2 overflow-x-auto border-t border-[#e0e4ea]/60 pt-2">
           {(
             [
               ['flow', 'Event flow'],
@@ -1529,14 +1905,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               ['delivery', 'Delivery'],
               ['activity', 'Activity'],
               ['settings', 'Settings'],
-              ['guide', 'Guide'],
+              ['guide', 'How to run an event'],
             ] as const
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
               onClick={() => setNavTab(id)}
-              className={`px-3 py-1.5 rounded-full text-xs font-ui whitespace-nowrap shrink-0 ${
+              className={`px-3 py-1.5 rounded-full text-xs font-ui whitespace-nowrap shrink-0 cursor-pointer ${
                 navTab === id ? 'bg-[#4e0e96] text-white' : 'bg-[#f4efff] text-[#4e0e96]'
               }`}
             >
@@ -1546,8 +1922,39 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         </div>
       </header>
 
+      {bannerError && navTab !== 'flow' && (
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 pt-3">
+          <div className="px-4 py-2 rounded-xl bg-[#fdeef1] text-[#ce0035] text-xs flex flex-wrap items-center justify-between gap-3">
+            <span>{bannerError}</span>
+            <div className="flex items-center gap-3">
+              {bannerError.toLowerCase().includes('popup') && (
+                <a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-label text-[#4e0e96] underline"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Open in New Tab</span>
+                </a>
+              )}
+              <button type="button" onClick={() => setBannerError('')} className="font-label cursor-pointer">
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
-      {navTab === 'guide' && <HowToGuide staffPin={currentEvent.staffPin} />}
+      {navTab === 'guide' && (
+        <HowToGuide
+          eventId={currentEvent.id}
+          eventName={currentEvent.name}
+          eventSlug={currentEvent.slug}
+          staffPin={currentEvent.staffPin}
+        />
+      )}
 
       {navTab === 'analytics' && (
         <AnalyticsDashboard
@@ -1847,6 +2254,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       setLegacyCsvFile(null);
                       setLegacyCsvText('');
                       setLegacyPassIdSecret('');
+                      setLegacyAssumeAllInvited(false);
                       setLegacyImportError('');
                       setLegacyImportResult(null);
                       setLegacyImportOpen(true);
@@ -1935,7 +2343,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   <span className="text-xs font-medium text-[#2e2145]">
                     {selectedGuestIds.size} guest(s) selected
                   </span>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       onClick={() =>
@@ -1949,6 +2357,28 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       className="px-3 py-1 rounded-full bg-[#4e0e96] text-white font-label text-[11px] cursor-pointer"
                     >
                       Send invite to selected
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openPersonalInviteModal(guests.filter((g) => selectedGuestIds.has(g.id)))
+                      }
+                      className="px-3 py-1 rounded-full bg-[#6d28d9] text-white font-label text-[11px] cursor-pointer"
+                    >
+                      Send personalised invite
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMarkInvitedModal({
+                          scope: 'selected',
+                          count: selectedGuestIds.size,
+                          guestIds: Array.from(selectedGuestIds),
+                        })
+                      }
+                      className="px-3 py-1 rounded-full bg-white border border-[#297a31] text-[#297a31] font-label text-[11px] cursor-pointer"
+                    >
+                      Mark already invited (no send)
                     </button>
                     <button
                       type="button"
@@ -2307,6 +2737,20 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   >
                     Unreceived Invites ({pendingInviteCount})
                   </button>
+                  {pendingInviteCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMarkInvitedModal({
+                          scope: 'all_unreceived',
+                          count: pendingInviteCount,
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-full bg-white border border-[#297a31] text-[#297a31] hover:bg-[#edf9ee] text-[11px] font-label cursor-pointer"
+                    >
+                      Mark all invited (no send)
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={qrUnreceivedCount === 0}
@@ -2418,6 +2862,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       <p className="text-xs text-[#4a3a68] truncate">
                         <span className="font-mono-num">{currentEvent.templateInvite || 'Not set'}</span> ({currentEvent.templateLanguage}) · {formatBodyVarsLabel(currentEvent.templateInviteBodyVars, 'none')}
                       </p>
+                      {currentEvent.templateInvitePersonal && (
+                        <p className="text-[11px] text-[#4a3a68] truncate">
+                          Personalised: <span className="font-mono-num">{currentEvent.templateInvitePersonal}</span> ·{' '}
+                          {formatBodyVarsLabel(currentEvent.templateInvitePersonalBodyVars, 'guest_name')}
+                        </p>
+                      )}
 
                       {activeInviteBatch && (
                         <div className="p-2.5 rounded-xl bg-[#f4efff] space-y-1.5">
@@ -2482,20 +2932,43 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={pendingInviteCount === 0}
-                      onClick={() =>
-                        setBulkConfirm({
-                          kind: 'invite',
-                          scope: 'pending',
-                          recipientCount: pendingInviteCount,
-                        })
-                      }
-                      className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
-                    >
-                      Send invite to unreceived ({pendingInviteCount})
-                    </button>
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        disabled={pendingInviteCount === 0}
+                        onClick={() =>
+                          setBulkConfirm({
+                            kind: 'invite',
+                            scope: 'pending',
+                            recipientCount: pendingInviteCount,
+                          })
+                        }
+                        className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
+                      >
+                        Send invite to unreceived ({pendingInviteCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openPersonalInviteModal()}
+                        className="w-full px-3 py-2 rounded-full border border-[#4e0e96] bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] font-label text-xs cursor-pointer"
+                      >
+                        Send personalised invite (few guests)
+                      </button>
+                      {pendingInviteCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMarkInvitedModal({
+                              scope: 'all_unreceived',
+                              count: pendingInviteCount,
+                            })
+                          }
+                          className="w-full text-[11px] font-label text-[#297a31] hover:underline py-1 cursor-pointer"
+                        >
+                          Already invited in previous tool? Mark all {pendingInviteCount.toLocaleString()} invited (no send)
+                        </button>
+                      )}
+                    </div>
                   </section>
 
                   {/* Step 3: QR on Yes + Catch-up Unreceived QR */}
@@ -3726,6 +4199,29 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                               onClick={() =>
                                 setSettingsForm((f) => ({
                                   ...f,
+                                  templateInvitePersonal: tpl.name,
+                                  templateLanguage: tpl.language,
+                                  ...(tpl.bodyParamCount != null
+                                    ? {
+                                        templateInvitePersonalBodyVars:
+                                          tpl.bodyParamCount >= 2
+                                            ? 'guest_name_and_note'
+                                            : tpl.bodyParamCount === 0
+                                              ? 'none'
+                                              : 'guest_name',
+                                      }
+                                    : {}),
+                                }))
+                              }
+                              className="px-2 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-[#6d28d9] cursor-pointer"
+                            >
+                              Personal Invite
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((f) => ({
+                                  ...f,
                                   templatePass: tpl.name,
                                   templateLanguage: tpl.language,
                                   ...(detectedVars ? { templatePassBodyVars: detectedVars } : {}),
@@ -3908,6 +4404,38 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     onChange={(e) => setSettingsForm((f) => ({ ...f, templateLanguage: e.target.value }))}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
                   />
+                </div>
+              </div>
+
+              {/* Personalised Invite Default (optional) */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[#e0e4ea]">
+                <div>
+                  <label className="block text-xs font-medium text-[#4a3a68] mb-1">Personalised invite template (optional)</label>
+                  <input
+                    type="text"
+                    value={settingsForm.templateInvitePersonal ?? ''}
+                    onChange={(e) => setSettingsForm((f) => ({ ...f, templateInvitePersonal: e.target.value }))}
+                    placeholder="e.g. sso_vip_personal_invite"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#4a3a68] mb-1">Personalised invite body variables</label>
+                  <select
+                    aria-label="Personalised invite template body variables"
+                    value={settingsForm.templateInvitePersonalBodyVars ?? 'guest_name'}
+                    onChange={(e) =>
+                      setSettingsForm((f) => ({
+                        ...f,
+                        templateInvitePersonalBodyVars: e.target.value as TemplateBodyVars,
+                      }))
+                    }
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+                  >
+                    <option value="none">None</option>
+                    <option value="guest_name">{'Guest name ({{1}})'}</option>
+                    <option value="guest_name_and_note">{'Guest name + note ({{1}}, {{2}})'}</option>
+                  </select>
                 </div>
               </div>
 
@@ -4146,8 +4674,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             <h2 className="text-2xl text-[#2e2145]">Pass artwork and layout</h2>
             <PassLayoutEditor
               event={currentEvent}
-              onLayoutSaved={() => void onReloadOrganiser()}
-              onArtworkUploaded={() => void onReloadOrganiser()}
+              onLayoutSaved={() => {
+                void onReloadOrganiser().then(() => flushBackup());
+              }}
+              onArtworkUploaded={() => {
+                void onReloadOrganiser().then(() => flushBackup());
+              }}
             />
           </div>
 
@@ -4227,24 +4759,65 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               </div>
             </div>
 
-            <div className="sso-panel p-6 sm:p-8 flex flex-col justify-between gap-4 border border-[#ce0035]/25">
-              <div className="space-y-2">
-                <p className="font-label text-xs text-[#ce0035]">Danger zone</p>
-                <h2 className="text-2xl text-[#2e2145]">Delete this event</h2>
-                <p className="text-sm text-[#4a3a68]">
-                  Permanently remove <span className="font-semibold text-[#2e2145]">{currentEvent.name}</span>, all of its
-                  guests, QR passes, delivery logs, staff scanner PIN sessions, and cloud backup. This cannot be undone.
-                </p>
-              </div>
-              <div className="pt-2">
-                <button
-                  type="button"
-                  onClick={() => openDeleteEventModal(currentEvent)}
-                  className="sso-crimson-gradient text-white px-5 py-2.5 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                  <span>Delete event permanently</span>
-                </button>
+            <div className="space-y-6">
+              {(onSignIn || onSignOut) && (
+                <div className="sso-panel p-6 sm:p-8 space-y-4">
+                  <div className="space-y-1">
+                    <h2 className="text-2xl text-[#2e2145]">Google account</h2>
+                    <p className="text-sm text-[#4a3a68]">
+                      Signed in as <span className="font-semibold text-[#2e2145]">{organiser.email}</span>
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-3">
+                    {onSignIn && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await onSignIn();
+                          } catch (err) {
+                            setBannerError(err instanceof Error ? err.message : 'Google sign-in failed.');
+                          }
+                        }}
+                        className="sso-primary-gradient text-white px-5 py-2.5 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <LogIn className="w-4 h-4" />
+                        <span>Sign in / Switch Google account</span>
+                      </button>
+                    )}
+                    {onSignOut && (
+                      <button
+                        type="button"
+                        onClick={() => void onSignOut()}
+                        className="px-5 py-2.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f6f7f9] text-[#2e2145] text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <LogOut className="w-4 h-4 text-[#4e0e96]" />
+                        <span>Sign out</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="sso-panel p-6 sm:p-8 flex flex-col justify-between gap-4 border border-[#ce0035]/25">
+                <div className="space-y-2">
+                  <p className="font-label text-xs text-[#ce0035]">Danger zone</p>
+                  <h2 className="text-2xl text-[#2e2145]">Delete this event</h2>
+                  <p className="text-sm text-[#4a3a68]">
+                    Permanently remove <span className="font-semibold text-[#2e2145]">{currentEvent.name}</span>, all of its
+                    guests, QR passes, delivery logs, staff scanner PIN sessions, and cloud backup. This cannot be undone.
+                  </p>
+                </div>
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => openDeleteEventModal(currentEvent)}
+                    className="sso-crimson-gradient text-white px-5 py-2.5 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Delete event permanently</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -4466,6 +5039,21 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
                     />
                   </div>
+
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] text-xs text-[#2e2145] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={legacyAssumeAllInvited}
+                      onChange={(e) => setLegacyAssumeAllInvited(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      <strong className="font-semibold">Assume all rows in this CSV already received the invite</strong>
+                      <span className="block text-[#4a3a68] mt-0.5">
+                        Tick this if your previous tool CSV had no invite timestamp/status column—marks rows as invited (no WhatsApp sent) so Unreceived Invites stays 0.
+                      </span>
+                    </span>
+                  </label>
 
                   {legacyImportError && (
                     <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2.5 rounded-xl">{legacyImportError}</p>
@@ -4987,7 +5575,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         Create or rename a sheet tab to <code className="font-mono-num text-[#4e0e96] font-semibold">qr_invite</code> with headers:
                         <div className="mt-1 flex items-center gap-2">
                           <code className="bg-white px-2 py-1 rounded border border-[#e0e4ea] text-[11px] font-mono-num break-all">
-                            Name{'\t'}Phone Number{'\t'}Invite status (RSVP){'\t'}QR sent{'\t'}Pass ID{'\t'}Checked in{'\t'}Check-in time{'\t'}Checked in by{'\t'}Reminder Sent{'\t'}Remarks
+                            Name{'\t'}Phone Number{'\t'}Invite status (RSVP){'\t'}QR sent{'\t'}Pass ID{'\t'}Checked in{'\t'}Check-in time{'\t'}Checked in by{'\t'}Reminder Sent{'\t'}Remarks{'\t'}Check-in Welcome{'\t'}Thank-you Sent
                           </code>
                         </div>
                       </li>
@@ -5452,6 +6040,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           {(
                             [
                               ['Invite', 'templateInvite', 'templateInviteBodyVars'],
+                              ['Personal Invite', 'templateInvitePersonal', 'templateInvitePersonalBodyVars'],
                               ['QR Pass', 'templatePass', 'templatePassBodyVars'],
                               ['R1', 'templateReminder', 'templateReminderBodyVars'],
                               ['R2', 'templateReminder2', 'templateReminder2BodyVars'],
@@ -5463,14 +6052,22 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                             <button
                               key={label}
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
+                                const personalVars: TemplateBodyVars | undefined =
+                                  nameKey === 'templateInvitePersonal' && tpl.bodyParamCount != null
+                                    ? tpl.bodyParamCount >= 2
+                                      ? 'guest_name_and_note'
+                                      : tpl.bodyParamCount === 0
+                                        ? 'none'
+                                        : 'guest_name'
+                                    : detectedVars;
                                 setSettingsForm((f) => ({
                                   ...f,
                                   [nameKey]: tpl.name,
                                   templateLanguage: tpl.language,
-                                  ...(detectedVars ? { [varsKey]: detectedVars } : {}),
-                                }))
-                              }
+                                  ...(personalVars ? { [varsKey]: personalVars } : {}),
+                                }));
+                              }}
                               className="px-2.5 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#4e0e96] hover:text-white text-[#4e0e96] text-[11px] cursor-pointer"
                             >
                               {label}
@@ -5483,19 +6080,20 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </div>
               )}
 
-              {/* Friendly 7-Stage Template Assignment Grid */}
+              {/* Friendly Stage Template Assignment Grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {(
                   [
-                    ['1. Event Invite (initial invitation)', 'templateInvite', 'templateInviteBodyVars', 'none', 'e.g. sso_andheri_invite_ver4'],
-                    ['2. QR Entry Pass (auto-sent on Yes)', 'templatePass', 'templatePassBodyVars', 'guest_name', 'e.g. sso_andheri_pass_attendance_confirm_v3'],
-                    ['3. Reminder 1 (first nudge)', 'templateReminder', 'templateReminderBodyVars', 'guest_name', 'e.g. sso_reminder_1'],
-                    ['4. Reminder 2 (optional)', 'templateReminder2', 'templateReminder2BodyVars', 'guest_name', 'Defaults to Reminder 1 if blank'],
-                    ['5. Reminder 3 (final call, optional)', 'templateReminder3', 'templateReminder3BodyVars', 'guest_name', 'Defaults to Reminder 1 if blank'],
-                    ['6. Check-in Welcome (at venue gate)', 'templateCheckin', 'templateCheckinBodyVars', 'guest_name', 'e.g. sso_welcome_msg'],
-                    ['7. Post-event Thank-you', 'templateThankyou', 'templateThankyouBodyVars', 'guest_name', 'e.g. sso_thankyou_msg'],
+                    ['1. Event Invite (initial invitation)', 'templateInvite', 'templateInviteBodyVars', 'none', 'e.g. sso_andheri_invite_ver4', false],
+                    ['1b. Personalised Invite (few guests, optional)', 'templateInvitePersonal', 'templateInvitePersonalBodyVars', 'guest_name', 'e.g. sso_vip_personal_invite', true],
+                    ['2. QR Entry Pass (auto-sent on Yes)', 'templatePass', 'templatePassBodyVars', 'guest_name', 'e.g. sso_andheri_pass_attendance_confirm_v3', false],
+                    ['3. Reminder 1 (first nudge)', 'templateReminder', 'templateReminderBodyVars', 'guest_name', 'e.g. sso_reminder_1', false],
+                    ['4. Reminder 2 (optional)', 'templateReminder2', 'templateReminder2BodyVars', 'guest_name', 'Defaults to Reminder 1 if blank', false],
+                    ['5. Reminder 3 (final call, optional)', 'templateReminder3', 'templateReminder3BodyVars', 'guest_name', 'Defaults to Reminder 1 if blank', false],
+                    ['6. Check-in Welcome (at venue gate)', 'templateCheckin', 'templateCheckinBodyVars', 'guest_name', 'e.g. sso_welcome_msg', false],
+                    ['7. Post-event Thank-you', 'templateThankyou', 'templateThankyouBodyVars', 'guest_name', 'e.g. sso_thankyou_msg', false],
                   ] as const
-                ).map(([label, nameField, varsField, defaultVars, placeholder]) => (
+                ).map(([label, nameField, varsField, defaultVars, placeholder, allowNote]) => (
                   <div key={nameField} className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2">
                     <label className="block text-xs font-semibold text-[#2e2145]">{label}</label>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -5515,6 +6113,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       >
                         <option value="none">No name variable</option>
                         <option value="guest_name">{'Guest name ({{1}})'}</option>
+                        {allowNote && (
+                          <option value="guest_name_and_note">{'Guest name + note ({{1}}, {{2}})'}</option>
+                        )}
                       </select>
                     </div>
                   </div>
@@ -5609,6 +6210,391 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 Confirm and send
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* MARK ALREADY INVITED (HISTORY-ONLY) CONFIRMATION MODAL */}
+      {markInvitedModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-md w-full p-6 space-y-4">
+            <h2 className="text-2xl text-[#2e2145]">Mark already invited</h2>
+            <p className="text-sm text-[#4a3a68]">
+              This will mark{' '}
+              <span className="font-mono-num font-semibold text-[#2e2145]">
+                {markInvitedModal.count.toLocaleString()}
+              </span>{' '}
+              {markInvitedModal.scope === 'all_unreceived'
+                ? 'unreceived / failed guest(s)'
+                : 'selected guest(s)'}{' '}
+              as <span className="font-semibold text-[#297a31]">already invited</span> in history so{' '}
+              <span className="font-semibold">Unreceived Invites</span> clears cleanly.
+            </p>
+            <div className="p-3 rounded-xl bg-[#edf9ee] border border-[#297a31]/30 text-xs text-[#297a31] space-y-1">
+              <p className="font-semibold">Zero WhatsApp messages will be sent.</p>
+              <p>All existing Pass IDs remain unchanged so door QR scanning continues working as normal.</p>
+            </div>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={markingInvitedBusy}
+                onClick={() => setMarkInvitedModal(null)}
+                className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={markingInvitedBusy}
+                onClick={() => void handleConfirmMarkInvited()}
+                className="px-6 py-2.5 rounded-full bg-[#297a31] hover:bg-[#216328] text-white text-xs font-label cursor-pointer disabled:opacity-50"
+              >
+                {markingInvitedBusy ? 'Updating...' : 'Confirm (no send)'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SEND PERSONALISED INVITE MODAL (FEW GUESTS, SAME QR SCANNER PASS ID) */}
+      {personalInviteOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="p-6 border-b border-[#e0e4ea] flex items-center justify-between gap-3">
+              <div>
+                <p className="font-label text-xs text-[#4e0e96]">Custom template · Same door scanner Pass ID</p>
+                <h2 className="text-2xl text-[#2e2145]">Send personalised invite (few guests)</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPersonalInviteOpen(false)}
+                className="text-xs font-label text-[#656c78] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <form onSubmit={handleSendPersonalisedInviteSubmit} className="p-6 overflow-y-auto space-y-5">
+              <div className="p-3.5 rounded-xl bg-[#f4efff] border border-[#cdb4f4] text-xs text-[#2e2145] space-y-1">
+                <p>
+                  Send an approved personalised WhatsApp invite template to a few selected guests—even if they already received a regular invite earlier.
+                </p>
+                <p className="text-[#4a3a68]">
+                  Every recipient keeps their event <span className="font-semibold">Pass ID</span> and checks in using the exact same door QR scanner.
+                </p>
+              </div>
+
+              {/* 1. Recipients: Search across 20k+ guests + selected chips + inline add */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-[#2e2145]">
+                    1. Select recipients ({piSelectedGuests.length} selected)
+                  </label>
+                  {piSelectedGuests.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPiSelectedGuests([])}
+                      className="text-[11px] font-label text-[#ce0035] hover:underline cursor-pointer"
+                    >
+                      Clear recipients
+                    </button>
+                  )}
+                </div>
+
+                {piSelectedGuests.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea]">
+                    {piSelectedGuests.map((g) => (
+                      <span
+                        key={g.id}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-[#cdb4f4] text-xs text-[#2e2145]"
+                      >
+                        <span className="font-medium">{g.name}</span>
+                        <span className="font-mono-num text-[10px] text-[#4e0e96]">{g.passId}</span>
+                        <button
+                          type="button"
+                          onClick={() => togglePersonalInviteGuest(g)}
+                          aria-label={`Remove ${g.name}`}
+                          className="text-[#656c78] hover:text-[#ce0035] cursor-pointer ml-0.5"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="border border-[#e0e4ea] rounded-xl overflow-hidden bg-white">
+                  <div className="p-2.5 border-b border-[#e0e4ea] bg-[#f6f7f9] flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={piSearch}
+                      onChange={(e) => setPiSearch(e.target.value)}
+                      placeholder="Search guest by name, phone, or Pass ID..."
+                      className="flex-1 px-3 py-1.5 rounded-lg border border-[#e0e4ea] bg-white text-xs"
+                    />
+                    {piSearchLoading && <span className="text-[11px] text-[#656c78]">Searching...</span>}
+                  </div>
+                  <div className="max-h-44 overflow-y-auto divide-y divide-[#e0e4ea]">
+                    {piSearchResults.length === 0 ? (
+                      <p className="p-3 text-xs text-[#656c78] text-center">No matching guests found.</p>
+                    ) : (
+                      piSearchResults.map((g) => {
+                        const checked = piSelectedGuests.some((s) => s.id === g.id);
+                        return (
+                          <label
+                            key={g.id}
+                            className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-[#f4efff]/60 cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => togglePersonalInviteGuest(g)}
+                              />
+                              <span className="font-medium text-[#2e2145] truncate">{g.name}</span>
+                              <span className="font-mono-num text-[#656c78]">{g.phone}</span>
+                            </span>
+                            <span className="flex items-center gap-2 shrink-0">
+                              {g.inviteStatus !== 'not_invited' && (
+                                <span className="px-2 py-0.5 rounded-md bg-[#edf9ee] text-[#297a31] text-[10px] font-semibold">
+                                  {g.inviteStatus}
+                                </span>
+                              )}
+                              <span className="font-mono-num text-[11px] text-[#4e0e96] bg-[#f4efff] px-2 py-0.5 rounded-md">
+                                {g.passId}
+                              </span>
+                            </span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Inline add new VIP guest */}
+                <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2">
+                  <p className="text-[11px] font-semibold text-[#4a3a68]">
+                    Need to invite someone not on the list yet? Add them &amp; get their scanner Pass ID automatically:
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                    <input
+                      type="text"
+                      value={piAddName}
+                      onChange={(e) => setPiAddName(e.target.value)}
+                      placeholder="Full name"
+                      className="px-2.5 py-1.5 rounded-lg border border-[#e0e4ea] bg-white text-xs"
+                    />
+                    <input
+                      type="tel"
+                      value={piAddPhone}
+                      onChange={(e) => setPiAddPhone(e.target.value)}
+                      placeholder="10-digit WhatsApp"
+                      className="px-2.5 py-1.5 rounded-lg border border-[#e0e4ea] bg-white text-xs font-mono-num"
+                    />
+                    <input
+                      type="text"
+                      value={piAddRemarks}
+                      onChange={(e) => setPiAddRemarks(e.target.value)}
+                      placeholder="VIP / Keynote (optional)"
+                      className="px-2.5 py-1.5 rounded-lg border border-[#e0e4ea] bg-white text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={piAddBusy || !piAddName.trim() || !piAddPhone.trim()}
+                      onClick={(e) => void handlePersonalInviteAddGuest(e)}
+                      className="px-3 py-1.5 rounded-lg bg-[#4e0e96] text-white text-xs font-label cursor-pointer disabled:opacity-45"
+                    >
+                      {piAddBusy ? 'Adding...' : 'Add & select'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Personalised Template Settings */}
+              <div className="space-y-3 pt-2 border-t border-[#e0e4ea]">
+                <label className="block text-xs font-semibold text-[#2e2145]">2. Personalised WhatsApp template</label>
+
+                {tlTemplates.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[#656c78]">Quick pick:</span>
+                    {tlTemplates.slice(0, 8).map((tpl) => (
+                      <button
+                        key={`pi-${tpl.name}:${tpl.language}`}
+                        type="button"
+                        onClick={() => {
+                          setPiTemplateName(tpl.name);
+                          setPiLanguage(tpl.language);
+                          if (tpl.bodyParamCount === 0) setPiBodyVarsMode('none');
+                          else if (tpl.bodyParamCount != null && tpl.bodyParamCount >= 2) setPiBodyVarsMode('guest_name_and_note');
+                          else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
+                        }}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-mono-num border cursor-pointer ${
+                          piTemplateName === tpl.name
+                            ? 'bg-[#4e0e96] text-white border-[#4e0e96]'
+                            : 'bg-white text-[#4e0e96] border-[#e0e4ea] hover:bg-[#f4efff]'
+                        }`}
+                      >
+                        {tpl.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">Approved Tubelight template name</label>
+                    <input
+                      type="text"
+                      value={piTemplateName}
+                      onChange={(e) => setPiTemplateName(e.target.value)}
+                      placeholder="e.g. sso_vip_personal_invite"
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">Language code</label>
+                    <input
+                      type="text"
+                      value={piLanguage}
+                      onChange={(e) => setPiLanguage(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">Body variables</label>
+                    <select
+                      value={piBodyVarsMode}
+                      onChange={(e) => setPiBodyVarsMode(e.target.value as TemplateBodyVars)}
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs"
+                    >
+                      <option value="none">None (no variables)</option>
+                      <option value="guest_name">{'Guest name ({{1}})'}</option>
+                      <option value="guest_name_and_note">{'Guest name + personal note ({{1}}, {{2}})'}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">Header image / QR attachment</label>
+                    <select
+                      value={piHeaderMode}
+                      onChange={(e) =>
+                        setPiHeaderMode(e.target.value as 'invite_image' | 'guest_qr_pass' | 'custom_url')
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs"
+                    >
+                      <option value="invite_image">Event invitation image</option>
+                      <option value="guest_qr_pass">Guest&apos;s own scannable QR Pass PNG</option>
+                      <option value="custom_url">Custom header image URL</option>
+                    </select>
+                  </div>
+                </div>
+
+                {piBodyVarsMode === 'guest_name_and_note' && (
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">
+                      Personal note ({'{{2}}'})
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={piPersonalNote}
+                      onChange={(e) => setPiPersonalNote(e.target.value)}
+                      placeholder="e.g. We would be honoured to host you as our Chief Guest at the Opening Ceremony."
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs"
+                    />
+                  </div>
+                )}
+
+                {piHeaderMode === 'custom_url' && (
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">Custom HTTPS header image URL</label>
+                    <input
+                      type="url"
+                      value={piCustomHeaderUrl}
+                      onChange={(e) => setPiCustomHeaderUrl(e.target.value)}
+                      placeholder="https://..."
+                      className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                    />
+                  </div>
+                )}
+
+                <label className="inline-flex items-center gap-2 text-xs text-[#2e2145] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={piSaveDefault}
+                    onChange={(e) => setPiSaveDefault(e.target.checked)}
+                  />
+                  <span>Save this template as default personalised invite for this event</span>
+                </label>
+
+                {/* Optional test send */}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <input
+                    type="tel"
+                    value={piTestPhone}
+                    onChange={(e) => setPiTestPhone(e.target.value)}
+                    placeholder="Test 10-digit WhatsApp number"
+                    className="w-56 px-3 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handlePersonalInviteTestSend()}
+                    className="px-3.5 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-xs font-label cursor-pointer"
+                  >
+                    Send test first
+                  </button>
+                  {piTestFeedback && (
+                    <span className={`text-xs ${piTestFeedback.ok ? 'text-[#297a31]' : 'text-[#ce0035]'}`}>
+                      {piTestFeedback.text}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {piError && <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2.5 rounded-xl">{piError}</p>}
+
+              {piResult && (
+                <div className="p-3.5 rounded-xl bg-[#edf9ee] border border-[#297a31]/30 text-xs text-[#2e2145] space-y-1">
+                  {piResult.mode === 'batch' ? (
+                    <p className="font-semibold text-[#297a31]">
+                      Queued background personalised invite batch for {piResult.totalCount} guest(s).
+                    </p>
+                  ) : (
+                    <p className="font-semibold text-[#297a31]">
+                      Sent {piResult.sentCount ?? 0} of {piResult.totalCount} personalised invite(s)
+                      {piResult.failedCount ? ` (${piResult.failedCount} failed)` : ''}. All Pass IDs are ready for door scanning.
+                    </p>
+                  )}
+                  {piResult.errors && piResult.errors.length > 0 && (
+                    <ul className="list-disc list-inside text-[#ce0035] mt-1">
+                      {piResult.errors.map((er, idx) => (
+                        <li key={idx}>{er}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-3 pt-2 border-t border-[#e0e4ea]">
+                <button
+                  type="button"
+                  onClick={() => setPersonalInviteOpen(false)}
+                  className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={piBusy || piSelectedGuests.length === 0 || !piTemplateName.trim()}
+                  className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
+                >
+                  {piBusy
+                    ? 'Sending...'
+                    : `Send personalised invite (${piSelectedGuests.length})`}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

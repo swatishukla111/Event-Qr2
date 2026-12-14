@@ -17,10 +17,11 @@ export interface PassLayout {
   passIdBox: PassTextBox;
 }
 
-export type TemplateBodyVars = 'none' | 'guest_name';
+export type TemplateBodyVars = 'none' | 'guest_name' | 'guest_name_and_note';
 
 export type SendKind =
   | 'invite'
+  | 'invite_personal'
   | 'pass'
   | 'reminder'
   | 'reminder_1'
@@ -56,6 +57,8 @@ export interface EventItem {
   passLayout: PassLayout;
   templateInvite: string;
   templateInviteBodyVars: TemplateBodyVars;
+  templateInvitePersonal?: string;
+  templateInvitePersonalBodyVars?: TemplateBodyVars;
   templatePass: string;
   templatePassBodyVars: TemplateBodyVars;
   templateReminder: string;
@@ -237,6 +240,8 @@ export interface OrganiserInfo {
   tubelightSource: 'env' | 'settings' | 'none';
   tubelightUsername: string;
   hasEvents: boolean;
+  totalGuests?: number;
+  isPristineDefault?: boolean;
   secretsConfiguredInEnv: {
     tubelight: boolean;
     passIdSecret: boolean;

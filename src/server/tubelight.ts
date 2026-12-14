@@ -147,7 +147,7 @@ export async function loginTubelight(
   }
 }
 
-export type TemplateBodyVarsMode = 'none' | 'guest_name';
+export type TemplateBodyVarsMode = 'none' | 'guest_name' | 'guest_name_and_note';
 
 export interface SendTemplateParams {
   toPhone: string;
@@ -157,6 +157,8 @@ export interface SendTemplateParams {
   headerImageUrl?: string;
   practiceMode: boolean;
   bodyVarsMode?: TemplateBodyVarsMode;
+  personalNote?: string;
+  bodyParamsOverride?: string[];
 }
 
 export interface SendTemplateResult {
@@ -484,12 +486,24 @@ export function resolveTemplateBodyParams(
   bodyVarsMode: TemplateBodyVarsMode | undefined,
   guestName: string,
   detectedBodyParamCount?: number | null,
+  personalNote?: string,
 ): string[] {
   if (bodyVarsMode === 'none') {
     return [];
   }
   if (bodyVarsMode === 'guest_name') {
     return guestName ? [guestName] : [];
+  }
+  if (bodyVarsMode === 'guest_name_and_note') {
+    const note = (personalNote ?? '').trim();
+    if (detectedBodyParamCount === 0) {
+      return [];
+    }
+    if (detectedBodyParamCount === 1) {
+      return guestName ? [guestName] : [];
+    }
+    const first = guestName || 'Guest';
+    return note ? [first, note] : [first];
   }
   if (detectedBodyParamCount === 0) {
     return [];
@@ -530,7 +544,9 @@ export async function sendWhatsAppTemplate(
     spec = null;
   }
 
-  const bodyParams = resolveTemplateBodyParams(params.bodyVarsMode, params.guestName, spec?.bodyParamCount);
+  const bodyParams = Array.isArray(params.bodyParamsOverride)
+    ? params.bodyParamsOverride
+    : resolveTemplateBodyParams(params.bodyVarsMode, params.guestName, spec?.bodyParamCount, params.personalNote);
 
   const headerDisabled = spec?.headerFormat === 'NONE' || spec?.headerFormat === 'TEXT';
   const headerParams = !headerDisabled && params.headerImageUrl ? [params.headerImageUrl] : [];

@@ -30,6 +30,18 @@ interface SnapshotEventEntry {
 const lastEventPayloadHash = new Map<string, string>();
 const lastChunkHash = new Map<string, string>();
 const lastChunkCountBySlug = new Map<string, number>();
+const ensuredProfileUids = new Set<string>();
+
+let activeBackupPromise: Promise<void> | null = null;
+let backupQueued = false;
+
+export function clearFirestoreBackupSessionCaches(): void {
+  lastEventPayloadHash.clear();
+  lastChunkHash.clear();
+  lastChunkCountBySlug.clear();
+  ensuredProfileUids.clear();
+  backupQueued = false;
+}
 
 function fastHash(input: string): string {
   let h1 = 0x811c9dc5;
@@ -73,8 +85,8 @@ function sanitizePlainValue(val: unknown): unknown {
 }
 
 function buildCompactEventPayload(ev: Record<string, unknown>): Record<string, unknown> {
-  // Exclude volatile/binary fields; keep all structural config & layout
-  const clean = sanitizePlainValue({
+  // Exclude volatile/binary fields; keep all structural config, templates & layout
+  return sanitizePlainValue({
     slug: ev.slug ?? '',
     name: ev.name ?? '',
     eventDate: ev.eventDate ?? '',
@@ -89,24 +101,36 @@ function buildCompactEventPayload(ev: Record<string, unknown>): Record<string, u
     passLayout: ev.passLayout ?? {},
     templateInvite: ev.templateInvite ?? '',
     templateInviteBodyVars: ev.templateInviteBodyVars ?? 'none',
+    templateInvitePersonal: ev.templateInvitePersonal ?? '',
+    templateInvitePersonalBodyVars: ev.templateInvitePersonalBodyVars ?? 'guest_name',
     templatePass: ev.templatePass ?? '',
     templatePassBodyVars: ev.templatePassBodyVars ?? 'guest_name',
     templateReminder: ev.templateReminder ?? '',
     templateReminderBodyVars: ev.templateReminderBodyVars ?? 'guest_name',
+    templateReminder2: ev.templateReminder2 ?? '',
+    templateReminder2BodyVars: ev.templateReminder2BodyVars ?? 'guest_name',
+    templateReminder3: ev.templateReminder3 ?? '',
+    templateReminder3BodyVars: ev.templateReminder3BodyVars ?? 'guest_name',
+    templateCheckin: ev.templateCheckin ?? '',
+    templateCheckinBodyVars: ev.templateCheckinBodyVars ?? 'guest_name',
+    sendOnCheckin: Boolean(ev.sendOnCheckin),
+    templateThankyou: ev.templateThankyou ?? '',
+    templateThankyouBodyVars: ev.templateThankyouBodyVars ?? 'guest_name',
     templateLanguage: ev.templateLanguage ?? 'en',
     dailyCap: ev.dailyCap ?? null,
-    sendRateMs: ev.sendRateMs ?? 1000,
+    sendRateMs: ev.sendRateMs ?? 500,
+    sendConcurrency: ev.sendConcurrency ?? 2,
     qrOnYes: ev.qrOnYes ?? true,
     practiceMode: ev.practiceMode ?? false,
     yesPhrases: ev.yesPhrases ?? [],
     noPhrases: ev.noPhrases ?? [],
     sheetId: ev.sheetId ?? '',
-    sheetTab: ev.sheetTab ?? '',
+    sheetTab: ev.sheetTab ?? 'qr_invite',
     sheetAutoSync: ev.sheetAutoSync ?? false,
+    appsScriptUrl: ev.appsScriptUrl ?? '',
     createdAt: ev.createdAt ?? '',
     updatedAt: ev.updatedAt ?? '',
   }) as Record<string, unknown>;
-  return clean;
 }
 
 function buildCompactGuest(g: Record<string, unknown>): Record<string, unknown> {
@@ -122,9 +146,18 @@ function buildCompactGuest(g: Record<string, unknown>): Record<string, unknown> 
     passAt: g.passAt ?? null,
     reminderStatus: g.reminderStatus ?? 'not_sent',
     reminderAt: g.reminderAt ?? null,
+    reminderCount: Number(g.reminderCount ?? 0),
+    reminder1At: g.reminder1At ?? null,
+    reminder2At: g.reminder2At ?? null,
+    reminder3At: g.reminder3At ?? null,
+    checkinMsgStatus: g.checkinMsgStatus ?? 'not_sent',
+    checkinMsgAt: g.checkinMsgAt ?? null,
+    thankyouStatus: g.thankyouStatus ?? 'not_sent',
+    thankyouAt: g.thankyouAt ?? null,
     checkedInAt: g.checkedInAt ?? null,
     checkedInBy: g.checkedInBy ?? '',
     remarks: g.remarks ?? '',
+    sheetExcluded: Boolean(g.sheetExcluded),
     lastError: g.lastError ?? '',
     lastResult: g.lastResult ?? '',
     createdAt: g.createdAt ?? '',
@@ -133,10 +166,11 @@ function buildCompactGuest(g: Record<string, unknown>): Record<string, unknown> 
 }
 
 /**
- * Restores events and guests from Firestore if the server SQLite database started empty.
+ * Restores events and guests from Firestore if the server SQLite database started empty or with a pristine seed.
  */
-export async function restoreFromFirestoreIfServerEmpty(
+export async function restoreFromFirestoreIfNeeded(
   user: User,
+  options: { replacePristineDefault?: boolean } = {},
 ): Promise<{ restoredEvents: number; restoredGuests: number }> {
   if (!user.uid || !user.emailVerified) {
     return { restoredEvents: 0, restoredGuests: 0 };
@@ -219,7 +253,10 @@ export async function restoreFromFirestoreIfServerEmpty(
 
   const res = await apiFetch('/api/organiser/restore-backup', {
     method: 'POST',
-    body: JSON.stringify({ events: payloadEvents }),
+    body: JSON.stringify({
+      events: payloadEvents,
+      replacePristineDefault: Boolean(options.replacePristineDefault),
+    }),
   });
   if (!res.ok) {
     return { restoredEvents: 0, restoredGuests: 0 };
@@ -231,99 +268,116 @@ export async function restoreFromFirestoreIfServerEmpty(
   };
 }
 
-const ensuredProfileUids = new Set<string>();
-let backupInFlight = false;
+export async function restoreFromFirestoreIfServerEmpty(
+  user: User,
+): Promise<{ restoredEvents: number; restoredGuests: number }> {
+  return restoreFromFirestoreIfNeeded(user, { replacePristineDefault: false });
+}
+
+async function runBackupPass(user: User): Promise<void> {
+  const res = await apiFetch('/api/organiser/backup-snapshot');
+  if (!res.ok) return;
+  const data = (await res.json()) as { events?: SnapshotEventEntry[] };
+  const entries = Array.isArray(data.events) ? data.events : [];
+  if (entries.length === 0) return;
+
+  // Parent /users/{uid} document MUST exist before creating /users/{uid}/events/{eventId}
+  if (!ensuredProfileUids.has(user.uid)) {
+    await syncOrganiserProfile(user);
+    ensuredProfileUids.add(user.uid);
+  }
+
+  for (const entry of entries) {
+    const ev = entry.event;
+    const slug = sanitizeDocId(String(ev.slug ?? '')).slice(0, 80);
+    const name = String(ev.name ?? '').trim().slice(0, 200);
+    if (!slug || !name) continue;
+
+    const guests = Array.isArray(entry.guests) ? entry.guests.map(buildCompactGuest) : [];
+    const chunks: Array<Array<Record<string, unknown>>> = [];
+    for (let i = 0; i < guests.length && chunks.length < MAX_CHUNKS; i += CHUNK_SIZE) {
+      chunks.push(guests.slice(i, i + CHUNK_SIZE));
+    }
+    const chunkCount = chunks.length;
+    const compactPayload = buildCompactEventPayload(ev);
+    const evHash = fastHash(JSON.stringify({ payload: compactPayload, chunkCount }));
+    const eventPath = `users/${user.uid}/events/${slug}`;
+
+    if (lastEventPayloadHash.get(slug) !== evHash) {
+      try {
+        await setDoc(doc(db, 'users', user.uid, 'events', slug), {
+          ownerId: user.uid,
+          slug,
+          name,
+          payload: compactPayload,
+          chunkCount,
+          updatedAt: serverTimestamp(),
+        });
+        lastEventPayloadHash.set(slug, evHash);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, eventPath);
+      }
+    }
+
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const chunkGuests = chunks[idx];
+      const key = `${slug}:${idx}`;
+      const chHash = fastHash(JSON.stringify(chunkGuests));
+      if (lastChunkHash.get(key) === chHash) continue;
+
+      const chunkPath = `users/${user.uid}/events/${slug}/chunks/${idx}`;
+      try {
+        await setDoc(doc(db, 'users', user.uid, 'events', slug, 'chunks', String(idx)), {
+          ownerId: user.uid,
+          chunkIndex: idx,
+          guests: chunkGuests,
+          updatedAt: serverTimestamp(),
+        });
+        lastChunkHash.set(key, chHash);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, chunkPath);
+      }
+    }
+
+    const prevChunkCount = lastChunkCountBySlug.get(slug) ?? 0;
+    if (prevChunkCount > chunkCount) {
+      for (let staleIdx = chunkCount; staleIdx < prevChunkCount; staleIdx++) {
+        const stalePath = `users/${user.uid}/events/${slug}/chunks/${staleIdx}`;
+        try {
+          await deleteDoc(doc(db, 'users', user.uid, 'events', slug, 'chunks', String(staleIdx)));
+          lastChunkHash.delete(`${slug}:${staleIdx}`);
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, stalePath);
+        }
+      }
+    }
+    lastChunkCountBySlug.set(slug, chunkCount);
+  }
+}
 
 /**
  * Incrementally backs up all events and chunked guest lists from the server to Firestore free tier.
- * Skips unchanged event and chunk documents so repeated calls consume zero extra write quota.
+ * Queues one follow-up pass if mutations happen while an upload is in flight so rapid edits are never dropped.
  */
 export async function backupSnapshotToFirestore(user: User): Promise<void> {
-  if (!user.uid || !user.emailVerified || backupInFlight) return;
-  backupInFlight = true;
-
-  try {
-    const res = await apiFetch('/api/organiser/backup-snapshot');
-    if (!res.ok) return;
-    const data = (await res.json()) as { events?: SnapshotEventEntry[] };
-    const entries = Array.isArray(data.events) ? data.events : [];
-    if (entries.length === 0) return;
-
-    // Parent /users/{uid} document MUST exist before creating /users/{uid}/events/{eventId}
-    if (!ensuredProfileUids.has(user.uid)) {
-      await syncOrganiserProfile(user);
-      ensuredProfileUids.add(user.uid);
-    }
-
-    for (const entry of entries) {
-      const ev = entry.event;
-      const slug = sanitizeDocId(String(ev.slug ?? '')).slice(0, 80);
-      const name = String(ev.name ?? '').trim().slice(0, 200);
-      if (!slug || !name) continue;
-
-      const guests = Array.isArray(entry.guests) ? entry.guests.map(buildCompactGuest) : [];
-      const chunks: Array<Array<Record<string, unknown>>> = [];
-      for (let i = 0; i < guests.length && chunks.length < MAX_CHUNKS; i += CHUNK_SIZE) {
-        chunks.push(guests.slice(i, i + CHUNK_SIZE));
-      }
-      const chunkCount = chunks.length;
-      const compactPayload = buildCompactEventPayload(ev);
-      const evHash = fastHash(JSON.stringify({ payload: compactPayload, chunkCount }));
-      const eventPath = `users/${user.uid}/events/${slug}`;
-
-      if (lastEventPayloadHash.get(slug) !== evHash) {
-        try {
-          await setDoc(doc(db, 'users', user.uid, 'events', slug), {
-            ownerId: user.uid,
-            slug,
-            name,
-            payload: compactPayload,
-            chunkCount,
-            updatedAt: serverTimestamp(),
-          });
-          lastEventPayloadHash.set(slug, evHash);
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, eventPath);
-        }
-      }
-
-      for (let idx = 0; idx < chunks.length; idx++) {
-        const chunkGuests = chunks[idx];
-        const key = `${slug}:${idx}`;
-        const chHash = fastHash(JSON.stringify(chunkGuests));
-        if (lastChunkHash.get(key) === chHash) continue;
-
-        const chunkPath = `users/${user.uid}/events/${slug}/chunks/${idx}`;
-        try {
-          await setDoc(doc(db, 'users', user.uid, 'events', slug, 'chunks', String(idx)), {
-            ownerId: user.uid,
-            chunkIndex: idx,
-            guests: chunkGuests,
-            updatedAt: serverTimestamp(),
-          });
-          lastChunkHash.set(key, chHash);
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, chunkPath);
-        }
-      }
-
-      const prevChunkCount = lastChunkCountBySlug.get(slug) ?? 0;
-      if (prevChunkCount > chunkCount) {
-        for (let staleIdx = chunkCount; staleIdx < prevChunkCount; staleIdx++) {
-          const stalePath = `users/${user.uid}/events/${slug}/chunks/${staleIdx}`;
-          try {
-            await deleteDoc(doc(db, 'users', user.uid, 'events', slug, 'chunks', String(staleIdx)));
-            lastChunkHash.delete(`${slug}:${staleIdx}`);
-          } catch (err) {
-            handleFirestoreError(err, OperationType.DELETE, stalePath);
-          }
-        }
-      }
-      lastChunkCountBySlug.set(slug, chunkCount);
-    }
-  } finally {
-    backupInFlight = false;
+  if (!user.uid || !user.emailVerified) return;
+  if (activeBackupPromise) {
+    backupQueued = true;
+    return activeBackupPromise;
   }
+
+  activeBackupPromise = (async () => {
+    try {
+      do {
+        backupQueued = false;
+        await runBackupPass(user);
+      } while (backupQueued);
+    } finally {
+      activeBackupPromise = null;
+    }
+  })();
+
+  return activeBackupPromise;
 }
 
 /**
@@ -334,10 +388,9 @@ export async function deleteEventBackupFromFirestore(user: User, rawSlug: string
   if (!user.uid || !user.emailVerified || !rawSlug.trim()) return;
   const slug = sanitizeDocId(rawSlug).slice(0, 80);
 
-  // Wait briefly if a background snapshot write is currently finishing to prevent race re-creation
-  const deadline = Date.now() + 3000;
-  while (backupInFlight && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 100));
+  if (activeBackupPromise) {
+    backupQueued = false;
+    await activeBackupPromise.catch(() => {});
   }
 
   lastEventPayloadHash.delete(slug);

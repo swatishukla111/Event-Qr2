@@ -4,6 +4,7 @@ import {
   getAuth,
   onAuthStateChanged,
   signInWithPopup,
+  signOut,
   type User,
 } from 'firebase/auth';
 import {
@@ -21,6 +22,9 @@ export const auth = getAuth(app);
 export const db = cfg.firestoreDatabaseId
   ? getFirestore(app, cfg.firestoreDatabaseId)
   : getFirestore(app);
+
+const loginProvider = new GoogleAuthProvider();
+loginProvider.setCustomParameters({ prompt: 'select_account' });
 
 const sheetsProvider = new GoogleAuthProvider();
 sheetsProvider.addScope('https://www.googleapis.com/auth/spreadsheets');
@@ -93,6 +97,49 @@ if (typeof window !== 'undefined') {
   });
 }
 
+function mapFirebaseAuthError(err: unknown, context: 'login' | 'sheets'): Error {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+  if (code === 'auth/unauthorized-domain') {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return new Error(
+      `Google sign-in is not authorized for ${host} yet. Please add ${host} under Firebase Console → Authentication → Settings → Authorized domains, or refresh if setup just finished.`,
+    );
+  }
+  if (code === 'auth/popup-blocked') {
+    return new Error(
+      'Sign-in popup was blocked by the browser. Allow popups in your browser address bar or use "Open in New Tab" below, then try again.',
+    );
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return new Error(
+      context === 'sheets'
+        ? 'Sign-in window was closed before completing Google Sheets authorization.'
+        : 'Sign-in window was closed before completing Google login.',
+    );
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+export async function signInWithGoogle(): Promise<User> {
+  try {
+    const res = await signInWithPopup(auth, loginProvider);
+    if (!res.user.email || !res.user.emailVerified) {
+      await signOut(auth);
+      throw new Error('Please use a verified Google account to sign in.');
+    }
+    await syncOrganiserProfile(res.user);
+    return res.user;
+  } catch (err: unknown) {
+    throw mapFirebaseAuthError(err, 'login');
+  }
+}
+
+export async function signOutOrganiser(): Promise<void> {
+  cachedSheetsAccessToken = null;
+  await signOut(auth);
+}
+
 export async function authorizeGoogleSheets(): Promise<string> {
   try {
     const res = await signInWithPopup(auth, sheetsProvider);
@@ -103,25 +150,10 @@ export async function authorizeGoogleSheets(): Promise<string> {
       );
     }
     cachedSheetsAccessToken = credential.accessToken;
+    await syncOrganiserProfile(res.user);
     return cachedSheetsAccessToken;
   } catch (err: unknown) {
-    const code =
-      typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
-    if (code === 'auth/unauthorized-domain') {
-      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
-      throw new Error(
-        `Google sign-in is not authorized for ${host} yet. Please add ${host} under Firebase Console → Authentication → Settings → Authorized domains, or refresh if setup just finished.`,
-      );
-    }
-    if (code === 'auth/popup-blocked') {
-      throw new Error(
-        'Sign-in popup was blocked by the browser. Allow popups in your browser address bar or use "Open in New Tab" below, then try again.',
-      );
-    }
-    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      throw new Error('Sign-in window was closed before completing Google Sheets authorization.');
-    }
-    throw err;
+    throw mapFirebaseAuthError(err, 'sheets');
   }
 }
 
@@ -156,6 +188,16 @@ export async function apiFetch(input: string, init: RequestInit = {}): Promise<R
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
+  const user = auth.currentUser;
+  if (user && !headers.has('Authorization')) {
+    try {
+      const idToken = await user.getIdToken();
+      if (idToken) {
+        headers.set('Authorization', `Bearer ${idToken}`);
+      }
+    } catch {
+      // Let the backend return 401 if token retrieval fails
+    }
+  }
   return fetch(input, { ...init, headers });
 }
-

@@ -132,8 +132,11 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
   };
 }
 
-function normalizeBodyVars(val: unknown, fallback: 'none' | 'guest_name'): 'none' | 'guest_name' {
-  if (val === 'none' || val === 'guest_name') return val;
+function normalizeBodyVars(
+  val: unknown,
+  fallback: 'none' | 'guest_name' | 'guest_name_and_note',
+): 'none' | 'guest_name' | 'guest_name_and_note' {
+  if (val === 'none' || val === 'guest_name' || val === 'guest_name_and_note') return val;
   return fallback;
 }
 
@@ -295,6 +298,8 @@ function serializeEvent(ev: EventRow) {
     passLayout: parseEventPassLayout(ev.pass_layout_json),
     templateInvite: ev.template_invite,
     templateInviteBodyVars: normalizeBodyVars(ev.template_invite_body_vars, 'none'),
+    templateInvitePersonal: ev.template_invite_personal ?? '',
+    templateInvitePersonalBodyVars: normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name'),
     templatePass: ev.template_pass,
     templatePassBodyVars: normalizeBodyVars(ev.template_pass_body_vars, 'guest_name'),
     templateReminder: ev.template_reminder,
@@ -365,6 +370,7 @@ function serializeGuest(g: GuestRow, deliveryMeta?: GuestDeliveryMeta) {
     checkedInIst: formatIst(g.checked_in_at),
     checkedInBy: g.checked_in_by ?? '',
     remarks: g.remarks,
+    sheetExcluded: g.sheet_excluded === 1,
     lastError: g.last_error,
     lastResult: g.last_result,
     inviteError: deliveryMeta?.inviteError || (g.invite_status === 'failed' ? g.last_error : ''),
@@ -389,9 +395,18 @@ function csvEscape(val: unknown): string {
 export function registerAppRoutes(
   app: express.Express,
   db: Database.Database,
-  secrets: { passIdSecret: string; webhookToken: string; localPort?: number },
+  secrets: {
+    passIdSecret: string;
+    webhookToken: string;
+    localPort?: number;
+    requireFirebaseAuth?: boolean;
+    verifyIdTokenOverride?: (token: string) => Promise<{ uid: string; email?: string; email_verified?: boolean }>;
+  },
 ): void {
-  const requireOrganiser = createOrganiserMiddleware(db);
+  const requireOrganiser = createOrganiserMiddleware(db, {
+    requireFirebaseAuth: secrets.requireFirebaseAuth,
+    verifyIdTokenOverride: secrets.verifyIdTokenOverride,
+  });
   const requireStaff = createStaffMiddleware(db);
 
   const publicPassLimiter = createRateLimiter(3000, 60_000);
@@ -800,6 +815,26 @@ export function registerAppRoutes(
     const baseUrl = getPublicBaseUrl(reqOrigin);
     const creds = getTubelightCredentials(db);
     const eventCount = (db.prepare('SELECT COUNT(*) AS cnt FROM events').get() as { cnt: number }).cnt;
+    const totalGuests = (db.prepare('SELECT COUNT(*) AS cnt FROM guests').get() as { cnt: number }).cnt;
+    let isPristineDefault = false;
+    if (eventCount === 1 && totalGuests === 0) {
+      const onlyEv = db
+        .prepare('SELECT slug, sheet_id, apps_script_url, created_at, updated_at FROM events LIMIT 1')
+        .get() as
+        | { slug: string; sheet_id: string; apps_script_url: string; created_at: string; updated_at: string }
+        | undefined;
+      const logCount = (db.prepare('SELECT COUNT(*) AS cnt FROM message_logs').get() as { cnt: number }).cnt;
+      if (
+        onlyEv &&
+        onlyEv.slug === 'sso-andheri' &&
+        onlyEv.created_at === onlyEv.updated_at &&
+        !onlyEv.sheet_id &&
+        !onlyEv.apps_script_url &&
+        logCount === 0
+      ) {
+        isPristineDefault = true;
+      }
+    }
 
     res.json({
       email: req.organiser!.email,
@@ -811,6 +846,8 @@ export function registerAppRoutes(
       tubelightSource: creds.source,
       tubelightUsername: creds.username,
       hasEvents: eventCount > 0,
+      totalGuests,
+      isPristineDefault,
       secretsConfiguredInEnv: {
         tubelight: Boolean(process.env['TUBELIGHT_USERNAME'] && process.env['TUBELIGHT_PASSWORD']),
         passIdSecret: Boolean(process.env['PASS_ID_SECRET']),
@@ -899,13 +936,14 @@ export function registerAppRoutes(
         `INSERT INTO events
          (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix,
           invite_image_url, invite_image_blob, invite_image_mime, pass_artwork_blob, pass_artwork_mime, pass_layout_json,
-          template_invite, template_invite_body_vars, template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
+          template_invite, template_invite_body_vars, template_invite_personal, template_invite_personal_body_vars,
+          template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
           template_reminder_2, template_reminder_2_body_vars, template_reminder_3, template_reminder_3_body_vars,
           template_checkin, template_checkin_body_vars, send_on_checkin, template_thankyou, template_thankyou_body_vars,
           template_language, daily_cap, send_rate_ms, send_concurrency, qr_on_yes, practice_mode,
           sheet_id, sheet_tab, sheet_auto_sync, apps_script_url, bridge_token,
           yes_phrases_json, no_phrases_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         slug,
@@ -926,6 +964,11 @@ export function registerAppRoutes(
         copyArtwork && sourceEv?.pass_layout_json ? sourceEv.pass_layout_json : defaults.pass_layout_json,
         String(req.body?.templateInvite ?? sourceEv?.template_invite ?? defaults.template_invite),
         normalizeBodyVars(req.body?.templateInviteBodyVars ?? sourceEv?.template_invite_body_vars, defaults.template_invite_body_vars),
+        String(req.body?.templateInvitePersonal ?? sourceEv?.template_invite_personal ?? defaults.template_invite_personal),
+        normalizeBodyVars(
+          req.body?.templateInvitePersonalBodyVars ?? sourceEv?.template_invite_personal_body_vars,
+          defaults.template_invite_personal_body_vars,
+        ),
         String(req.body?.templatePass ?? sourceEv?.template_pass ?? defaults.template_pass),
         normalizeBodyVars(req.body?.templatePassBodyVars ?? sourceEv?.template_pass_body_vars, defaults.template_pass_body_vars),
         String(req.body?.templateReminder ?? sourceEv?.template_reminder ?? defaults.template_reminder),
@@ -996,6 +1039,12 @@ export function registerAppRoutes(
       b.templateInviteBodyVars != null
         ? normalizeBodyVars(b.templateInviteBodyVars, 'none')
         : normalizeBodyVars(ev.template_invite_body_vars, 'none');
+    const nextTplInvitePersonal =
+      b.templateInvitePersonal != null ? String(b.templateInvitePersonal).trim() : (ev.template_invite_personal ?? '');
+    const nextTplInvitePersonalBodyVars =
+      b.templateInvitePersonalBodyVars != null
+        ? normalizeBodyVars(b.templateInvitePersonalBodyVars, 'guest_name')
+        : normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name');
     const nextTplPass = b.templatePass != null ? String(b.templatePass).trim() : ev.template_pass;
     const nextTplPassBodyVars =
       b.templatePassBodyVars != null
@@ -1053,6 +1102,7 @@ export function registerAppRoutes(
            venue_name = ?, venue_address = ?, status = ?, staff_pin = ?,
            pass_prefix = ?, invite_image_url = ?, pass_layout_json = ?,
            template_invite = ?, template_invite_body_vars = ?,
+           template_invite_personal = ?, template_invite_personal_body_vars = ?,
            template_pass = ?, template_pass_body_vars = ?,
            template_reminder = ?, template_reminder_body_vars = ?,
            template_reminder_2 = ?, template_reminder_2_body_vars = ?,
@@ -1079,6 +1129,8 @@ export function registerAppRoutes(
       nextLayout,
       nextTplInvite,
       nextTplInviteBodyVars,
+      nextTplInvitePersonal,
+      nextTplInvitePersonalBodyVars,
       nextTplPass,
       nextTplPassBodyVars,
       nextTplReminder,
@@ -1108,6 +1160,12 @@ export function registerAppRoutes(
       id,
     );
 
+    const sheetChanged = nextSheetId !== ev.sheet_id || nextSheetTab !== ev.sheet_tab;
+    if (sheetChanged) {
+      db.prepare('UPDATE events SET sheet_last_sync_at = NULL WHERE id = ?').run(id);
+      db.prepare('UPDATE guests SET sheet_row_index = NULL, sheet_excluded = 0 WHERE event_id = ?').run(id);
+    }
+
     const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow;
     logActivity(db, id, req.organiser!.email, 'event_updated', `Updated settings for "${updated.name}".`);
     res.json({ event: serializeEvent(updated) });
@@ -1129,12 +1187,13 @@ export function registerAppRoutes(
         `INSERT INTO events
          (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix,
           invite_image_url, invite_image_blob, invite_image_mime, pass_artwork_blob, pass_artwork_mime, pass_layout_json,
-          template_invite, template_invite_body_vars, template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
+          template_invite, template_invite_body_vars, template_invite_personal, template_invite_personal_body_vars,
+          template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
           template_reminder_2, template_reminder_2_body_vars, template_reminder_3, template_reminder_3_body_vars,
           template_checkin, template_checkin_body_vars, send_on_checkin, template_thankyou, template_thankyou_body_vars,
           template_language, daily_cap, send_rate_ms, send_concurrency, qr_on_yes,
           practice_mode, bridge_token, yes_phrases_json, no_phrases_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         slug,
@@ -1154,6 +1213,8 @@ export function registerAppRoutes(
         ev.pass_layout_json,
         ev.template_invite,
         normalizeBodyVars(ev.template_invite_body_vars, 'none'),
+        ev.template_invite_personal ?? '',
+        normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name'),
         ev.template_pass,
         normalizeBodyVars(ev.template_pass_body_vars, 'guest_name'),
         ev.template_reminder,
@@ -1198,8 +1259,9 @@ export function registerAppRoutes(
     }
 
     db.prepare(
-      `UPDATE events
+       `UPDATE events
        SET template_invite = ?, template_invite_body_vars = ?,
+           template_invite_personal = ?, template_invite_personal_body_vars = ?,
            template_pass = ?, template_pass_body_vars = ?,
            template_reminder = ?, template_reminder_body_vars = ?,
            template_reminder_2 = ?, template_reminder_2_body_vars = ?,
@@ -1220,6 +1282,8 @@ export function registerAppRoutes(
     ).run(
       source.template_invite,
       normalizeBodyVars(source.template_invite_body_vars, 'none'),
+      source.template_invite_personal ?? '',
+      normalizeBodyVars(source.template_invite_personal_body_vars, 'guest_name'),
       source.template_pass,
       normalizeBodyVars(source.template_pass_body_vars, 'guest_name'),
       source.template_reminder,
@@ -2049,11 +2113,13 @@ export function registerAppRoutes(
 
       const secretOverride = typeof req.body?.passIdSecret === 'string' ? req.body.passIdSecret.trim() : '';
       const effectivePassIdSecret = secretOverride || secrets.passIdSecret;
+      const assumeAllInvited = req.body?.assumeAllInvited === true || req.body?.assumeAllInvited === 'true';
 
       try {
         const summary = importPreviousToolCsv(db, ev, csvText, {
           passIdSecret: effectivePassIdSecret,
           actor: req.organiser!.email,
+          assumeAllInvited,
         });
         const eventCounts = computeEventGuestCounts(id);
         scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
@@ -2076,6 +2142,81 @@ export function registerAppRoutes(
       }
     },
   );
+
+  // History-only: mark guests as already invited (never sends WhatsApp messages)
+  app.post('/api/organiser/events/:id/guests/mark-invited', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const scope = req.body?.scope === 'selected' ? 'selected' : 'all_unreceived';
+    const guestIds: number[] = Array.isArray(req.body?.guestIds)
+      ? Array.from(new Set(req.body.guestIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)))
+      : [];
+
+    if (scope === 'selected' && guestIds.length === 0) {
+      res.status(400).json({ error: 'Please select at least one guest to mark as invited.' });
+      return;
+    }
+
+    const now = nowUtcIso();
+    let updatedCount = 0;
+
+    const tx = db.transaction(() => {
+      if (scope === 'selected') {
+        const placeholders = guestIds.map(() => '?').join(',');
+        const info = db
+          .prepare(
+            `UPDATE guests
+             SET invite_status = 'sent',
+                 invite_at = COALESCE(invite_at, ?),
+                 last_error = CASE WHEN invite_status = 'failed' THEN '' ELSE last_error END,
+                 last_result = 'Marked as already invited from previous tool / history',
+                 needs_sheet_sync = 1,
+                 updated_at = ?
+             WHERE event_id = ?
+               AND id IN (${placeholders})
+               AND invite_status IN ('not_invited', 'failed')`,
+          )
+          .run(now, now, id, ...guestIds);
+        updatedCount = info.changes;
+      } else {
+        const info = db
+          .prepare(
+            `UPDATE guests
+             SET invite_status = 'sent',
+                 invite_at = COALESCE(invite_at, ?),
+                 last_error = CASE WHEN invite_status = 'failed' THEN '' ELSE last_error END,
+                 last_result = 'Marked as already invited from previous tool / history',
+                 needs_sheet_sync = 1,
+                 updated_at = ?
+             WHERE event_id = ?
+               AND invite_status IN ('not_invited', 'failed')`,
+          )
+          .run(now, now, id);
+        updatedCount = info.changes;
+      }
+    });
+    tx();
+
+    logActivity(
+      db,
+      id,
+      req.organiser!.email,
+      'marked_invited_history',
+      `Marked ${updatedCount} guest(s) as already invited (history only; zero WhatsApp messages sent).`,
+    );
+    scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
+
+    res.json({
+      ok: true,
+      updatedCount,
+      counts: computeEventGuestCounts(id),
+    });
+  });
 
   // Edit guest (recomputes Pass ID if name or phone changes; optional immediate re-send)
   app.patch('/api/organiser/events/:id/guests/:guestId', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
@@ -2119,7 +2260,7 @@ export function registerAppRoutes(
     let nextPassId = guest.pass_id;
     let nextAttempt = guest.pass_attempt;
 
-    if (identityChanged || nextName !== guest.name) {
+    if (identityChanged) {
       const alloc = generateUniquePassIdForEvent(
         db,
         secrets.passIdSecret,
@@ -2561,15 +2702,35 @@ export function registerAppRoutes(
 
     const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
     let templateName = ev.template_invite;
+    let templateLanguage = String(req.body?.templateLanguage ?? ev.template_language ?? 'en').trim() || 'en';
     let bodyVarsMode = normalizeBodyVars(ev.template_invite_body_vars, 'none');
     let headerUrl: string | undefined = buildEventInviteImageUrl(baseUrl, ev);
+    const personalNote = typeof req.body?.personalNote === 'string' ? req.body.personalNote.trim() : undefined;
 
     const anyGuest = db.prepare('SELECT * FROM guests WHERE event_id = ? LIMIT 1').get(eventId) as GuestRow | undefined;
     const samplePassUrl = anyGuest
       ? buildGuestPassImageUrl(baseUrl, anyGuest.pass_id)
       : `${baseUrl}/api/public/events/${encodeURIComponent(ev.slug)}/invite-image.png`;
 
-    if (kind === 'pass') {
+    if (kind === 'invite_personal') {
+      templateName = String(req.body?.templateName ?? ev.template_invite_personal ?? '').trim();
+      bodyVarsMode = normalizeBodyVars(
+        req.body?.bodyVarsMode ?? ev.template_invite_personal_body_vars,
+        'guest_name',
+      );
+      const headerMode = req.body?.headerMode === 'guest_qr_pass'
+        ? 'guest_qr_pass'
+        : req.body?.headerMode === 'custom_url'
+          ? 'custom_url'
+          : 'invite_image';
+      if (headerMode === 'guest_qr_pass') {
+        headerUrl = samplePassUrl;
+      } else if (headerMode === 'custom_url' && typeof req.body?.customHeaderImageUrl === 'string' && req.body.customHeaderImageUrl.trim()) {
+        headerUrl = req.body.customHeaderImageUrl.trim();
+      } else {
+        headerUrl = buildEventInviteImageUrl(baseUrl, ev);
+      }
+    } else if (kind === 'pass') {
       templateName = ev.template_pass;
       bodyVarsMode = normalizeBodyVars(ev.template_pass_body_vars, 'guest_name');
       headerUrl = samplePassUrl;
@@ -2602,7 +2763,7 @@ export function registerAppRoutes(
     }
 
     if (!templateName) {
-      res.status(400).json({ error: `Template name for "${kind}" is empty. Set it in Settings first.` });
+      res.status(400).json({ error: `Template name for "${kind}" is empty. Set it first.` });
       return;
     }
 
@@ -2610,10 +2771,11 @@ export function registerAppRoutes(
       toPhone: cleaned.phone,
       guestName: sampleName,
       templateName,
-      language: ev.template_language,
+      language: templateLanguage,
       headerImageUrl: headerUrl,
       practiceMode: ev.practice_mode === 1,
       bodyVarsMode,
+      personalNote,
     });
 
     const now = nowUtcIso();
@@ -2653,6 +2815,181 @@ export function registerAppRoutes(
           ? `Practice mode: recorded test ${kind} send to ${cleaned.phone}.`
           : `Test ${kind} accepted by Tubelight for ${cleaned.phone}. Check Delivery report for WhatsApp delivery status.`
         : sendRes.friendlyError || 'Test send failed.',
+    });
+  });
+
+  // Send a personalised invite template to a few selected guests (keeps/allocates same Pass ID for shared QR scanner)
+  app.post('/api/organiser/events/:id/send-personalised-invite', requireOrganiser, async (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const rawGuestIds: number[] = Array.isArray(req.body?.guestIds)
+      ? Array.from(new Set(req.body.guestIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)))
+      : [];
+    if (rawGuestIds.length === 0) {
+      res.status(400).json({ error: 'Please select at least one guest for the personalised invite.' });
+      return;
+    }
+
+    const placeholders = rawGuestIds.map(() => '?').join(',');
+    const targetGuests = db
+      .prepare(`SELECT * FROM guests WHERE event_id = ? AND id IN (${placeholders}) ORDER BY id ASC`)
+      .all(eventId, ...rawGuestIds) as GuestRow[];
+    if (targetGuests.length === 0) {
+      res.status(404).json({ error: 'None of the selected guests were found in this event.' });
+      return;
+    }
+
+    const templateName = String(req.body?.templateName ?? ev.template_invite_personal ?? '').trim();
+    if (!templateName) {
+      res.status(400).json({ error: 'Please enter or select your personalised invite template name.' });
+      return;
+    }
+
+    const templateLanguage = String(req.body?.templateLanguage ?? ev.template_language ?? 'en').trim() || 'en';
+    const bodyVarsMode = normalizeBodyVars(
+      req.body?.bodyVarsMode,
+      normalizeBodyVars(ev.template_invite_personal_body_vars, 'guest_name'),
+    );
+    const personalNote = String(req.body?.personalNote ?? '').trim();
+    if (bodyVarsMode === 'guest_name_and_note' && !personalNote) {
+      res.status(400).json({
+        error: 'Please enter a personal note for {{2}}, or switch body variables to "Guest name ({{1}})" or "None".',
+      });
+      return;
+    }
+
+    const headerMode: 'invite_image' | 'guest_qr_pass' | 'custom_url' =
+      req.body?.headerMode === 'guest_qr_pass'
+        ? 'guest_qr_pass'
+        : req.body?.headerMode === 'custom_url'
+          ? 'custom_url'
+          : 'invite_image';
+    const customHeaderImageUrl = String(req.body?.customHeaderImageUrl ?? '').trim();
+    if (headerMode === 'custom_url' && !/^https?:\/\//i.test(customHeaderImageUrl)) {
+      res.status(400).json({ error: 'Custom header image link must start with http:// or https://.' });
+      return;
+    }
+
+    if (req.body?.saveAsEventDefault) {
+      db.prepare(
+        `UPDATE events
+         SET template_invite_personal = ?,
+             template_invite_personal_body_vars = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(templateName, bodyVarsMode, nowUtcIso(), eventId);
+    }
+
+    const refreshedEv = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow;
+    const sendOptions = {
+      templateNameOverride: templateName,
+      templateLanguageOverride: templateLanguage,
+      bodyVarsModeOverride: bodyVarsMode,
+      headerMode,
+      customHeaderImageUrl: headerMode === 'custom_url' ? customHeaderImageUrl : undefined,
+      personalNote: personalNote || undefined,
+    };
+
+    if (targetGuests.length <= 15) {
+      const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+      let sentCount = 0;
+      let failedCount = 0;
+      const errors: Array<{ guestId: number; name: string; error: string }> = [];
+
+      for (const guest of targetGuests) {
+        if (refreshedEv.daily_cap != null && refreshedEv.daily_cap > 0 && refreshedEv.practice_mode !== 1) {
+          const sentToday = getTodaySendCount(db, eventId);
+          if (sentToday >= refreshedEv.daily_cap) {
+            failedCount++;
+            errors.push({
+              guestId: guest.id,
+              name: guest.name,
+              error: `Daily limit (${refreshedEv.daily_cap}) reached.`,
+            });
+            continue;
+          }
+        }
+
+        const sendRes = await sendInviteToGuest(db, refreshedEv, guest, baseUrl, sendOptions);
+        if (sendRes.ok) {
+          sentCount++;
+        } else {
+          failedCount++;
+          errors.push({
+            guestId: guest.id,
+            name: guest.name,
+            error: sendRes.error || 'Send failed',
+          });
+        }
+      }
+
+      logActivity(
+        db,
+        eventId,
+        req.organiser!.email,
+        'personalised_invite_sent',
+        `Sent personalised invite (${templateName}, header: ${headerMode}) to ${sentCount}/${targetGuests.length} guest(s)${refreshedEv.practice_mode ? ' (Practice mode)' : ''}.`,
+      );
+
+      res.json({
+        ok: failedCount === 0,
+        mode: 'immediate',
+        totalCount: targetGuests.length,
+        sentCount,
+        failedCount,
+        errors,
+        counts: computeEventGuestCounts(eventId),
+        event: serializeEvent(refreshedEv),
+      });
+      return;
+    }
+
+    const running = db
+      .prepare("SELECT id FROM send_batches WHERE event_id = ? AND status = 'running'")
+      .get(eventId) as { id: number } | undefined;
+    if (running) {
+      res.status(409).json({
+        error: 'A background send is already running for this event. Stop it before starting another.',
+      });
+      return;
+    }
+
+    const now = nowUtcIso();
+    const info = db
+      .prepare(
+        `INSERT INTO send_batches
+         (event_id, kind, status, guest_ids_json, total_count, started_by, meta_json, created_at, updated_at)
+         VALUES (?, 'invite_personal', 'running', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        eventId,
+        JSON.stringify(targetGuests.map((g) => g.id)),
+        targetGuests.length,
+        req.organiser!.email,
+        JSON.stringify(sendOptions),
+        now,
+        now,
+      );
+
+    logActivity(
+      db,
+      eventId,
+      req.organiser!.email,
+      'batch_invite_personal_started',
+      `Started personalised invite (${templateName}) for ${targetGuests.length} guest(s).`,
+    );
+
+    res.status(201).json({
+      ok: true,
+      mode: 'batch',
+      batchId: Number(info.lastInsertRowid),
+      totalCount: targetGuests.length,
+      event: serializeEvent(refreshedEv),
     });
   });
 
@@ -2909,6 +3246,10 @@ export function registerAppRoutes(
       'Reminder Time (IST)',
       'Checked In Time (IST)',
       'Checked In By',
+      'Check-in Welcome Status',
+      'Check-in Welcome Time (IST)',
+      'Thank-you Status',
+      'Thank-you Time (IST)',
       'Remarks',
       'Last Error',
     ];
@@ -2929,6 +3270,10 @@ export function registerAppRoutes(
           formatIst(g.reminder_at),
           formatIst(g.checked_in_at),
           g.checked_in_by ?? '',
+          g.checkin_msg_status,
+          formatIst(g.checkin_msg_at),
+          g.thankyou_status,
+          formatIst(g.thankyou_at),
           g.remarks,
           g.last_error,
         ]
@@ -3109,6 +3454,7 @@ export function registerAppRoutes(
 
   app.post('/api/organiser/restore-backup', requireOrganiser, (req: OrganiserRequest, res: Response) => {
     const items = Array.isArray(req.body?.events) ? req.body.events : [];
+    const replacePristineDefault = Boolean(req.body?.replacePristineDefault);
     if (items.length === 0) {
       res.json({ ok: true, restoredEvents: 0, restoredGuests: 0 });
       return;
@@ -3119,6 +3465,27 @@ export function registerAppRoutes(
     const now = nowUtcIso();
 
     const tx = db.transaction(() => {
+      if (replacePristineDefault) {
+        const eventCount = (db.prepare('SELECT COUNT(*) AS cnt FROM events').get() as { cnt: number }).cnt;
+        const totalGuests = (db.prepare('SELECT COUNT(*) AS cnt FROM guests').get() as { cnt: number }).cnt;
+        if (eventCount === 1 && totalGuests === 0) {
+          const seeded = db
+            .prepare('SELECT id, slug, sheet_id, apps_script_url, created_at, updated_at FROM events LIMIT 1')
+            .get() as
+            | { id: number; slug: string; sheet_id: string; apps_script_url: string; created_at: string; updated_at: string }
+            | undefined;
+          if (
+            seeded &&
+            seeded.slug === 'sso-andheri' &&
+            seeded.created_at === seeded.updated_at &&
+            !seeded.sheet_id &&
+            !seeded.apps_script_url
+          ) {
+            db.prepare('DELETE FROM events WHERE id = ?').run(seeded.id);
+          }
+        }
+      }
+
       for (const item of items) {
         if (!item || typeof item !== 'object') continue;
         const payload = (item.payload && typeof item.payload === 'object' ? item.payload : item) as Record<
@@ -3159,17 +3526,27 @@ export function registerAppRoutes(
           const noPhrasesJson = Array.isArray(payload.noPhrases)
             ? JSON.stringify(payload.noPhrases.map(String))
             : defaults.no_phrases_json;
+          const sendConcurrency =
+            payload.sendConcurrency != null && Number.isFinite(Number(payload.sendConcurrency))
+              ? Math.max(1, Math.min(8, Number(payload.sendConcurrency)))
+              : defaults.send_concurrency;
 
           const info = db
             .prepare(
               `INSERT INTO events
                (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix,
                 invite_image_url, pass_layout_json,
-                template_invite, template_invite_body_vars, template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
+                template_invite, template_invite_body_vars, template_invite_personal, template_invite_personal_body_vars,
+                template_pass, template_pass_body_vars,
+                template_reminder, template_reminder_body_vars,
+                template_reminder_2, template_reminder_2_body_vars,
+                template_reminder_3, template_reminder_3_body_vars,
+                template_checkin, template_checkin_body_vars, send_on_checkin,
+                template_thankyou, template_thankyou_body_vars,
                 template_language,
-                daily_cap, send_rate_ms, qr_on_yes, practice_mode, yes_phrases_json, no_phrases_json,
-                sheet_id, sheet_tab, sheet_auto_sync, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                daily_cap, send_rate_ms, send_concurrency, qr_on_yes, practice_mode, yes_phrases_json, no_phrases_json,
+                sheet_id, sheet_tab, sheet_auto_sync, apps_script_url, bridge_token, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               rawSlug,
@@ -3186,24 +3563,38 @@ export function registerAppRoutes(
               passLayoutJson,
               String(payload.templateInvite ?? ''),
               normalizeBodyVars(payload.templateInviteBodyVars, 'none'),
+              String(payload.templateInvitePersonal ?? ''),
+              normalizeBodyVars(payload.templateInvitePersonalBodyVars, 'guest_name'),
               String(payload.templatePass ?? ''),
               normalizeBodyVars(payload.templatePassBodyVars, 'guest_name'),
               String(payload.templateReminder ?? ''),
               normalizeBodyVars(payload.templateReminderBodyVars, 'guest_name'),
+              String(payload.templateReminder2 ?? ''),
+              normalizeBodyVars(payload.templateReminder2BodyVars, 'guest_name'),
+              String(payload.templateReminder3 ?? ''),
+              normalizeBodyVars(payload.templateReminder3BodyVars, 'guest_name'),
+              String(payload.templateCheckin ?? ''),
+              normalizeBodyVars(payload.templateCheckinBodyVars, 'guest_name'),
+              payload.sendOnCheckin === true ? 1 : 0,
+              String(payload.templateThankyou ?? ''),
+              normalizeBodyVars(payload.templateThankyouBodyVars, 'guest_name'),
               String(payload.templateLanguage ?? 'en') || 'en',
               payload.dailyCap != null && Number.isFinite(Number(payload.dailyCap))
                 ? Math.max(1, Number(payload.dailyCap))
                 : null,
               payload.sendRateMs != null && Number.isFinite(Number(payload.sendRateMs))
-                ? Math.max(200, Math.min(10000, Number(payload.sendRateMs)))
-                : 1000,
+                ? Math.max(50, Math.min(10000, Number(payload.sendRateMs)))
+                : defaults.send_rate_ms,
+              sendConcurrency,
               payload.qrOnYes === false ? 0 : 1,
               payload.practiceMode === true ? 1 : 0,
               yesPhrasesJson,
               noPhrasesJson,
               String(payload.sheetId ?? ''),
-              String(payload.sheetTab ?? ''),
+              String(payload.sheetTab ?? '') || 'qr_invite',
               payload.sheetAutoSync === true ? 1 : 0,
+              String(payload.appsScriptUrl ?? ''),
+              generateBridgeToken(),
               String(payload.createdAt ?? now),
               String(payload.updatedAt ?? now),
             );
@@ -3214,15 +3605,17 @@ export function registerAppRoutes(
         const guestList = Array.isArray(item.guests) ? item.guests : [];
         const existingPassIds = new Set<string>(
           (db.prepare('SELECT pass_id FROM guests WHERE event_id = ?').all(evRow.id) as Array<{ pass_id: string }>).map(
-            (r) => r.pass_id,
+            (r) => r.pass_id.toLowerCase(),
           ),
         );
         const insertGuestStmt = db.prepare(
           `INSERT INTO guests
            (event_id, name, phone, phone_last10, pass_id, pass_attempt, rsvp, rsvp_at,
-            invite_status, invite_at, pass_status, pass_at, reminder_status, reminder_at,
-            checked_in_at, checked_in_by, remarks, last_error, last_result, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            invite_status, invite_at, pass_status, pass_at, pass_claimed_for_rsvp_at,
+            reminder_status, reminder_at, reminder_count, reminder_1_at, reminder_2_at, reminder_3_at,
+            checkin_msg_status, checkin_msg_at, thankyou_status, thankyou_at,
+            checked_in_at, checked_in_by, remarks, sheet_excluded, last_error, last_result, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
 
         for (const rawG of guestList) {
@@ -3234,11 +3627,11 @@ export function registerAppRoutes(
 
           let passId = String(g.passId ?? '').trim();
           let attempt = 0;
-          if (!/^[A-Z]{2,4}\d{4}[a-z]{3}$/.test(passId)) {
+          if (!/^[A-Za-z0-9_-]{4,32}$/.test(passId)) {
             let allocated = '';
             for (let a = 0; a < 50; a++) {
               const candidate = computePassId(secrets.passIdSecret, evRow.pass_prefix, gName, gPhone, a);
-              if (!existingPassIds.has(candidate)) {
+              if (!existingPassIds.has(candidate.toLowerCase())) {
                 allocated = candidate;
                 attempt = a;
                 break;
@@ -3246,12 +3639,20 @@ export function registerAppRoutes(
             }
             if (!allocated) continue;
             passId = allocated;
-          } else if (existingPassIds.has(passId)) {
+          } else if (existingPassIds.has(passId.toLowerCase())) {
             continue;
           }
-          existingPassIds.add(passId);
+          existingPassIds.add(passId.toLowerCase());
 
           const rsvp = g.rsvp === 'yes' || g.rsvp === 'no' ? g.rsvp : '';
+          const rsvpAt = typeof g.rsvpAt === 'string' && g.rsvpAt ? g.rsvpAt : null;
+          const passStatus = String(g.passStatus ?? 'not_sent');
+          const passClaimedAt =
+            rsvp === 'yes' && ['sent', 'delivered', 'read', 'practice'].includes(passStatus)
+              ? rsvpAt || now
+              : null;
+          const reminderCount = Number.isFinite(Number(g.reminderCount)) ? Math.max(0, Number(g.reminderCount)) : 0;
+
           insertGuestStmt.run(
             evRow.id,
             gName,
@@ -3260,16 +3661,26 @@ export function registerAppRoutes(
             passId,
             attempt,
             rsvp,
-            typeof g.rsvpAt === 'string' && g.rsvpAt ? g.rsvpAt : null,
+            rsvpAt,
             String(g.inviteStatus ?? 'not_invited'),
             typeof g.inviteAt === 'string' && g.inviteAt ? g.inviteAt : null,
-            String(g.passStatus ?? 'not_sent'),
+            passStatus,
             typeof g.passAt === 'string' && g.passAt ? g.passAt : null,
+            passClaimedAt,
             String(g.reminderStatus ?? 'not_sent'),
             typeof g.reminderAt === 'string' && g.reminderAt ? g.reminderAt : null,
+            reminderCount,
+            typeof g.reminder1At === 'string' && g.reminder1At ? g.reminder1At : null,
+            typeof g.reminder2At === 'string' && g.reminder2At ? g.reminder2At : null,
+            typeof g.reminder3At === 'string' && g.reminder3At ? g.reminder3At : null,
+            String(g.checkinMsgStatus ?? 'not_sent') || 'not_sent',
+            typeof g.checkinMsgAt === 'string' && g.checkinMsgAt ? g.checkinMsgAt : null,
+            String(g.thankyouStatus ?? 'not_sent') || 'not_sent',
+            typeof g.thankyouAt === 'string' && g.thankyouAt ? g.thankyouAt : null,
             typeof g.checkedInAt === 'string' && g.checkedInAt ? g.checkedInAt : null,
             typeof g.checkedInBy === 'string' && g.checkedInBy ? g.checkedInBy : null,
             String(g.remarks ?? ''),
+            g.sheetExcluded === true ? 1 : 0,
             String(g.lastError ?? ''),
             String(g.lastResult ?? ''),
             String(g.createdAt ?? now),
