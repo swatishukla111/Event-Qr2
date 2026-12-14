@@ -939,6 +939,10 @@ describe('SSO Events Core Guarantees', () => {
     expect(normalizeScannedPassId('sso0798KSB\r\n')).toBe('SSO0798ksb');
     expect(normalizeScannedPassId('https://events.example.org/pass/SSO0798ksb.png?v=123\n')).toBe('SSO0798ksb');
     expect(normalizeScannedPassId('  sso1234ABC\t ')).toBe('SSO1234abc');
+    // QR codes printed by the previous tool: Pass ID in capitals, with or without the old SSOEVT: start
+    expect(normalizeScannedPassId('SSO9966GTS')).toBe('SSO9966gts');
+    expect(normalizeScannedPassId('SSOEVT:SSO9966gts')).toBe('SSO9966gts');
+    expect(normalizeScannedPassId('ssoevt:SSO9966GTS\r\n')).toBe('SSO9966gts');
 
     const db = createDatabase(':memory:');
     try {
