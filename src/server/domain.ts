@@ -375,13 +375,16 @@ export function explainWhatsAppError(rawText: string, errorCode?: string | null)
   const codeTrimmed = String(errorCode ?? '').trim();
   const combined = `${codeTrimmed} ${rawText ?? ''}`;
   if (combined.includes('132000')) {
+    if (/header|image|media/i.test(combined)) {
+      return 'Error 132000: The number of fill-in values does not match the template. If your template already has its own image saved in Tubelight, select "Template\'s own Tubelight image / No image".';
+    }
     return 'Error 132000: The number of fill-in values does not match the template.';
   }
   if (combined.includes('132001')) {
     return 'Error 132001: This template name or language does not exist at WhatsApp, usually because the template was just edited and is under review again.';
   }
   if (combined.includes('132012')) {
-    return 'Error 132012: Template header or parameter format mismatch. Make sure the template header is an Image (or matches what is being sent) and the image link is publicly reachable.';
+    return 'Error 132012: Template header format mismatch. If your template already has its own image in Tubelight, select "Template\'s own Tubelight image / No image"; otherwise ensure the template header is a dynamic Image and the link is publicly reachable.';
   }
   if (combined.includes('131049')) {
     return 'Error 131049: WhatsApp skipped this Marketing message due to Meta per-user frequency capping. Try another number or wait before resending.';

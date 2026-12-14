@@ -1216,8 +1216,10 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const openPersonalInviteModal = (preselectedGuests?: GuestItem[]) => {
     if (!currentEvent) return;
     const initial = preselectedGuests && preselectedGuests.length > 0 ? preselectedGuests : [];
-    const initialTpl = (currentEvent.templateInvitePersonal || currentEvent.templateInvite || '').trim();
-    const matchedTpl = tlTemplates.find((t) => t.name.toLowerCase() === initialTpl.toLowerCase());
+    const initialTpl = (currentEvent.templateInvitePersonal || '').trim();
+    const matchedTpl = initialTpl
+      ? tlTemplates.find((t) => t.name.toLowerCase() === initialTpl.toLowerCase())
+      : undefined;
     const initialBodyVars: TemplateBodyVars =
       matchedTpl?.bodyParamCount === 0
         ? 'none'
@@ -1225,13 +1227,20 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           ? 'guest_name_and_note'
           : matchedTpl?.bodyParamCount === 1
             ? 'guest_name'
-              : currentEvent.templateInvitePersonal
-                ? (currentEvent.templateInvitePersonalBodyVars || 'guest_name')
-                : (currentEvent.templateInviteBodyVars || 'none');
+            : initialTpl
+              ? (currentEvent.templateInvitePersonalBodyVars || 'guest_name')
+              : 'guest_name';
+    const isSameAsRegularInvite =
+      Boolean(initialTpl) &&
+      initialTpl.toLowerCase() === (currentEvent.templateInvite || '').trim().toLowerCase();
     const initialHeaderMode: PersonalInviteHeaderMode =
       matchedTpl && (matchedTpl.headerFormat === 'NONE' || matchedTpl.headerFormat === 'TEXT')
         ? 'no_image'
-        : 'invite_image';
+        : currentEvent.hasUploadedPersonalInviteImage
+          ? 'custom_upload'
+          : isSameAsRegularInvite
+            ? 'invite_image'
+            : 'no_image';
     setPiSelectedGuests(initial);
     setPiSearch('');
     setPiSearchResults(guests.slice(0, 25));
@@ -1530,11 +1539,18 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           : Number(data.qrSentCount ?? 0) > 0
             ? `, ${data.qrSentCount} QR pass(es) auto-triggered`
             : '';
-      setBannerNotice(
-        data.mode === 'batch'
-          ? `Queued personalised invite batch (${piTemplateName.trim()}${qrNotice}) for ${data.totalCount} guest(s).`
-          : `Personalised invite (${piTemplateName.trim()}): ${data.sentCount} sent${qrNotice}${data.failedCount ? `, ${data.failedCount} failed` : ''}. Saved to Google Sheet & ready for door scanner.`,
-      );
+      if (data.mode !== 'batch' && Number(data.sentCount ?? 0) === 0 && Number(data.failedCount ?? 0) > 0) {
+        const firstErr = Array.isArray(data.errors) && data.errors[0]?.error ? ` (${data.errors[0].error})` : '';
+        setBannerError(
+          `Personalised invite (${piTemplateName.trim()}) failed for ${data.failedCount} guest(s)${firstErr}.`,
+        );
+      } else {
+        setBannerNotice(
+          data.mode === 'batch'
+            ? `Queued personalised invite batch (${piTemplateName.trim()}${qrNotice}) for ${data.totalCount} guest(s).`
+            : `Personalised invite (${piTemplateName.trim()}): ${data.sentCount} sent${qrNotice}${data.failedCount ? `, ${data.failedCount} failed` : ''}. Saved to Google Sheet & ready for door scanner.`,
+        );
+      }
     } catch (err) {
       setPiError(err instanceof Error ? err.message : 'Personalised invite failed.');
     } finally {
@@ -3267,13 +3283,22 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         </button>
                       </div>
                       <p className="text-xs text-[#4a3a68] truncate">
-                        <span className="font-mono-num">{currentEvent.templateInvite || 'Not set'}</span> ({currentEvent.templateLanguage}) · {formatBodyVarsLabel(currentEvent.templateInviteBodyVars, 'none')}
+                        Regular: <span className="font-mono-num">{currentEvent.templateInvite || 'Not set'}</span> ({currentEvent.templateLanguage}) · {formatBodyVarsLabel(currentEvent.templateInviteBodyVars, 'none')}
                       </p>
                       {currentEvent.templateInvitePersonal && (
-                        <p className="text-[11px] text-[#4a3a68] truncate">
-                          Personalised: <span className="font-mono-num">{currentEvent.templateInvitePersonal}</span> ·{' '}
-                          {formatBodyVarsLabel(currentEvent.templateInvitePersonalBodyVars, 'guest_name')}
-                        </p>
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[#4a3a68]">
+                          <p className="truncate">
+                            Personalised: <span className="font-mono-num">{currentEvent.templateInvitePersonal}</span> ·{' '}
+                            {formatBodyVarsLabel(currentEvent.templateInvitePersonalBodyVars, 'guest_name')}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => openPersonalInviteModal()}
+                            className="shrink-0 font-label text-[#4e0e96] hover:underline cursor-pointer"
+                          >
+                            Send now
+                          </button>
+                        </div>
                       )}
 
                       {(activeInviteBatch || activePersonalInviteBatch) && (
@@ -3362,14 +3387,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         }
                         className="w-full sso-primary-gradient text-white font-label text-xs py-2.5 rounded-full cursor-pointer disabled:opacity-45"
                       >
-                        Send invite to unreceived ({pendingInviteCount})
+                        Send regular invite to unreceived ({pendingInviteCount})
                       </button>
                       <button
                         type="button"
                         onClick={() => openPersonalInviteModal()}
                         className="w-full px-3 py-2 rounded-full border border-[#4e0e96] bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] font-label text-xs cursor-pointer"
                       >
-                        Send personalised invite (CSV / VIP)
+                        Send personalised invite ({currentEvent.templateInvitePersonal || 'CSV / VIP'})
                       </button>
                       {pendingInviteCount > 0 && (
                         <button
@@ -4869,6 +4894,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     <option value="guest_name">{'Guest name ({{1}})'}</option>
                     <option value="guest_name_and_note">{'Guest name + note ({{1}}, {{2}})'}</option>
                   </select>
+                  <p className="text-[11px] text-[#656c78] mt-1">
+                    Sent from <span className="font-semibold">Personalised invite (CSV)</span> — if this template already has its own image saved in Tubelight, pick &ldquo;Template&apos;s own Tubelight image / No image&rdquo; there.
+                  </p>
                 </div>
               </div>
 
@@ -6773,6 +6801,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         )}
                       </select>
                     </div>
+                    {nameField === 'templateInvitePersonal' && (
+                      <p className="text-[11px] text-[#656c78]">
+                        Sent via <span className="font-semibold">Personalised invite (CSV / VIP)</span> (not the regular Invite button).
+                      </p>
+                    )}
                   </div>
                 ))}
 
@@ -6935,7 +6968,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   Upload your separate <span className="font-semibold">Name &amp; Contact CSV</span> (e.g. 30 VIP guests), choose your personalised WhatsApp template, and click <span className="font-semibold">Send</span>.
                 </p>
                 <p className="text-[#4a3a68]">
-                  Their names, phone numbers &amp; Pass IDs sync into the <span className="font-semibold">same connected Google Sheet</span>, QR Passes auto-trigger, they are marked invited so <span className="font-semibold">Send invite to unreceived</span> only goes to your remaining regular guests, and Reminders, Check-in &amp; Thank-you include everyone.
+                  Their names, phone numbers &amp; Pass IDs sync into the <span className="font-semibold">same connected Google Sheet</span>, you control whether to send only this invite or also auto-trigger QR Passes, they are marked invited so <span className="font-semibold">Send invite to unreceived</span> only goes to your remaining regular guests, and Reminders, Check-in &amp; Thank-you include everyone.
                 </p>
                 {currentEvent && (currentEvent.sheetId || currentEvent.appsScriptUrl) && (
                   <p className={`text-[11px] font-medium ${sheetsTokenReady || currentEvent.appsScriptUrl ? 'text-[#297a31]' : 'text-[#d24a00]'}`}>
@@ -7142,12 +7175,16 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
                           if (tpl.headerFormat === 'NONE' || tpl.headerFormat === 'TEXT') {
                             setPiHeaderMode('no_image');
-                          } else if (tpl.headerFormat === 'IMAGE' && piHeaderMode === 'no_image') {
-                            setPiHeaderMode(
-                              piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage
-                                ? 'custom_upload'
-                                : 'invite_image',
-                            );
+                          } else if (tpl.headerFormat === 'IMAGE') {
+                            const isRegular =
+                              tpl.name.toLowerCase() === (currentEvent?.templateInvite || '').trim().toLowerCase();
+                            if (piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage) {
+                              setPiHeaderMode('custom_upload');
+                            } else if (isRegular) {
+                              setPiHeaderMode('invite_image');
+                            } else if (piHeaderMode === 'invite_image') {
+                              setPiHeaderMode('no_image');
+                            }
                           }
                         }}
                         className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
@@ -7175,12 +7212,16 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                             else if (tpl.bodyParamCount === 1) setPiBodyVarsMode('guest_name');
                             if (tpl.headerFormat === 'NONE' || tpl.headerFormat === 'TEXT') {
                               setPiHeaderMode('no_image');
-                            } else if (tpl.headerFormat === 'IMAGE' && piHeaderMode === 'no_image') {
-                              setPiHeaderMode(
-                                piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage
-                                  ? 'custom_upload'
-                                  : 'invite_image',
-                              );
+                            } else if (tpl.headerFormat === 'IMAGE') {
+                              const isRegular =
+                                tpl.name.toLowerCase() === (currentEvent?.templateInvite || '').trim().toLowerCase();
+                              if (piUploadedImageReady || currentEvent?.hasUploadedPersonalInviteImage) {
+                                setPiHeaderMode('custom_upload');
+                              } else if (isRegular) {
+                                setPiHeaderMode('invite_image');
+                              } else if (piHeaderMode === 'invite_image') {
+                                setPiHeaderMode('no_image');
+                              }
                             }
                           }}
                           className={`px-2.5 py-1 rounded-full text-[11px] font-mono-num border cursor-pointer ${
@@ -7196,6 +7237,13 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   </div>
                 )}
 
+                {currentEvent?.templateInvite &&
+                  piTemplateName.trim().toLowerCase() === currentEvent.templateInvite.trim().toLowerCase() && (
+                    <p className="text-[11px] text-[#9c3600] bg-[#fff2ea] border border-[#d24a00]/30 px-3 py-2 rounded-xl">
+                      Note: <span className="font-mono-num font-semibold">{piTemplateName}</span> is your regular Event Invite template. Select your personalised Tubelight template above if you want to send the other template.
+                    </p>
+                  )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className="sm:col-span-2">
                     <label className="block text-[11px] font-medium text-[#4a3a68] mb-1">Approved Tubelight template name</label>
@@ -7203,7 +7251,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       type="text"
                       value={piTemplateName}
                       onChange={(e) => setPiTemplateName(e.target.value)}
-                      placeholder="e.g. sso_vip_personal_invite"
+                      placeholder="Choose from dropdown above or type template name"
                       className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
                     />
                   </div>
@@ -7238,11 +7286,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       onChange={(e) => setPiHeaderMode(e.target.value as PersonalInviteHeaderMode)}
                       className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs"
                     >
-                      <option value="invite_image">Event invitation image</option>
+                      <option value="no_image">Template&apos;s own Tubelight image / No image</option>
                       <option value="custom_upload">Upload personalised image (PNG / JPEG)</option>
+                      <option value="invite_image">Regular event invitation image</option>
                       <option value="guest_qr_pass">Guest&apos;s own scannable QR Pass PNG</option>
                       <option value="custom_url">Custom header image URL</option>
-                      <option value="no_image">No image (text-only message)</option>
                     </select>
                   </div>
                 </div>
@@ -7350,7 +7398,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
 
                 {piHeaderMode === 'no_image' && (
                   <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] text-xs text-[#4a3a68]">
-                    No header image will be attached — sends as a clean text-only personalised WhatsApp template.
+                    Uses your template&apos;s own image already saved inside Tubelight (or sends text-only if the template has no header image). No extra image URL is sent from here.
                   </div>
                 )}
 
@@ -7420,11 +7468,28 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 const trackedBatch = piResult.batchId
                   ? batches.find((b) => b.id === piResult.batchId)
                   : activePersonalInviteBatch;
+                const allImmediateFailed =
+                  piResult.mode === 'immediate' &&
+                  Number(piResult.sentCount ?? 0) === 0 &&
+                  Number(piResult.failedCount ?? 0) > 0;
+                const hasPartialWarning =
+                  (piResult.mode === 'immediate' && (Number(piResult.failedCount ?? 0) > 0 || Number(piResult.qrFailedCount ?? 0) > 0)) ||
+                  (trackedBatch?.status === 'completed' && (trackedBatch.failedCount ?? 0) > 0);
+                const boxStyle = allImmediateFailed
+                  ? 'bg-[#fdeef1] border-[#ce0035]/30'
+                  : hasPartialWarning
+                    ? 'bg-[#fff2ea] border-[#d24a00]/30'
+                    : 'bg-[#edf9ee] border-[#297a31]/30';
+                const headingStyle = allImmediateFailed
+                  ? 'text-[#ce0035]'
+                  : hasPartialWarning
+                    ? 'text-[#9c3600]'
+                    : 'text-[#297a31]';
                 return (
-                  <div className="p-3.5 rounded-xl bg-[#edf9ee] border border-[#297a31]/30 text-xs text-[#2e2145] space-y-2">
+                  <div className={`p-3.5 rounded-xl border text-xs text-[#2e2145] space-y-2 ${boxStyle}`}>
                     {piResult.mode === 'batch' ? (
                       <>
-                        <p className="font-semibold text-[#297a31]">
+                        <p className={`font-semibold ${headingStyle}`}>
                           {trackedBatch?.status === 'completed'
                             ? `Completed ${trackedBatch.sentCount} of ${trackedBatch.totalCount} personalised invite(s)${trackedBatch.failedCount ? ` (${trackedBatch.failedCount} failed)` : ''}. Synced to Google Sheet and included in Reminders, Check-in & Thank-you.`
                             : trackedBatch
@@ -7463,8 +7528,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           </div>
                         )}
                       </>
+                    ) : allImmediateFailed ? (
+                      <p className={`font-semibold ${headingStyle}`}>
+                        Personalised invite was NOT sent ({piResult.failedCount} failed). See the Tubelight error below:
+                      </p>
                     ) : (
-                      <p className="font-semibold text-[#297a31]">
+                      <p className={`font-semibold ${headingStyle}`}>
                         Sent {piResult.sentCount ?? 0} of {piResult.totalCount} personalised invite(s)
                         {Number(piResult.qrSentCount ?? 0) > 0 ? ` and auto-triggered ${piResult.qrSentCount} QR Pass(es)` : ''}
                         {piResult.failedCount ? ` (${piResult.failedCount} failed)` : ''}. Saved to Google Sheet, ready for door QR scanning, and included in Reminders / Check-in / Thank-you.

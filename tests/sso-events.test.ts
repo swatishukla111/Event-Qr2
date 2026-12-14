@@ -3392,7 +3392,8 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
       expect(sendUploadJson.sentCount).toBe(1);
       expect(sentPayloads[1]?.header_params?.[0]).toContain('/personal-invite-image.png');
 
-      // 4. Send test + real personalised invite with no_image (omits header_params even without spec restriction)
+      // 4. Send test + real personalised invite with no_image (uses template's own Tubelight image / no header_params override)
+      //    and confirm neither regular invite nor QR pass is sent
       const sendNoImgRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/send-personalised-invite`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3402,11 +3403,25 @@ describe('Import from previous tool (legacy CSV migration & scanner compatibilit
           templateLanguage: 'en',
           bodyVarsMode: 'guest_name',
           headerMode: 'no_image',
+          autoTriggerQr: false,
         }),
       });
       expect(sendNoImgRes.status).toBe(200);
+      const sendNoImgJson = (await sendNoImgRes.json()) as { sentCount: number; qrSentCount: number };
+      expect(sendNoImgJson.sentCount).toBe(1);
+      expect(sendNoImgJson.qrSentCount).toBe(0);
+      expect(sentPayloads).toHaveLength(3);
+      expect(sentPayloads[2]?.template_name).toBe('vip_personal_img');
       expect(sentPayloads[2]?.header_params).toEqual([]);
       expect(sentPayloads[2]?.body_params).toEqual(['Dr. Custom Media Guest']);
+      const guestAfterPersonal = db.prepare('SELECT invite_status, pass_status FROM guests WHERE id = ?').get(guestId) as {
+        invite_status: string;
+        pass_status: string;
+      };
+      expect(guestAfterPersonal.invite_status).toBe('sent');
+      expect(guestAfterPersonal.pass_status).toBe('not_sent');
+      expect(explainWhatsAppError('header mismatch', '132012')).toContain("Template's own Tubelight image / No image");
+      expect(explainWhatsAppError('header localizable_params', '132000')).toContain("Template's own Tubelight image / No image");
 
       // 5. Delete uploaded personalised image and confirm custom_upload is rejected again
       const delRes = await originalFetch(`${apiBase}/api/organiser/events/${evId}/personal-invite-image`, {
