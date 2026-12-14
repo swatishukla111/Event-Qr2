@@ -70,22 +70,50 @@ function isTruthyHistoryMarker(raw: string): boolean {
 }
 
 function extractWrappedHistoryIso(raw: string): string | null {
-  const direct = parseIstTimestampToUtcIso(raw);
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return null;
+  const direct = parseIstTimestampToUtcIso(trimmed);
   if (direct) return direct;
-  const wrapped = raw.match(/\(([^)]+)\)/);
-  if (wrapped) return parseIstTimestampToUtcIso(wrapped[1]);
+
+  // Strip common status prefixes/suffixes like "Sent 2026-12-13 12:01:13 (auto)" or "Yes (13 Dec 2026, 12:01)"
+  const stripped = trimmed
+    .replace(/^(?:sent|yes|delivered|read|practice|auto|checked\s*in|#\d+)\b[\s:\-]*/i, '')
+    .replace(/\s*\((?:auto|manual|ist|bot|history|whatsapp)\)\s*$/i, '')
+    .trim();
+  if (stripped && stripped !== trimmed) {
+    const parsedStripped = parseIstTimestampToUtcIso(stripped);
+    if (parsedStripped) return parsedStripped;
+  }
+
+  const wrapped = trimmed.match(/\(([^)]+)\)/);
+  if (wrapped) {
+    const inner = parseIstTimestampToUtcIso(wrapped[1]);
+    if (inner) return inner;
+  }
   return null;
 }
 
 function parseExplicitMessageStatus(raw: string): 'read' | 'delivered' | 'sent' | 'practice' | 'failed' | '' {
   const s = raw.trim().toLowerCase();
-  if (s === 'read') return 'read';
-  if (s === 'delivered') return 'delivered';
-  if (s === 'sent' || s === 'accepted' || s === 'invited' || s === 'yes' || s === 'true' || s === '1' || s.startsWith('yes (')) {
+  if (!s) return '';
+  if (s === 'read' || s.startsWith('read ') || s.startsWith('read(')) return 'read';
+  if (s === 'delivered' || s.startsWith('delivered ') || s.startsWith('delivered(')) return 'delivered';
+  if (
+    s === 'sent' ||
+    s.startsWith('sent ') ||
+    s.startsWith('sent(') ||
+    s === 'accepted' ||
+    s === 'invited' ||
+    s === 'yes' ||
+    s === 'true' ||
+    s === '1' ||
+    s.startsWith('yes ') ||
+    s.startsWith('yes(')
+  ) {
     return 'sent';
   }
-  if (s === 'practice' || s.startsWith('practice (')) return 'practice';
-  if (s === 'failed') return 'failed';
+  if (s === 'practice' || s.startsWith('practice ') || s.startsWith('practice(')) return 'practice';
+  if (s === 'failed' || s.startsWith('failed ') || s.startsWith('failed(')) return 'failed';
   return '';
 }
 
@@ -161,6 +189,7 @@ interface ParsedLegacyRow {
   checkedIn: boolean;
   checkedInAt: string | null;
   checkedInBy: string | null;
+  remarks: string;
 }
 
 export function importPreviousToolCsv(
@@ -236,6 +265,7 @@ export function importPreviousToolCsv(
     'reminder sent',
   ]);
   const idxReminderStatus = findColumnIndex(headers, ['reminder status']);
+  const idxCheckedInFlag = findColumnIndex(headers, ['checked in', 'checked in status', 'checkin']);
   const idxCheckedInAt = findColumnIndex(headers, [
     'checked in at',
     'checked in time',
@@ -245,6 +275,7 @@ export function importPreviousToolCsv(
     'checked in',
   ]);
   const idxCheckedInBy = findColumnIndex(headers, ['checked in by', 'check in by', 'scanned by', 'staff']);
+  const idxRemarks = findColumnIndex(headers, ['remarks', 'remark', 'notes', 'note']);
 
   if (idxName === -1 || idxPhone === -1 || idxPassId === -1) {
     throw new Error('CSV header must contain at least "Name", "Phone", and "Pass ID" columns.');
