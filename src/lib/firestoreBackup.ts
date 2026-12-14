@@ -20,7 +20,8 @@ import {
 
 const CHUNK_SIZE = 250;
 const MAX_CHUNKS = 100;
-const WORKSPACE_DOC_ID = '__workspace__';
+// Firestore refuses document ids of the form __name__ ("reserved"), which made every cloud save fail.
+const WORKSPACE_DOC_ID = 'workspace-metadata';
 
 interface SnapshotEventEntry {
   event: Record<string, unknown>;
