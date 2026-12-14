@@ -34,6 +34,13 @@ const MIRROR_HEADERS = [
   'Reminder Sent',
 ];
 
+export function extractSpreadsheetId(raw: string): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  const match = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  return match ? match[1] : trimmed;
+}
+
 function colIndexToA1(idx: number): string {
   let n = idx;
   let s = '';
@@ -107,8 +114,16 @@ export function getInMemorySheetsToken(eventId: number): string | null {
   return item.token;
 }
 
+export function clearInMemorySheetsToken(eventId: number): void {
+  activeSheetsTokens.delete(eventId);
+  const pendingTimer = immediateSyncTimers.get(eventId);
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
+    immediateSyncTimers.delete(eventId);
+  }
+}
+
 async function resolveSheetTab(spreadsheetId: string, preferredTab: string, accessToken: string): Promise<string> {
-  if (preferredTab.trim()) return preferredTab.trim();
   const metaRes = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties.title`,
     {
@@ -125,9 +140,48 @@ async function resolveSheetTab(spreadsheetId: string, preferredTab: string, acce
     .map((s) => s.properties?.title)
     .filter((t): t is string => Boolean(t));
   if (titles.length === 0) throw new Error('Could not find any worksheet tab in that Google Sheet.');
+
+  const preferred = preferredTab.trim();
+  if (preferred) {
+    const exactMatch = titles.find((t) => t.trim().toLowerCase() === preferred.toLowerCase());
+    if (exactMatch) return exactMatch;
+
+    if (preferred.toLowerCase() === QR_INVITE_TAB) {
+      const legacy = titles.find((t) => t.trim().toLowerCase() === 'qr+invite');
+      if (legacy) return legacy;
+    }
+
+    // Auto-create the requested tab if it does not exist yet
+    const createRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          requests: [{ addSheet: { properties: { title: preferred } } }],
+        }),
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    if (createRes.ok) {
+      return preferred;
+    }
+    // Fallback to first existing tab if addSheet failed
+    return titles[0];
+  }
+
   const exactTab = titles.find((t) => t.trim().toLowerCase() === 'qr_invite');
   const legacyTab = titles.find((t) => t.trim().toLowerCase() === 'qr+invite');
   return exactTab ?? legacyTab ?? titles[0];
+}
+
+function normalizeSheetBool(raw: unknown): boolean {
+  if (typeof raw === 'boolean') return raw;
+  const s = String(raw ?? '').trim().toLowerCase();
+  return s === 'true' || s === 'yes' || s === '1' || s === 'checked in';
 }
 
 export async function syncGoogleSheetForEvent(
@@ -146,11 +200,11 @@ export async function syncGoogleSheetForEvent(
   rejected: number;
   tab: string;
 }> {
-  if (!event.sheet_id.trim()) {
+  const sheetId = extractSpreadsheetId(event.sheet_id);
+  if (!sheetId) {
     throw new Error('No Google Sheet ID is configured for this event.');
   }
 
-  const sheetId = event.sheet_id.trim();
   const tab = await resolveSheetTab(sheetId, event.sheet_tab || QR_INVITE_TAB, accessToken);
   const encodedTab = encodeURIComponent(`'${tab}'`);
 
@@ -168,15 +222,38 @@ export async function syncGoogleSheetForEvent(
   }
 
   const valuesJson = (await valuesRes.json()) as { values?: string[][] };
-  const rows = valuesJson.values ?? [];
-  if (rows.length === 0) {
-    throw new Error(`Sheet "${tab}" is empty. Add row 1 headers starting with "Name" and "Phone Number".`);
+  let rows = valuesJson.values ?? [];
+
+  // Initialize blank tab automatically with the standard 10 headers so guests mirror immediately
+  if (rows.length === 0 || (rows.length === 1 && rows[0].every((c) => !String(c ?? '').trim()))) {
+    const initEndA1 = colIndexToA1(SHEET_COLUMNS.length - 1);
+    const initRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(`'${tab}'!A1:${initEndA1}1`)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ values: [[...SHEET_COLUMNS]] }),
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    if (!initRes.ok) {
+      const errText = await initRes.text();
+      throw new Error(`Could not initialize headers in "${tab}" (${initRes.status}): ${errText.slice(0, 180)}`);
+    }
+    rows = [[...SHEET_COLUMNS]];
   }
 
   const headers = rows[0].map((h) => String(h ?? '').trim());
-  const nameColIdx = headers.findIndex((h) => h.toLowerCase() === 'name');
-  const phoneColIdx = headers.findIndex((h) => h.toLowerCase() === 'phone number' || h.toLowerCase() === 'phone');
-  const remarksColIdx = headers.findIndex((h) => h.toLowerCase() === 'remarks' || h.toLowerCase() === 'remark');
+  const nameColIdx = headers.findIndex((h) =>
+    ['name', 'guest name', 'doctor name', 'full name'].includes(h.toLowerCase()),
+  );
+  const phoneColIdx = headers.findIndex((h) =>
+    ['phone number', 'phone', 'mobile', 'mobile number', 'whatsapp', 'whatsapp number'].includes(h.toLowerCase()),
+  );
+  const remarksColIdx = headers.findIndex((h) => ['remarks', 'remark', 'notes', 'note'].includes(h.toLowerCase()));
 
   if (nameColIdx === -1 || phoneColIdx === -1) {
     throw new Error('Sheet row 1 must contain "Name" and "Phone Number" columns.');
@@ -209,7 +286,7 @@ export async function syncGoogleSheetForEvent(
 
   if (headerNeedsUpdate) {
     const endColA1 = colIndexToA1(updatedHeaders.length - 1);
-    await fetch(
+    const hdrRes = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(`'${tab}'!A1:${endColA1}1`)}?valueInputOption=USER_ENTERED`,
       {
         method: 'PUT',
@@ -221,15 +298,27 @@ export async function syncGoogleSheetForEvent(
         signal: AbortSignal.timeout(10000),
       },
     );
+    if (!hdrRes.ok) {
+      const errText = await hdrRes.text();
+      throw new Error(`Could not update header columns in "${tab}" (${hdrRes.status}): ${errText.slice(0, 180)}`);
+    }
   }
 
   const existingGuests = db.prepare('SELECT * FROM guests WHERE event_id = ?').all(event.id) as GuestRow[];
   const existingKeyMap = new Map<string, GuestRow>();
+  const existingPassMap = new Map<string, GuestRow>();
+  const existingPhone10Map = new Map<string, GuestRow[]>();
   for (const g of existingGuests) {
     existingKeyMap.set(`${g.name.trim().toLowerCase()}|${g.phone_last10}`, g);
+    existingPassMap.set(g.pass_id, g);
+    const list = existingPhone10Map.get(g.phone_last10) ?? [];
+    list.push(g);
+    existingPhone10Map.set(g.phone_last10, list);
   }
 
+  const passColIdx = mirrorColMap.get('Pass ID');
   const seenKeysInSheet = new Set<string>();
+  const matchedGuestIds = new Set<number>();
   const rowMapping = new Map<number, GuestRow>();
 
   for (let r = 1; r < rows.length; r++) {
@@ -256,19 +345,27 @@ export async function syncGoogleSheetForEvent(
     const dupKey = `${rawName.toLowerCase()}|${cleaned.last10}`;
     seenKeysInSheet.add(dupKey);
 
-    // Safety rule: deleted in tool stays deleted (sheet row won't bring them back)
-    if (!existingKeyMap.has(dupKey) && isGuestDeletedTombstone(db, event.id, rawName, cleaned.last10)) {
-      skippedDeleted++;
-      continue;
-    }
+    const sheetPassId = passColIdx != null ? String(rowArr[passColIdx] ?? '').trim() : '';
+    const phoneMatches = existingPhone10Map.get(cleaned.last10) ?? [];
+    const existingGuest =
+      existingKeyMap.get(dupKey) ||
+      (sheetPassId ? existingPassMap.get(sheetPassId) : undefined) ||
+      (phoneMatches.length === 1 && !matchedGuestIds.has(phoneMatches[0].id) ? phoneMatches[0] : undefined);
 
-    const existingGuest = existingKeyMap.get(dupKey);
     if (existingGuest) {
       skippedDuplicates++;
+      matchedGuestIds.add(existingGuest.id);
+      seenKeysInSheet.add(`${existingGuest.name.trim().toLowerCase()}|${existingGuest.phone_last10}`);
       if (existingGuest.sheet_row_index !== r + 1) {
         db.prepare('UPDATE guests SET sheet_row_index = ? WHERE id = ?').run(r + 1, existingGuest.id);
       }
       rowMapping.set(r + 1, existingGuest);
+      continue;
+    }
+
+    // Safety rule: deleted in tool stays deleted (sheet row won't bring them back)
+    if (isGuestDeletedTombstone(db, event.id, rawName, cleaned.last10)) {
+      skippedDeleted++;
       continue;
     }
 
@@ -294,39 +391,60 @@ export async function syncGoogleSheetForEvent(
 
     const inserted = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(insertInfo.lastInsertRowid)) as GuestRow;
     existingKeyMap.set(dupKey, inserted);
+    existingPassMap.set(inserted.pass_id, inserted);
+    matchedGuestIds.add(inserted.id);
     rowMapping.set(r + 1, inserted);
     imported++;
   }
 
   // Safety rule: row removed from sheet removes guest from tool ONLY if nothing was ever sent to them
   for (const g of existingGuests) {
-    const key = `${g.name.trim().toLowerCase()}|${g.phone_last10}`;
-    if (g.sheet_row_index != null && !seenKeysInSheet.has(key) && isGuestCompletelyUntouched(g)) {
+    if (!matchedGuestIds.has(g.id) && g.sheet_row_index != null && isGuestCompletelyUntouched(g)) {
       db.prepare('DELETE FROM guests WHERE id = ? AND event_id = ?').run(g.id, event.id);
-      existingKeyMap.delete(key);
+      existingKeyMap.delete(`${g.name.trim().toLowerCase()}|${g.phone_last10}`);
       removedUntouched++;
     }
   }
 
-  // Flow 2: Update matching rows in sheet (only dirty or missing Pass ID rows to stay within Sheets quotas at 20k scale)
+  // Flow 2: Update matching rows in sheet whenever ANY mirrored cell differs or needs_sheet_sync is set
   const batchData: Array<{ range: string; values: unknown[][] }> = [];
   let mirrored = 0;
 
   for (const [sheetRowNum, guest] of rowMapping.entries()) {
     const rowArr = rows[sheetRowNum - 1] ?? [];
-    const passColIdx = mirrorColMap.get('Pass ID');
-    const existingPassInSheet = passColIdx != null ? String(rowArr[passColIdx] ?? '').trim() : '';
-    const needsWrite = guest.needs_sheet_sync === 1 || !existingPassInSheet || existingPassInSheet !== guest.pass_id;
-    if (!needsWrite) continue;
+
+    const expectedRsvp = formatInviteRsvpCell(guest);
+    const expectedQrSent = formatQrSentCell(guest);
+    const expectedPassId = guest.pass_id;
+    const expectedCheckedIn = Boolean(guest.checked_in_at);
+    const expectedCheckInTime = formatIst(guest.checked_in_at);
+    const expectedCheckedInBy = guest.checked_in_by ?? '';
+    const expectedReminder = formatReminderCell(guest);
+
+    const getCellStr = (headerName: string) => {
+      const idx = mirrorColMap.get(headerName);
+      return idx != null ? String(rowArr[idx] ?? '').trim() : '';
+    };
+
+    const anyCellDiffers =
+      getCellStr('Invite status (RSVP)') !== expectedRsvp.trim() ||
+      getCellStr('QR sent') !== expectedQrSent.trim() ||
+      getCellStr('Pass ID') !== expectedPassId.trim() ||
+      normalizeSheetBool(getCellStr('Checked in')) !== expectedCheckedIn ||
+      getCellStr('Check-in time') !== expectedCheckInTime.trim() ||
+      getCellStr('Checked in by') !== expectedCheckedInBy.trim() ||
+      getCellStr('Reminder Sent') !== expectedReminder.trim();
+
+    if (guest.needs_sheet_sync !== 1 && !anyCellDiffers) continue;
 
     const colValues: Array<[string, unknown]> = [
-      ['Invite status (RSVP)', formatInviteRsvpCell(guest)],
-      ['QR sent', formatQrSentCell(guest)],
-      ['Pass ID', guest.pass_id],
-      ['Checked in', Boolean(guest.checked_in_at)],
-      ['Check-in time', formatIst(guest.checked_in_at)],
-      ['Checked in by', guest.checked_in_by ?? ''],
-      ['Reminder Sent', formatReminderCell(guest)],
+      ['Invite status (RSVP)', expectedRsvp],
+      ['QR sent', expectedQrSent],
+      ['Pass ID', expectedPassId],
+      ['Checked in', expectedCheckedIn],
+      ['Check-in time', expectedCheckInTime],
+      ['Checked in by', expectedCheckedInBy],
+      ['Reminder Sent', expectedReminder],
     ];
 
     for (const [headerName, val] of colValues) {
@@ -366,9 +484,7 @@ export async function syncGoogleSheetForEvent(
   }
 
   // Append doctors added directly in the tool (not yet present in sheet)
-  const toolOnlyGuests = Array.from(existingKeyMap.values()).filter(
-    (g) => !seenKeysInSheet.has(`${g.name.trim().toLowerCase()}|${g.phone_last10}`),
-  );
+  const toolOnlyGuests = existingGuests.filter((g) => !matchedGuestIds.has(g.id));
   let appendedToSheet = 0;
   if (toolOnlyGuests.length > 0) {
     const rowsToAppend = toolOnlyGuests.map((g) => {
@@ -390,20 +506,25 @@ export async function syncGoogleSheetForEvent(
       return out;
     });
 
-    const appendRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(`'${tab}'!A1`)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
+    for (let i = 0; i < rowsToAppend.length; i += 500) {
+      const chunkRows = rowsToAppend.slice(i, i + 500);
+      const appendRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(`'${tab}'!A1`)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ values: chunkRows }),
+          signal: AbortSignal.timeout(15000),
         },
-        body: JSON.stringify({ values: rowsToAppend }),
-        signal: AbortSignal.timeout(15000),
-      },
-    );
-    if (appendRes.ok) {
-      appendedToSheet = toolOnlyGuests.length;
+      );
+      if (!appendRes.ok) {
+        const errText = await appendRes.text();
+        throw new Error(`Sheet append rows error (${appendRes.status}): ${errText.slice(0, 180)}`);
+      }
+      appendedToSheet += chunkRows.length;
     }
   }
 
@@ -412,7 +533,7 @@ export async function syncGoogleSheetForEvent(
     'UPDATE events SET sheet_tab = ?, sheet_last_sync_at = ?, sheet_last_error = ?, updated_at = ? WHERE id = ?',
   ).run(tab, now, '', now, event.id);
 
-  if (imported > 0 || removedUntouched > 0 || appendedToSheet > 0) {
+  if (imported > 0 || mirrored > 0 || removedUntouched > 0 || appendedToSheet > 0) {
     logActivity(
       db,
       event.id,
@@ -425,10 +546,135 @@ export async function syncGoogleSheetForEvent(
   return { imported, mirrored, appendedToSheet, removedUntouched, skippedDeleted, skippedDuplicates, rejected, tab };
 }
 
+/**
+ * Directly pushes dirty guest rows to a configured Apps Script Web App URL
+ * so updates appear in Google Sheets without waiting for a 1-minute script trigger.
+ */
+export async function pushUpdatesToAppsScript(
+  db: Database.Database,
+  event: EventRow,
+  options?: { pushAll?: boolean },
+): Promise<number> {
+  const url = (event.apps_script_url ?? '').trim();
+  const token = (event.bridge_token ?? '').trim();
+  if (!url || !token) return 0;
+
+  const dirty = (
+    options?.pushAll
+      ? db.prepare('SELECT * FROM guests WHERE event_id = ? ORDER BY id ASC LIMIT 2000').all(event.id)
+      : db
+          .prepare('SELECT * FROM guests WHERE event_id = ? AND needs_sheet_sync = 1 ORDER BY id ASC LIMIT 250')
+          .all(event.id)
+  ) as GuestRow[];
+  if (dirty.length === 0) return 0;
+
+  const updates = dirty.map((g) => ({
+    passId: g.pass_id,
+    name: g.name,
+    phone: g.phone,
+    inviteRsvp: formatInviteRsvpCell(g),
+    qrSent: formatQrSentCell(g),
+    checkedIn: Boolean(g.checked_in_at),
+    checkInTime: formatIst(g.checked_in_at),
+    checkedInBy: g.checked_in_by ?? '',
+    reminderSent: formatReminderCell(g),
+    remarks: g.remarks,
+  }));
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'sync_updates',
+      bridgeToken: token,
+      eventSlug: event.slug,
+      updates,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) return 0;
+  const text = await res.text();
+  // Apps Script returns JSON { ok: true } when our handler succeeded
+  try {
+    const parsed = JSON.parse(text) as { ok?: boolean };
+    if (!parsed.ok) return 0;
+  } catch {
+    return 0;
+  }
+
+  const ids = dirty.map((g) => g.id);
+  const placeholders = ids.map(() => '?').join(',');
+  db.prepare(`UPDATE guests SET needs_sheet_sync = 0 WHERE id IN (${placeholders})`).run(...ids);
+  db.prepare('UPDATE events SET sheet_last_sync_at = ?, sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
+    nowUtcIso(),
+    '',
+    nowUtcIso(),
+    event.id,
+  );
+  return dirty.length;
+}
+
+let registeredPassIdSecret = '';
+const immediateSyncTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+/**
+ * Debounced trigger (900ms) so sending QR passes, invites, reminders, or checking in guests
+ * immediately reflects in Google Sheets (via active OAuth token and/or Apps Script Web App).
+ */
+export function scheduleImmediateSheetSync(
+  db: Database.Database,
+  eventId: number,
+  passIdSecret?: string,
+): void {
+  const effectiveSecret = passIdSecret || registeredPassIdSecret;
+  if (!effectiveSecret && !getInMemorySheetsToken(eventId)) {
+    // Still allow Apps Script push if configured even without registeredPassIdSecret
+    const ev = db.prepare('SELECT apps_script_url FROM events WHERE id = ?').get(eventId) as
+      | { apps_script_url: string }
+      | undefined;
+    if (!ev?.apps_script_url?.trim()) return;
+  }
+
+  const existing = immediateSyncTimers.get(eventId);
+  if (existing) clearTimeout(existing);
+
+  const timer = setTimeout(async () => {
+    immediateSyncTimers.delete(eventId);
+    try {
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+      if (!ev) return;
+
+      const token = getInMemorySheetsToken(eventId);
+      if (token && ev.sheet_id.trim() && effectiveSecret) {
+        try {
+          await syncGoogleSheetForEvent(db, ev, token, effectiveSecret, 'auto-sync');
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Google Sheets sync failed';
+          db.prepare('UPDATE events SET sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
+            msg.slice(0, 300),
+            nowUtcIso(),
+            ev.id,
+          );
+        }
+      } else if (ev.apps_script_url.trim()) {
+        await pushUpdatesToAppsScript(db, ev).catch(() => 0);
+      }
+    } catch {
+      // Non-fatal background sync
+    }
+  }, 900);
+
+  if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+    (timer as unknown as { unref: () => void }).unref();
+  }
+  immediateSyncTimers.set(eventId, timer);
+}
+
 let sheetsTimerStarted = false;
 let sheetsBusy = false;
 
 export function startSheetsBackgroundPoller(db: Database.Database, passIdSecret: string): void {
+  registeredPassIdSecret = passIdSecret;
   if (sheetsTimerStarted) return;
   sheetsTimerStarted = true;
 
@@ -438,21 +684,24 @@ export function startSheetsBackgroundPoller(db: Database.Database, passIdSecret:
     sheetsBusy = true;
     try {
       const autoEvents = db
-        .prepare("SELECT * FROM events WHERE sheet_auto_sync = 1 AND sheet_id != ''")
+        .prepare("SELECT * FROM events WHERE sheet_auto_sync = 1 AND (sheet_id != '' OR apps_script_url != '')")
         .all() as EventRow[];
 
       for (const ev of autoEvents) {
         const token = getInMemorySheetsToken(ev.id);
-        if (!token) continue;
-        try {
-          await syncGoogleSheetForEvent(db, ev, token, passIdSecret, 'sheets-mirror');
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Google Sheets sync paused';
-          db.prepare('UPDATE events SET sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
-            msg.slice(0, 300),
-            nowUtcIso(),
-            ev.id,
-          );
+        if (token && ev.sheet_id.trim()) {
+          try {
+            await syncGoogleSheetForEvent(db, ev, token, passIdSecret, 'sheets-mirror');
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Google Sheets sync paused';
+            db.prepare('UPDATE events SET sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
+              msg.slice(0, 300),
+              nowUtcIso(),
+              ev.id,
+            );
+          }
+        } else if (ev.apps_script_url.trim()) {
+          await pushUpdatesToAppsScript(db, ev).catch(() => 0);
         }
       }
     } finally {

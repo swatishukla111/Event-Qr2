@@ -226,6 +226,10 @@ export function createDatabase(dbFilePath?: string): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_guests_event_name ON guests(event_id, name);
     CREATE INDEX IF NOT EXISTS idx_guests_event_checkin ON guests(event_id, checked_in_at);
     CREATE INDEX IF NOT EXISTS idx_guests_event_sync ON guests(event_id, needs_sheet_sync);
+    CREATE INDEX IF NOT EXISTS idx_guests_pass_retry ON guests(pass_status, pass_next_retry_at) WHERE pass_status = 'retry_wait';
+    CREATE INDEX IF NOT EXISTS idx_guests_failed_invite ON guests(event_id, id DESC) WHERE invite_status = 'failed';
+    CREATE INDEX IF NOT EXISTS idx_guests_failed_pass ON guests(event_id, id DESC) WHERE pass_status = 'failed';
+    CREATE INDEX IF NOT EXISTS idx_guests_failed_reminder ON guests(event_id, id DESC) WHERE reminder_status = 'failed';
 
     CREATE TABLE IF NOT EXISTS deleted_guests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

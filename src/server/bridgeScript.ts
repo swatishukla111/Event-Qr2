@@ -143,8 +143,13 @@ export function processBridgeSync(
       const key = `${name.toLowerCase()}|${cleaned.last10}`;
       seenKeys.add(key);
 
-      const existing = byKey.get(key) || (r.passId ? byPassId.get(String(r.passId).trim()) : undefined);
+      const phoneHits = byPhone10.get(cleaned.last10) ?? [];
+      const existing =
+        byKey.get(key) ||
+        (r.passId ? byPassId.get(String(r.passId).trim()) : undefined) ||
+        (phoneHits.length === 1 ? phoneHits[0] : undefined);
       if (existing) {
+        seenKeys.add(`${existing.name.trim().toLowerCase()}|${existing.phone_last10}`);
         if (r.rowIndex && existing.sheet_row_index !== r.rowIndex) {
           db.prepare('UPDATE guests SET sheet_row_index = ? WHERE id = ?').run(r.rowIndex, existing.id);
         }
@@ -402,22 +407,25 @@ function syncWithTool() {
 
     const rows = [];
     const keyToRowNum = {};
+    const passToRowNum = {};
     for (let i = 1; i < values.length; i++) {
       const r = values[i];
       const name = String(r[COL.NAME] || '').trim();
       const phone = String(r[COL.PHONE] || '').trim();
       if (!name && !phone) continue;
       const p10 = normPhone10_(phone);
+      const pid = String(r[COL.PASS_ID] || '').trim();
       rows.push({
         rowIndex: i + 1,
         name: name,
         phone: phone,
         rsvp: String(r[COL.RSVP] || '').trim(),
         qrSent: String(r[COL.QR_SENT] || '').trim(),
-        passId: String(r[COL.PASS_ID] || '').trim(),
+        passId: pid,
         remarks: String(r[COL.REMARKS] || '').trim(),
       });
       if (p10) keyToRowNum[name.toLowerCase() + '|' + p10] = i + 1;
+      if (pid) passToRowNum[pid] = i + 1;
     }
 
     const res = UrlFetchApp.fetch(CONFIG.SYNC_URL, {
@@ -451,7 +459,7 @@ function syncWithTool() {
       const p10 = normPhone10_(u.phone);
       const key = u.name.trim().toLowerCase() + '|' + p10;
       if (deletedSet[key]) return;
-      const rowNum = keyToRowNum[key];
+      const rowNum = (u.passId && passToRowNum[u.passId]) || keyToRowNum[key];
       if (rowNum) {
         sh.getRange(rowNum, COL.RSVP + 1, 1, 7).setValues([[
           u.inviteRsvp,
@@ -478,6 +486,67 @@ function syncWithTool() {
   }
 }
 
+function handleToolSyncPush_(body) {
+  const token = String(body.bridgeToken || '').trim();
+  if (!token || token !== prop_('BRIDGE_TOKEN')) {
+    return jsonOut_({ ok: false, error: 'Forbidden' });
+  }
+  const updates = Array.isArray(body.updates) ? body.updates : [];
+  if (updates.length === 0) return jsonOut_({ ok: true, updated: 0 });
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) return jsonOut_({ ok: false, busy: true });
+  try {
+    const sh = getSheet_();
+    const values = sh.getDataRange().getValues();
+    const keyToRowNum = {};
+    const passToRowNum = {};
+    const phoneToRowNum = {};
+    for (let i = 1; i < values.length; i++) {
+      const r = values[i];
+      const n = String(r[COL.NAME] || '').trim().toLowerCase();
+      const p10 = normPhone10_(r[COL.PHONE]);
+      const pid = String(r[COL.PASS_ID] || '').trim();
+      if (n && p10) keyToRowNum[n + '|' + p10] = i + 1;
+      if (pid) passToRowNum[pid] = i + 1;
+      if (p10) phoneToRowNum[p10] = phoneToRowNum[p10] ? -1 : i + 1;
+    }
+
+    const toAppend = [];
+    let updatedCount = 0;
+    updates.forEach(function (u) {
+      const p10 = normPhone10_(u.phone);
+      const key = String(u.name || '').trim().toLowerCase() + '|' + p10;
+      const uniquePhoneRow = phoneToRowNum[p10] > 0 ? phoneToRowNum[p10] : 0;
+      const rowNum = (u.passId && passToRowNum[u.passId]) || keyToRowNum[key] || uniquePhoneRow;
+      if (rowNum) {
+        sh.getRange(rowNum, COL.RSVP + 1, 1, 7).setValues([[
+          u.inviteRsvp,
+          u.qrSent,
+          u.passId,
+          u.checkedIn,
+          u.checkInTime,
+          u.checkedInBy,
+          u.reminderSent
+        ]]);
+        updatedCount++;
+      } else {
+        toAppend.push([
+          u.name, u.phone, u.inviteRsvp, u.qrSent, u.passId,
+          u.checkedIn, u.checkInTime, u.checkedInBy, u.reminderSent, u.remarks || ''
+        ]);
+      }
+    });
+
+    if (toAppend.length > 0) {
+      sh.getRange(sh.getLastRow() + 1, 1, toAppend.length, 10).setValues(toAppend);
+    }
+    return jsonOut_({ ok: true, updated: updatedCount, appended: toAppend.length });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 // ---------- FLOW 3 (Tubelight Reply) & FLOW 4 (Signed Check-in Note) ----------
 function doPost(e) {
   let body = {};
@@ -485,6 +554,11 @@ function doPost(e) {
     body = JSON.parse((e.postData && e.postData.contents) || '{}');
   } catch (err) {
     return jsonOut_({ ok: false, error: 'Invalid JSON' });
+  }
+
+  // FLOW 2 Immediate Push from SSO Events tool
+  if (body.action === 'sync_updates') {
+    return handleToolSyncPush_(body);
   }
 
   // FLOW 4: Signed check-in tick from scanner phone (SKIPS script lock because each touches only 1 row!)

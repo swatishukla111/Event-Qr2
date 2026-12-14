@@ -24,6 +24,7 @@ export const db = cfg.firestoreDatabaseId
 
 const sheetsProvider = new GoogleAuthProvider();
 sheetsProvider.addScope('https://www.googleapis.com/auth/spreadsheets');
+sheetsProvider.setCustomParameters({ prompt: 'consent' });
 
 // In-memory only Google Workspace OAuth access token (never persisted to localStorage/sessionStorage)
 let cachedSheetsAccessToken: string | null = null;
@@ -93,17 +94,43 @@ if (typeof window !== 'undefined') {
 }
 
 export async function authorizeGoogleSheets(): Promise<string> {
-  const res = await signInWithPopup(auth, sheetsProvider);
-  const credential = GoogleAuthProvider.credentialFromResult(res);
-  if (!credential?.accessToken) {
-    throw new Error('Google Sheets permission was not granted.');
+  try {
+    const res = await signInWithPopup(auth, sheetsProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(res);
+    if (!credential?.accessToken) {
+      throw new Error(
+        'Google Sheets permission was not granted. Please tick the Google Sheets access checkbox in the Google sign-in window and try again.',
+      );
+    }
+    cachedSheetsAccessToken = credential.accessToken;
+    return cachedSheetsAccessToken;
+  } catch (err: unknown) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      throw new Error(
+        `Google sign-in is not authorized for ${host} yet. Please add ${host} under Firebase Console → Authentication → Settings → Authorized domains, or refresh if setup just finished.`,
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'Sign-in popup was blocked by the browser. Allow popups in your browser address bar or use "Open in New Tab" below, then try again.',
+      );
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Sign-in window was closed before completing Google Sheets authorization.');
+    }
+    throw err;
   }
-  cachedSheetsAccessToken = credential.accessToken;
-  return cachedSheetsAccessToken;
 }
 
 export function getCachedSheetsAccessToken(): string | null {
   return cachedSheetsAccessToken;
+}
+
+export function clearCachedSheetsAccessToken(): void {
+  cachedSheetsAccessToken = null;
 }
 
 export async function syncOrganiserProfile(user: User): Promise<void> {

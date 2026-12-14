@@ -40,11 +40,14 @@ type ScanResultState =
   | {
       outcome: 'welcome';
       name: string;
+      passId: string;
       checkedInIst: string;
+      checkedInBy: string;
     }
   | {
       outcome: 'already_checked_in';
       name: string;
+      passId: string;
       checkedInIst: string;
       checkedInBy: string;
     }
@@ -65,16 +68,18 @@ interface SearchGuestHit {
 
 interface RecentKioskCheckin {
   name: string;
+  passId: string;
   checkedInIst: string;
+  checkedInBy: string;
   outcome: 'welcome' | 'already_checked_in';
 }
 
 function normalizeScanTokenClient(raw: string): string {
   const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim();
   if (!cleaned) return '';
-  const urlMatch = cleaned.match(/\/pass\/([A-Za-z]{2,4}\d{4}[A-Za-z]{3})(?:\.png)?/i);
+  const urlMatch = cleaned.match(/\/pass\/([A-Za-z]{1,6}\d{4}[A-Za-z]{3})(?:\.png)?/i);
   const token = urlMatch ? urlMatch[1] : cleaned;
-  const exactShape = token.match(/^([A-Za-z]{2,4})(\d{4})([A-Za-z]{3})$/);
+  const exactShape = token.match(/^([A-Za-z]{1,6})(\d{4})([A-Za-z]{3})$/);
   if (exactShape) {
     return `${exactShape[1].toUpperCase()}${exactShape[2]}${exactShape[3].toLowerCase()}`;
   }
@@ -82,7 +87,7 @@ function normalizeScanTokenClient(raw: string): string {
 }
 
 function isExactPassShape(code: string): boolean {
-  return /^[A-Za-z]{2,4}\d{4}[A-Za-z]{3}$/.test(code);
+  return /^[A-Za-z]{1,6}\d{4}[A-Za-z]{3}$/.test(code);
 }
 
 function playFeedbackTone(kind: 'welcome' | 'already' | 'invalid', soundEnabled: boolean): void {
@@ -155,6 +160,7 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
   // USB HID Scanner state
   const [usbCode, setUsbCode] = useState('');
   const [recentKioskCheckins, setRecentKioskCheckins] = useState<RecentKioskCheckin[]>([]);
+  const [lastScannedGuest, setLastScannedGuest] = useState<RecentKioskCheckin | null>(null);
 
   // Scanner & network state
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
@@ -211,6 +217,23 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
       .catch((err) => setLoadError(err instanceof Error ? err.message : 'Unable to load event.'));
   }, [slug]);
 
+  // Update browser tab title so laptop operators immediately see who checked in
+  useEffect(() => {
+    const baseTitle = eventInfo ? `${eventInfo.name} · Door Scanner` : 'SSO Events · Door Scanner';
+    if (scanResult?.outcome === 'welcome') {
+      document.title = `✓ ${scanResult.name} Checked in | ${eventInfo?.name || 'SSO Events'}`;
+    } else if (scanResult?.outcome === 'already_checked_in') {
+      document.title = `Already in: ${scanResult.name} | ${eventInfo?.name || 'SSO Events'}`;
+    } else if (lastScannedGuest) {
+      document.title = `✓ ${lastScannedGuest.name} | ${eventInfo?.name || 'SSO Events'}`;
+    } else {
+      document.title = baseTitle;
+    }
+    return () => {
+      document.title = 'SSO Events';
+    };
+  }, [eventInfo, scanResult, lastScannedGuest]);
+
   const fetchStats = useCallback(async () => {
     if (!staffToken) return;
     try {
@@ -224,7 +247,32 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
       }
       if (res.ok) {
         const data = await res.json();
-        setStats(data);
+        setStats({
+          checkedIn: data.checkedIn ?? 0,
+          totalGuests: data.totalGuests ?? 0,
+          eventStatus: data.eventStatus ?? 'live',
+        });
+        if (Array.isArray(data.recentCheckins) && data.recentCheckins.length > 0) {
+          const serverRecent: RecentKioskCheckin[] = data.recentCheckins.map(
+            (r: { name: string; passId: string; checkedInIst: string; checkedInBy: string }) => ({
+              name: r.name,
+              passId: r.passId,
+              checkedInIst: r.checkedInIst,
+              checkedInBy: r.checkedInBy,
+              outcome: 'welcome' as const,
+            }),
+          );
+          setRecentKioskCheckins((prev) => {
+            if (prev.length === 0) return serverRecent.slice(0, 6);
+            const merged = [...prev];
+            for (const item of serverRecent) {
+              if (!merged.some((m) => m.passId === item.passId && m.name === item.name)) {
+                merged.push(item);
+              }
+            }
+            return merged.slice(0, 6);
+          });
+        }
         setIsOnline(true);
       }
     } catch {
@@ -255,7 +303,7 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
       setScanResult(result);
       overlayShownAtRef.current = Date.now();
       if (overlayTimerRef.current) window.clearTimeout(overlayTimerRef.current);
-      const durationMs = scanMode === 'usb_kiosk' ? 1800 : 2000;
+      const durationMs = scanMode === 'usb_kiosk' ? 3000 : 2500;
       overlayTimerRef.current = window.setTimeout(() => {
         setScanResult(null);
         busyCheckRef.current = false;
@@ -273,10 +321,10 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
         return;
       }
 
-      // If previous guest's overlay has already shown for >= 700ms and a NEW pass scans at the kiosk, advance immediately
+      // If previous guest's overlay has already shown for >= 500ms and a NEW pass scans at the kiosk, advance immediately
       if (busyCheckRef.current) {
         const elapsed = Date.now() - overlayShownAtRef.current;
-        if (scanResult && elapsed >= 700 && payload.passId) {
+        if (scanResult && elapsed >= 500 && payload.passId) {
           if (overlayTimerRef.current) window.clearTimeout(overlayTimerRef.current);
           setScanResult(null);
           busyCheckRef.current = false;
@@ -311,14 +359,24 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
         }
         if (data.outcome === 'welcome') {
           playFeedbackTone('welcome', soundEnabled);
+          const entry: RecentKioskCheckin = {
+            name: data.name,
+            passId: data.passId || payload.passId || '',
+            checkedInIst: data.checkedInIst,
+            checkedInBy: data.checkedInBy || staffName || 'Desk Kiosk',
+            outcome: 'welcome',
+          };
+          setLastScannedGuest(entry);
+          setRecentKioskCheckins((prev) =>
+            [entry, ...prev.filter((p) => p.passId !== entry.passId || p.name !== entry.name)].slice(0, 6),
+          );
           showOverlay({
             outcome: 'welcome',
-            name: data.name,
-            checkedInIst: data.checkedInIst,
+            name: entry.name,
+            passId: entry.passId,
+            checkedInIst: entry.checkedInIst,
+            checkedInBy: entry.checkedInBy,
           });
-          setRecentKioskCheckins((prev) =>
-            [{ name: data.name, checkedInIst: data.checkedInIst, outcome: 'welcome' as const }, ...prev].slice(0, 4),
-          );
           if (data.appsScriptUrl && data.checkinNote) {
             fetch(String(data.appsScriptUrl), {
               method: 'POST',
@@ -332,11 +390,23 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
         }
         if (data.outcome === 'already_checked_in') {
           playFeedbackTone('already', soundEnabled);
+          const entry: RecentKioskCheckin = {
+            name: data.name,
+            passId: data.passId || payload.passId || '',
+            checkedInIst: data.checkedInIst,
+            checkedInBy: data.checkedInBy || 'Door staff',
+            outcome: 'already_checked_in',
+          };
+          setLastScannedGuest(entry);
+          setRecentKioskCheckins((prev) =>
+            [entry, ...prev.filter((p) => p.passId !== entry.passId || p.name !== entry.name)].slice(0, 6),
+          );
           showOverlay({
             outcome: 'already_checked_in',
-            name: data.name,
-            checkedInIst: data.checkedInIst,
-            checkedInBy: data.checkedInBy,
+            name: entry.name,
+            passId: entry.passId,
+            checkedInIst: entry.checkedInIst,
+            checkedInBy: entry.checkedInBy,
           });
           return;
         }
@@ -348,7 +418,7 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
         busyCheckRef.current = false;
       }
     },
-    [fetchStats, scanResult, showOverlay, slug, soundEnabled, staffToken],
+    [fetchStats, scanResult, showOverlay, slug, soundEnabled, staffName, staffToken],
   );
 
   const processScannedPassCode = useCallback(
@@ -821,7 +891,13 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
 
     return (
       <div
-        className={`fixed inset-0 z-50 ${bgClass} text-white flex flex-col items-center justify-center p-8 text-center select-none`}
+        onClick={() => {
+          if (overlayTimerRef.current) window.clearTimeout(overlayTimerRef.current);
+          setScanResult(null);
+          busyCheckRef.current = false;
+          setUsbCode('');
+        }}
+        className={`fixed inset-0 z-50 ${bgClass} text-white flex flex-col items-center justify-center p-8 text-center select-none cursor-pointer`}
       >
         {scanResult.outcome === 'welcome' && (
           <>
@@ -830,9 +906,12 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
             <h1 className="text-4xl sm:text-6xl font-display leading-tight mb-4 max-w-2xl">
               {scanResult.name}
             </h1>
-            <p className="text-lg font-mono-num opacity-95">Checked in · {scanResult.checkedInIst}</p>
+            <p className="text-lg font-mono-num opacity-95">
+              {scanResult.passId ? `${scanResult.passId} · ` : ''}Checked in {scanResult.checkedInIst}
+            </p>
+            <p className="text-base opacity-90 mt-1">Checked in by {scanResult.checkedInBy}</p>
             {scanMode === 'usb_kiosk' && (
-              <p className="mt-6 text-sm bg-black/20 px-4 py-2 rounded-full">Please proceed inside</p>
+              <p className="mt-6 text-sm bg-black/20 px-4 py-2 rounded-full">Please proceed inside · Ready for next pass</p>
             )}
           </>
         )}
@@ -843,7 +922,7 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
               {scanResult.name}
             </h1>
             <p className="text-lg opacity-95">
-              Earlier at <span className="font-mono-num">{scanResult.checkedInIst}</span>
+              {scanResult.passId ? `${scanResult.passId} · ` : ''}Earlier at <span className="font-mono-num">{scanResult.checkedInIst}</span>
             </p>
             <p className="text-base opacity-90 mt-1">Scanned by {scanResult.checkedInBy}</p>
           </>
@@ -1042,22 +1121,65 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
               </div>
             </form>
 
-            {recentKioskCheckins.length > 0 && (
-              <div className="pt-4 border-t border-[#e0e4ea] text-left">
-                <p className="text-[11px] font-label text-[#656c78] mb-2">RECENT ARRIVALS AT THIS KIOSK</p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {recentKioskCheckins.map((item, idx) => (
-                    <div
-                      key={`${item.name}-${idx}`}
-                      className="px-3 py-2 rounded-xl bg-[#f6f7f9] flex items-center justify-between gap-2 text-xs"
-                    >
-                      <span className="font-semibold text-[#2e2145] truncate">{item.name}</span>
-                      <span className="font-mono-num text-[#297a31] shrink-0">
-                        {item.checkedInIst.split(',')[1]?.trim() || item.checkedInIst}
-                      </span>
+            {(lastScannedGuest || recentKioskCheckins.length > 0) && (
+              <div className="pt-4 border-t border-[#e0e4ea] text-left space-y-3">
+                {lastScannedGuest && (
+                  <div
+                    className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                      lastScannedGuest.outcome === 'welcome'
+                        ? 'bg-[#edf9ee] border-[#297a31]/25'
+                        : 'bg-[#fff2ea] border-[#d24a00]/25'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p
+                        className={`text-[10px] font-label ${
+                          lastScannedGuest.outcome === 'welcome' ? 'text-[#297a31]' : 'text-[#d24a00]'
+                        }`}
+                      >
+                        {lastScannedGuest.outcome === 'welcome' ? 'LAST CHECKED IN ON THIS KIOSK' : 'ALREADY CHECKED IN'}
+                      </p>
+                      <p className="text-lg font-display text-[#2e2145] truncate">{lastScannedGuest.name}</p>
+                      <p className="text-xs text-[#4a3a68] font-mono-num">
+                        {lastScannedGuest.passId ? `${lastScannedGuest.passId} · ` : ''}
+                        {lastScannedGuest.checkedInIst} · {lastScannedGuest.checkedInBy}
+                      </p>
                     </div>
-                  ))}
-                </div>
+                    <CheckCircle2
+                      className={`w-7 h-7 shrink-0 ${
+                        lastScannedGuest.outcome === 'welcome' ? 'text-[#297a31]' : 'text-[#d24a00]'
+                      }`}
+                    />
+                  </div>
+                )}
+
+                {recentKioskCheckins.length > 0 && (
+                  <div>
+                    <p className="text-[11px] font-label text-[#656c78] mb-2">RECENT CHECK-INS ({recentKioskCheckins.length})</p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {recentKioskCheckins.map((item, idx) => (
+                        <div
+                          key={`${item.passId || item.name}-${idx}`}
+                          className="px-3 py-2 rounded-xl bg-[#f6f7f9] flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[#2e2145] truncate">{item.name}</p>
+                            <p className="text-[10px] text-[#656c78] truncate">
+                              {item.passId ? `${item.passId} · ` : ''}{item.checkedInBy}
+                            </p>
+                          </div>
+                          <span
+                            className={`font-mono-num shrink-0 font-semibold ${
+                              item.outcome === 'already_checked_in' ? 'text-[#d24a00]' : 'text-[#297a31]'
+                            }`}
+                          >
+                            {item.checkedInIst.split(',')[1]?.trim() || item.checkedInIst}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

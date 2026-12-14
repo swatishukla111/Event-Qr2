@@ -34,12 +34,26 @@ import {
   DEFAULT_YES_PHRASES,
   cleanGuestName,
   cleanPhoneNumber,
+  computePassId,
   sanitizePassPrefix,
   type PassLayout,
 } from './domain.ts';
-import { renderDefaultPassArtwork, renderOrLoadPassPng, renderPassPngBuffer } from './passRenderer.ts';
+import {
+  evictCachedPassesForEvent,
+  renderDefaultPassArtwork,
+  renderOrLoadPassPng,
+  renderPassPngBuffer,
+} from './passRenderer.ts';
 import { generateAppsScriptCode, processBridgeSync, signCheckinNote } from './bridgeScript.ts';
-import { setInMemorySheetsToken, syncGoogleSheetForEvent } from './sheets.ts';
+import {
+  clearInMemorySheetsToken,
+  extractSpreadsheetId,
+  getInMemorySheetsToken,
+  pushUpdatesToAppsScript,
+  scheduleImmediateSheetSync,
+  setInMemorySheetsToken,
+  syncGoogleSheetForEvent,
+} from './sheets.ts';
 import { formatIst, getIstDayUtcBounds, nowUtcIso } from './time.ts';
 import {
   fetchTubelightTemplates,
@@ -84,15 +98,23 @@ function timingSafeMatch(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-// Simple fixed-window in-memory rate limiter for public routes
+// Simple fixed-window in-memory rate limiter with periodic pruning for public routes
 function createRateLimiter(maxRequests: number, windowMs: number) {
   const hits = new Map<string, { count: number; resetAt: number }>();
+  let opsSincePrune = 0;
   return (req: Request, res: Response, next: express.NextFunction) => {
     const ip =
       (typeof req.headers['x-forwarded-for'] === 'string' && req.headers['x-forwarded-for'].split(',')[0].trim()) ||
       req.ip ||
       'unknown';
     const now = Date.now();
+    opsSincePrune += 1;
+    if (opsSincePrune >= 500 || hits.size > 5000) {
+      opsSincePrune = 0;
+      for (const [key, entry] of hits.entries()) {
+        if (now >= entry.resetAt) hits.delete(key);
+      }
+    }
     const cur = hits.get(ip);
     if (!cur || now >= cur.resetAt) {
       hits.set(ip, { count: 1, resetAt: now + windowMs });
@@ -370,9 +392,9 @@ export function registerAppRoutes(
   const requireOrganiser = createOrganiserMiddleware(db);
   const requireStaff = createStaffMiddleware(db);
 
-  const publicPassLimiter = createRateLimiter(300, 60_000);
-  const webhookLimiter = createRateLimiter(600, 60_000);
-  const scannerLimiter = createRateLimiter(900, 60_000);
+  const publicPassLimiter = createRateLimiter(3000, 60_000);
+  const webhookLimiter = createRateLimiter(3000, 60_000);
+  const scannerLimiter = createRateLimiter(3000, 60_000);
   const authLimiter = createRateLimiter(60, 60_000);
 
   // --------------------------------------------------------------------------
@@ -590,10 +612,31 @@ export function registerAppRoutes(
       )
       .get(ev.id) as { totalGuests: number; checkedIn: number | null };
 
+    const recentRows = db
+      .prepare(
+        `SELECT name, pass_id, checked_in_at, checked_in_by
+         FROM guests
+         WHERE event_id = ? AND checked_in_at IS NOT NULL
+         ORDER BY checked_in_at DESC
+         LIMIT 8`,
+      )
+      .all(ev.id) as Array<{
+      name: string;
+      pass_id: string;
+      checked_in_at: string;
+      checked_in_by: string | null;
+    }>;
+
     res.json({
       totalGuests: counts.totalGuests ?? 0,
       checkedIn: counts.checkedIn ?? 0,
       eventStatus: ev.status,
+      recentCheckins: recentRows.map((r) => ({
+        name: r.name,
+        passId: r.pass_id,
+        checkedInIst: formatIst(r.checked_in_at),
+        checkedInBy: r.checked_in_by || 'Door staff',
+      })),
     });
   });
 
@@ -687,6 +730,8 @@ export function registerAppRoutes(
           });
         }
       }
+
+      scheduleImmediateSheetSync(db, ev.id, secrets.passIdSecret);
 
       res.json({
         outcome: 'welcome',
@@ -815,13 +860,23 @@ export function registerAppRoutes(
 
   app.post('/api/organiser/events', requireOrganiser, (req: OrganiserRequest, res: Response) => {
     const defaults = getDefaultEventPayload(String(req.body?.name ?? '').trim() || 'SSO Hospital Event');
+    const copyFromEventId = Number(req.body?.copyFromEventId ?? 0);
+    const sourceEv = copyFromEventId > 0
+      ? (db.prepare('SELECT * FROM events WHERE id = ?').get(copyFromEventId) as EventRow | undefined)
+      : undefined;
+    const copyArtwork = req.body?.copyArtwork !== false;
+
     const name = String(req.body?.name ?? defaults.name).trim();
-    const eventDate = String(req.body?.eventDate ?? defaults.event_date).trim();
-    const startTime = String(req.body?.startTime ?? defaults.start_time).trim();
-    const endTime = String(req.body?.endTime ?? defaults.end_time).trim();
-    const venueName = String(req.body?.venueName ?? defaults.venue_name).trim();
-    const venueAddress = String(req.body?.venueAddress ?? defaults.venue_address).trim();
-    const passPrefix = sanitizePassPrefix(req.body?.passPrefix);
+    const eventDate = String(req.body?.eventDate ?? sourceEv?.event_date ?? defaults.event_date).trim();
+    const startTime = String(req.body?.startTime ?? sourceEv?.start_time ?? defaults.start_time).trim();
+    const endTime = String(req.body?.endTime ?? sourceEv?.end_time ?? defaults.end_time).trim();
+    const venueName = String(req.body?.venueName ?? sourceEv?.venue_name ?? defaults.venue_name).trim();
+    const venueAddress = String(req.body?.venueAddress ?? sourceEv?.venue_address ?? defaults.venue_address).trim();
+    const passPrefix = req.body?.passPrefix
+      ? sanitizePassPrefix(req.body.passPrefix)
+      : sourceEv?.pass_prefix
+        ? sanitizePassPrefix(sourceEv.pass_prefix)
+        : defaults.pass_prefix;
     const staffPin = /^\d{6}$/.test(String(req.body?.staffPin ?? ''))
       ? String(req.body.staffPin)
       : DEFAULT_SCANNER_PIN;
@@ -829,19 +884,25 @@ export function registerAppRoutes(
       req.body?.status === 'draft' || req.body?.status === 'live' || req.body?.status === 'closed'
         ? req.body.status
         : 'live';
+    const sheetId = extractSpreadsheetId(String(req.body?.sheetId ?? '').trim());
+    const sheetTab = String(req.body?.sheetTab ?? sourceEv?.sheet_tab ?? defaults.sheet_tab).trim() || 'qr_invite';
+    const sheetAutoSync = req.body?.sheetAutoSync !== undefined ? (req.body.sheetAutoSync ? 1 : 0) : sheetId ? 1 : 0;
+
     const slug = makeUniqueEventSlug(db, name);
     const now = nowUtcIso();
 
     const info = db
       .prepare(
         `INSERT INTO events
-         (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix, pass_layout_json,
+         (slug, name, event_date, start_time, end_time, venue_name, venue_address, status, staff_pin, pass_prefix,
+          invite_image_url, invite_image_blob, invite_image_mime, pass_artwork_blob, pass_artwork_mime, pass_layout_json,
           template_invite, template_invite_body_vars, template_pass, template_pass_body_vars, template_reminder, template_reminder_body_vars,
           template_reminder_2, template_reminder_2_body_vars, template_reminder_3, template_reminder_3_body_vars,
           template_checkin, template_checkin_body_vars, send_on_checkin, template_thankyou, template_thankyou_body_vars,
-          send_rate_ms, send_concurrency, sheet_tab, apps_script_url, bridge_token,
+          template_language, daily_cap, send_rate_ms, send_concurrency, qr_on_yes, practice_mode,
+          sheet_id, sheet_tab, sheet_auto_sync, apps_script_url, bridge_token,
           yes_phrases_json, no_phrases_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         slug,
@@ -854,35 +915,54 @@ export function registerAppRoutes(
         status,
         staffPin,
         passPrefix,
-        defaults.pass_layout_json,
-        String(req.body?.templateInvite ?? defaults.template_invite),
-        normalizeBodyVars(req.body?.templateInviteBodyVars, defaults.template_invite_body_vars),
-        String(req.body?.templatePass ?? defaults.template_pass),
-        normalizeBodyVars(req.body?.templatePassBodyVars, defaults.template_pass_body_vars),
-        String(req.body?.templateReminder ?? defaults.template_reminder),
-        normalizeBodyVars(req.body?.templateReminderBodyVars, defaults.template_reminder_body_vars),
-        String(req.body?.templateReminder2 ?? defaults.template_reminder_2),
-        normalizeBodyVars(req.body?.templateReminder2BodyVars, defaults.template_reminder_2_body_vars),
-        String(req.body?.templateReminder3 ?? defaults.template_reminder_3),
-        normalizeBodyVars(req.body?.templateReminder3BodyVars, defaults.template_reminder_3_body_vars),
-        String(req.body?.templateCheckin ?? defaults.template_checkin),
-        normalizeBodyVars(req.body?.templateCheckinBodyVars, defaults.template_checkin_body_vars),
-        req.body?.sendOnCheckin ? 1 : 0,
-        String(req.body?.templateThankyou ?? defaults.template_thankyou),
-        normalizeBodyVars(req.body?.templateThankyouBodyVars, defaults.template_thankyou_body_vars),
-        defaults.send_rate_ms,
-        defaults.send_concurrency,
-        defaults.sheet_tab,
+        copyArtwork ? (sourceEv?.invite_image_url ?? '') : '',
+        copyArtwork ? (sourceEv?.invite_image_blob ?? null) : null,
+        copyArtwork ? (sourceEv?.invite_image_mime ?? 'image/png') : 'image/png',
+        copyArtwork ? (sourceEv?.pass_artwork_blob ?? null) : null,
+        copyArtwork ? (sourceEv?.pass_artwork_mime ?? 'image/png') : 'image/png',
+        copyArtwork && sourceEv?.pass_layout_json ? sourceEv.pass_layout_json : defaults.pass_layout_json,
+        String(req.body?.templateInvite ?? sourceEv?.template_invite ?? defaults.template_invite),
+        normalizeBodyVars(req.body?.templateInviteBodyVars ?? sourceEv?.template_invite_body_vars, defaults.template_invite_body_vars),
+        String(req.body?.templatePass ?? sourceEv?.template_pass ?? defaults.template_pass),
+        normalizeBodyVars(req.body?.templatePassBodyVars ?? sourceEv?.template_pass_body_vars, defaults.template_pass_body_vars),
+        String(req.body?.templateReminder ?? sourceEv?.template_reminder ?? defaults.template_reminder),
+        normalizeBodyVars(req.body?.templateReminderBodyVars ?? sourceEv?.template_reminder_body_vars, defaults.template_reminder_body_vars),
+        String(req.body?.templateReminder2 ?? sourceEv?.template_reminder_2 ?? defaults.template_reminder_2),
+        normalizeBodyVars(req.body?.templateReminder2BodyVars ?? sourceEv?.template_reminder_2_body_vars, defaults.template_reminder_2_body_vars),
+        String(req.body?.templateReminder3 ?? sourceEv?.template_reminder_3 ?? defaults.template_reminder_3),
+        normalizeBodyVars(req.body?.templateReminder3BodyVars ?? sourceEv?.template_reminder_3_body_vars, defaults.template_reminder_3_body_vars),
+        String(req.body?.templateCheckin ?? sourceEv?.template_checkin ?? defaults.template_checkin),
+        normalizeBodyVars(req.body?.templateCheckinBodyVars ?? sourceEv?.template_checkin_body_vars, defaults.template_checkin_body_vars),
+        req.body?.sendOnCheckin !== undefined ? (req.body.sendOnCheckin ? 1 : 0) : (sourceEv?.send_on_checkin ?? defaults.send_on_checkin),
+        String(req.body?.templateThankyou ?? sourceEv?.template_thankyou ?? defaults.template_thankyou),
+        normalizeBodyVars(req.body?.templateThankyouBodyVars ?? sourceEv?.template_thankyou_body_vars, defaults.template_thankyou_body_vars),
+        String(req.body?.templateLanguage ?? sourceEv?.template_language ?? 'en'),
+        sourceEv?.daily_cap ?? null,
+        sourceEv?.send_rate_ms ?? defaults.send_rate_ms,
+        sourceEv?.send_concurrency ?? defaults.send_concurrency,
+        sourceEv?.qr_on_yes ?? 1,
+        sourceEv?.practice_mode ?? 0,
+        sheetId,
+        sheetTab,
+        sheetAutoSync,
         String(req.body?.appsScriptUrl ?? '').trim(),
         generateBridgeToken(),
-        defaults.yes_phrases_json,
-        defaults.no_phrases_json,
+        sourceEv?.yes_phrases_json ?? defaults.yes_phrases_json,
+        sourceEv?.no_phrases_json ?? defaults.no_phrases_json,
         now,
         now,
       );
 
     const created = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(info.lastInsertRowid)) as EventRow;
-    logActivity(db, created.id, req.organiser!.email, 'event_created', `Created event "${created.name}".`);
+    logActivity(
+      db,
+      created.id,
+      req.organiser!.email,
+      'event_created',
+      sourceEv
+        ? `Created event "${created.name}" reusing templates & layout from "${sourceEv.name}".`
+        : `Created event "${created.name}".`,
+    );
     res.status(201).json({ event: serializeEvent(created) });
   });
 
@@ -959,8 +1039,8 @@ export function registerAppRoutes(
     const nextPractice = b.practiceMode !== undefined ? (b.practiceMode ? 1 : 0) : ev.practice_mode;
     const nextYesPhrases = Array.isArray(b.yesPhrases) ? JSON.stringify(b.yesPhrases) : ev.yes_phrases_json;
     const nextNoPhrases = Array.isArray(b.noPhrases) ? JSON.stringify(b.noPhrases) : ev.no_phrases_json;
-    const nextSheetId = b.sheetId != null ? String(b.sheetId).trim() : ev.sheet_id;
-    const nextSheetTab = b.sheetTab != null ? String(b.sheetTab).trim() : ev.sheet_tab;
+    const nextSheetId = b.sheetId != null ? extractSpreadsheetId(String(b.sheetId).trim()) : ev.sheet_id;
+    const nextSheetTab = b.sheetTab != null ? String(b.sheetTab).trim() || 'qr_invite' : ev.sheet_tab;
     const nextSheetAuto = b.sheetAutoSync !== undefined ? (b.sheetAutoSync ? 1 : 0) : ev.sheet_auto_sync;
     const nextAppsScriptUrl = b.appsScriptUrl != null ? String(b.appsScriptUrl).trim() : (ev.apps_script_url ?? '');
 
@@ -1100,6 +1180,127 @@ export function registerAppRoutes(
     const created = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(info.lastInsertRowid)) as EventRow;
     logActivity(db, created.id, req.organiser!.email, 'event_duplicated', `Duplicated "${ev.name}" into "${created.name}".`);
     res.status(201).json({ event: serializeEvent(created) });
+  });
+
+  app.post('/api/organiser/events/:id/copy-setup', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const targetId = Number(req.params.id);
+    const sourceEventId = Number(req.body?.sourceEventId ?? 0);
+    const includeArtwork = req.body?.includeArtwork !== false;
+
+    const target = db.prepare('SELECT * FROM events WHERE id = ?').get(targetId) as EventRow | undefined;
+    const source = db.prepare('SELECT * FROM events WHERE id = ?').get(sourceEventId) as EventRow | undefined;
+    if (!target || !source) {
+      res.status(404).json({ error: 'Source or target event not found.' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE events
+       SET template_invite = ?, template_invite_body_vars = ?,
+           template_pass = ?, template_pass_body_vars = ?,
+           template_reminder = ?, template_reminder_body_vars = ?,
+           template_reminder_2 = ?, template_reminder_2_body_vars = ?,
+           template_reminder_3 = ?, template_reminder_3_body_vars = ?,
+           template_checkin = ?, template_checkin_body_vars = ?, send_on_checkin = ?,
+           template_thankyou = ?, template_thankyou_body_vars = ?,
+           template_language = ?, qr_on_yes = ?,
+           daily_cap = ?, send_rate_ms = ?, send_concurrency = ?,
+           yes_phrases_json = ?, no_phrases_json = ?,
+           invite_image_url = CASE WHEN ? = 1 THEN ? ELSE invite_image_url END,
+           invite_image_blob = CASE WHEN ? = 1 THEN ? ELSE invite_image_blob END,
+           invite_image_mime = CASE WHEN ? = 1 THEN ? ELSE invite_image_mime END,
+           pass_artwork_blob = CASE WHEN ? = 1 THEN ? ELSE pass_artwork_blob END,
+           pass_artwork_mime = CASE WHEN ? = 1 THEN ? ELSE pass_artwork_mime END,
+           pass_layout_json = CASE WHEN ? = 1 THEN ? ELSE pass_layout_json END,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      source.template_invite,
+      normalizeBodyVars(source.template_invite_body_vars, 'none'),
+      source.template_pass,
+      normalizeBodyVars(source.template_pass_body_vars, 'guest_name'),
+      source.template_reminder,
+      normalizeBodyVars(source.template_reminder_body_vars, 'guest_name'),
+      source.template_reminder_2 ?? '',
+      normalizeBodyVars(source.template_reminder_2_body_vars, 'guest_name'),
+      source.template_reminder_3 ?? '',
+      normalizeBodyVars(source.template_reminder_3_body_vars, 'guest_name'),
+      source.template_checkin ?? '',
+      normalizeBodyVars(source.template_checkin_body_vars, 'guest_name'),
+      source.send_on_checkin ?? 0,
+      source.template_thankyou ?? '',
+      normalizeBodyVars(source.template_thankyou_body_vars, 'guest_name'),
+      source.template_language,
+      source.qr_on_yes,
+      source.daily_cap,
+      source.send_rate_ms,
+      source.send_concurrency || 2,
+      source.yes_phrases_json,
+      source.no_phrases_json,
+      includeArtwork ? 1 : 0,
+      source.invite_image_url,
+      includeArtwork ? 1 : 0,
+      source.invite_image_blob,
+      includeArtwork ? 1 : 0,
+      source.invite_image_mime,
+      includeArtwork ? 1 : 0,
+      source.pass_artwork_blob,
+      includeArtwork ? 1 : 0,
+      source.pass_artwork_mime,
+      includeArtwork ? 1 : 0,
+      source.pass_layout_json,
+      nowUtcIso(),
+      targetId,
+    );
+
+    const updated = db.prepare('SELECT * FROM events WHERE id = ?').get(targetId) as EventRow;
+    logActivity(
+      db,
+      targetId,
+      req.organiser!.email,
+      'event_setup_reused',
+      `Copied Tubelight templates${includeArtwork ? ' and pass design' : ''} from "${source.name}" into "${updated.name}".`,
+    );
+    res.json({ ok: true, event: serializeEvent(updated) });
+  });
+
+  app.delete('/api/organiser/events/:id', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid event ID.' });
+      return;
+    }
+    const ev = db.prepare('SELECT id, slug, name FROM events WHERE id = ?').get(id) as
+      | { id: number; slug: string; name: string }
+      | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const guestCount = (db.prepare('SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ?').get(id) as { cnt: number }).cnt;
+    clearInMemorySheetsToken(id);
+    evictCachedPassesForEvent(id);
+
+    db.transaction(() => {
+      db.prepare("UPDATE send_batches SET status = 'stopped', updated_at = ? WHERE event_id = ? AND status = 'running'").run(
+        nowUtcIso(),
+        id,
+      );
+      db.prepare('DELETE FROM activity_logs WHERE event_id = ?').run(id);
+      db.prepare('DELETE FROM webhook_events WHERE event_id = ?').run(id);
+      db.prepare('DELETE FROM events WHERE id = ?').run(id);
+    })();
+
+    logActivity(
+      db,
+      null,
+      req.organiser!.email,
+      'event_deleted',
+      `Deleted event "${ev.name}" (${guestCount} guest(s) removed).`,
+    );
+    const remainingCount = (db.prepare('SELECT COUNT(*) AS cnt FROM events').get() as { cnt: number }).cnt;
+    res.json({ ok: true, deletedId: id, deletedSlug: ev.slug, deletedName: ev.name, remainingCount });
   });
 
   // Artwork & Invite Image Upload + Preview
@@ -1565,6 +1766,7 @@ export function registerAppRoutes(
 
     const created = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(info.lastInsertRowid)) as GuestRow;
     logActivity(db, id, req.organiser!.email, 'guest_added', `Added guest "${name}" (${cleaned.phone}).`);
+    scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
     res.status(201).json({ guest: serializeGuest(created) });
   });
 
@@ -1750,36 +1952,55 @@ export function registerAppRoutes(
     let added = 0;
 
     const tx = db.transaction(() => {
+      const existingRows = db
+        .prepare('SELECT phone, LOWER(name) AS name_lower, pass_id FROM guests WHERE event_id = ?')
+        .all(id) as Array<{ phone: string; name_lower: string; pass_id: string }>;
+      const existingKeys = new Set<string>();
+      const existingPassIds = new Set<string>();
+      for (const existing of existingRows) {
+        existingKeys.add(`${existing.name_lower}|${existing.phone}`);
+        existingPassIds.add(existing.pass_id);
+      }
+
+      const insertGuestStmt = db.prepare(
+        `INSERT INTO guests
+         (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, needs_sheet_sync, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      );
+      const insertRejectedStmt = db.prepare(
+        'INSERT INTO rejected_imports (event_id, raw_name, raw_phone, reason, created_at) VALUES (?, ?, ?, ?, ?)',
+      );
+
       for (const row of rows) {
         const name = cleanGuestName(row?.name ?? '');
         const cleaned = cleanPhoneNumber(row?.phone ?? '');
         if (!name || !cleaned.ok) continue;
 
-        const dup = db
-          .prepare('SELECT id FROM guests WHERE event_id = ? AND phone = ? AND LOWER(name) = LOWER(?)')
-          .get(id, cleaned.phone, name);
-        if (dup) continue;
+        const key = `${name.toLowerCase()}|${cleaned.phone}`;
+        if (existingKeys.has(key)) continue;
 
-        const { passId, attempt } = generateUniquePassIdForEvent(
-          db,
-          secrets.passIdSecret,
-          id,
-          ev.pass_prefix,
-          name,
-          cleaned.phone,
-        );
-        db.prepare(
-          `INSERT INTO guests
-           (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, needs_sheet_sync, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-        ).run(id, name, cleaned.phone, cleaned.last10, passId, attempt, String(row?.remarks ?? '').trim(), now, now);
+        let passId = '';
+        let attempt = 0;
+        for (let a = 0; a < 50; a++) {
+          const candidate = computePassId(secrets.passIdSecret, ev.pass_prefix, name, cleaned.phone, a);
+          if (!existingPassIds.has(candidate)) {
+            passId = candidate;
+            attempt = a;
+            break;
+          }
+        }
+        if (!passId) {
+          throw new Error('Could not allocate unique Pass ID after 50 attempts.');
+        }
+
+        existingKeys.add(key);
+        existingPassIds.add(passId);
+        insertGuestStmt.run(id, name, cleaned.phone, cleaned.last10, passId, attempt, String(row?.remarks ?? '').trim(), now, now);
         added++;
       }
 
       for (const inv of invalidRows) {
-        db.prepare(
-          'INSERT INTO rejected_imports (event_id, raw_name, raw_phone, reason, created_at) VALUES (?, ?, ?, ?, ?)',
-        ).run(
+        insertRejectedStmt.run(
           id,
           String(inv?.rawName ?? '(blank)').slice(0, 120),
           String(inv?.rawPhone ?? '(blank)').slice(0, 40),
@@ -1797,6 +2018,7 @@ export function registerAppRoutes(
       'guests_imported',
       `Imported ${added} guest(s); ${invalidRows.length} rejected row(s) recorded.`,
     );
+    scheduleImmediateSheetSync(db, id, secrets.passIdSecret);
     res.json({ added, rejectedRecorded: invalidRows.length });
   });
 
@@ -1881,6 +2103,7 @@ export function registerAppRoutes(
     }
 
     const finalGuest = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+    scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret);
     res.json({
       guest: serializeGuest(finalGuest),
       passIdChanged: nextPassId !== guest.pass_id,
@@ -1935,7 +2158,55 @@ export function registerAppRoutes(
       `Undid check-in for "${guest.name}" (was checked in by ${guest.checked_in_by || 'staff'}).`,
     );
     const updated = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+    scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret);
     res.json({ guest: serializeGuest(updated) });
+  });
+
+  app.post('/api/organiser/events/:id/guests/:guestId/checkin', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const eventId = Number(req.params.id);
+    const guestId = Number(req.params.guestId);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const staffName = String(req.body?.checkedInBy ?? '').trim() || `Organiser (${req.organiser!.email})`;
+    const outcome = performAtomicCheckIn(db, eventId, { guestId }, staffName);
+    if (outcome.outcome === 'invalid') {
+      res.status(404).json({ error: 'Guest not found.' });
+      return;
+    }
+    if (outcome.outcome === 'event_closed') {
+      res.status(409).json({ error: 'This event is closed. Check-in is locked.' });
+      return;
+    }
+
+    if (outcome.outcome === 'welcome') {
+      logActivity(
+        db,
+        eventId,
+        req.organiser!.email,
+        'manual_checkin',
+        `Manually checked in "${outcome.name}" (${outcome.passId}).`,
+      );
+      if (ev.send_on_checkin === 1 && ev.template_checkin.trim() && claimCheckinMsgForGuest(db, outcome.guestId)) {
+        const guestRow = db.prepare('SELECT * FROM guests WHERE id = ?').get(outcome.guestId) as GuestRow | undefined;
+        if (guestRow) {
+          const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+          setImmediate(() => {
+            void sendCheckinMessageToGuest(db, ev, guestRow, baseUrl);
+          });
+        }
+      }
+      scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret);
+    }
+
+    const updated = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+    res.json({
+      outcome: outcome.outcome,
+      guest: serializeGuest(updated),
+    });
   });
 
   // Manual single guest send (invite / pass / reminder_1..3 / checkin_msg / thankyou)
@@ -2701,15 +2972,48 @@ export function registerAppRoutes(
       return;
     }
 
-    const googleAccessToken = String(req.headers['x-google-access-token'] ?? '').trim();
+    const normalizedSheetId = extractSpreadsheetId(ev.sheet_id);
+    if (normalizedSheetId !== ev.sheet_id) {
+      db.prepare('UPDATE events SET sheet_id = ? WHERE id = ?').run(normalizedSheetId, eventId);
+      ev.sheet_id = normalizedSheetId;
+    }
+
+    const googleAccessToken =
+      String(req.body?.googleAccessToken ?? '').trim() ||
+      String(req.headers['x-google-access-token'] ?? '').trim() ||
+      getInMemorySheetsToken(eventId) ||
+      '';
     if (!googleAccessToken) {
+      if ((ev.apps_script_url ?? '').trim() && (ev.bridge_token ?? '').trim()) {
+        try {
+          const pushed = await pushUpdatesToAppsScript(db, ev, { pushAll: true });
+          res.json({
+            ok: true,
+            imported: 0,
+            mirrored: pushed,
+            appendedToSheet: 0,
+            removedUntouched: 0,
+            tab: ev.sheet_tab || 'qr_invite',
+            via: 'apps_script',
+          });
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Apps Script push failed.';
+          res.status(502).json({ error: msg });
+          return;
+        }
+      }
       res.status(401).json({
-        error: 'Google Sheets permission token missing. Please click "Connect Google Sheets" to authorize.',
+        error: 'Google Sheets permission token was not received by the server. Please click "Connect Google Sheet" to authorize.',
       });
       return;
     }
 
     setInMemorySheetsToken(eventId, googleAccessToken);
+    if (req.body?.autoEnableSync && ev.sheet_auto_sync !== 1) {
+      db.prepare('UPDATE events SET sheet_auto_sync = 1, updated_at = ? WHERE id = ?').run(nowUtcIso(), eventId);
+      ev.sheet_auto_sync = 1;
+    }
 
     try {
       const outcome = await syncGoogleSheetForEvent(
@@ -2722,12 +3026,18 @@ export function registerAppRoutes(
       res.json({ ok: true, ...outcome });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Sheets sync failed.';
+      console.error(`[sheets/sync] event=${eventId} error=${msg}`);
+      const isAuthFailure =
+        msg.includes('(401)') || msg.includes('UNAUTHENTICATED') || msg.toLowerCase().includes('invalid authentication');
+      if (isAuthFailure) {
+        clearInMemorySheetsToken(eventId);
+      }
       db.prepare('UPDATE events SET sheet_last_error = ?, updated_at = ? WHERE id = ?').run(
         msg.slice(0, 300),
         nowUtcIso(),
         eventId,
       );
-      res.status(502).json({ error: msg });
+      res.status(isAuthFailure ? 401 : 502).json({ error: msg });
     }
   });
 
@@ -2847,7 +3157,11 @@ export function registerAppRoutes(
         }
 
         const guestList = Array.isArray(item.guests) ? item.guests : [];
-        const checkGuestStmt = db.prepare('SELECT id FROM guests WHERE event_id = ? AND pass_id = ?');
+        const existingPassIds = new Set<string>(
+          (db.prepare('SELECT pass_id FROM guests WHERE event_id = ?').all(evRow.id) as Array<{ pass_id: string }>).map(
+            (r) => r.pass_id,
+          ),
+        );
         const insertGuestStmt = db.prepare(
           `INSERT INTO guests
            (event_id, name, phone, phone_last10, pass_id, pass_attempt, rsvp, rsvp_at,
@@ -2866,19 +3180,21 @@ export function registerAppRoutes(
           let passId = String(g.passId ?? '').trim();
           let attempt = 0;
           if (!/^[A-Z]{2,4}\d{4}[a-z]{3}$/.test(passId)) {
-            const alloc = generateUniquePassIdForEvent(
-              db,
-              secrets.passIdSecret,
-              evRow.id,
-              evRow.pass_prefix,
-              gName,
-              gPhone,
-            );
-            passId = alloc.passId;
-            attempt = alloc.attempt;
-          } else if (checkGuestStmt.get(evRow.id, passId)) {
+            let allocated = '';
+            for (let a = 0; a < 50; a++) {
+              const candidate = computePassId(secrets.passIdSecret, evRow.pass_prefix, gName, gPhone, a);
+              if (!existingPassIds.has(candidate)) {
+                allocated = candidate;
+                attempt = a;
+                break;
+              }
+            }
+            if (!allocated) continue;
+            passId = allocated;
+          } else if (existingPassIds.has(passId)) {
             continue;
           }
+          existingPassIds.add(passId);
 
           const rsvp = g.rsvp === 'yes' || g.rsvp === 'no' ? g.rsvp : '';
           insertGuestStmt.run(

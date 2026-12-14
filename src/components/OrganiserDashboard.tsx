@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Code2,
@@ -10,18 +11,28 @@ import {
   Download,
   ExternalLink,
   FileSpreadsheet,
+  MessageSquare,
   Pencil,
   PlugZap,
   Plus,
   RefreshCw,
   RotateCcw,
   Send,
+  SlidersHorizontal,
   Trash2,
   Upload,
   Usb,
+  UserCheck,
 } from 'lucide-react';
-import { apiFetch, auth, authorizeGoogleSheets, getCachedSheetsAccessToken } from '../lib/firebase.ts';
-import { backupSnapshotToFirestore } from '../lib/firestoreBackup.ts';
+import { onAuthStateChanged } from 'firebase/auth';
+import {
+  apiFetch,
+  auth,
+  authorizeGoogleSheets,
+  clearCachedSheetsAccessToken,
+  getCachedSheetsAccessToken,
+} from '../lib/firebase.ts';
+import { backupSnapshotToFirestore, deleteEventBackupFromFirestore } from '../lib/firestoreBackup.ts';
 import type {
   EventItem,
   GuestCounts,
@@ -127,7 +138,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [selectedEventId, setSelectedEventId] = useState<number>(events[0]?.id ?? 0);
 
   useEffect(() => {
-    if (events.length > 0 && !events.some((e) => e.id === selectedEventId)) {
+    if (events.length === 0) {
+      if (selectedEventId !== 0) setSelectedEventId(0);
+    } else if (!events.some((e) => e.id === selectedEventId)) {
       setSelectedEventId(events[0].id);
     }
   }, [events, selectedEventId]);
@@ -212,6 +225,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [deleteTypedConfirm, setDeleteTypedConfirm] = useState('');
   const [deletingBusy, setDeletingBusy] = useState(false);
 
+  const [deletingEvent, setDeletingEvent] = useState<EventItem | null>(null);
+  const [deleteEventTypedConfirm, setDeleteEventTypedConfirm] = useState('');
+  const [deletingEventBusy, setDeletingEventBusy] = useState(false);
+  const [deleteEventError, setDeleteEventError] = useState('');
+
   const [reminderWave, setReminderWave] = useState<'reminder_1' | 'reminder_2' | 'reminder_3'>('reminder_1');
   const [reminderAudience, setReminderAudience] = useState<'all_invited' | 'yes_only' | 'not_checked_in'>('all_invited');
   const [thankyouAudience, setThankyouAudience] = useState<'checked_in' | 'yes_only' | 'all_invited'>('checked_in');
@@ -283,14 +301,35 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [bannerError, setBannerError] = useState('');
   const [bannerNotice, setBannerNotice] = useState('');
 
-  // Sheets sync state
+  // Sheets sync state & zero-code Connect Sheet modal
   const [sheetsTokenReady, setSheetsTokenReady] = useState(Boolean(getCachedSheetsAccessToken()));
   const [sheetsBusy, setSheetsBusy] = useState(false);
   const [sheetsStatusMsg, setSheetsStatusMsg] = useState('');
+  const [connectSheetModalOpen, setConnectSheetModalOpen] = useState(false);
+  const [sheetUrlInput, setSheetUrlInput] = useState('');
+  const [sheetTabInput, setSheetTabInput] = useState('qr_invite');
+  const [sheetModalError, setSheetModalError] = useState('');
+  const [advancedBridgeOpen, setAdvancedBridgeOpen] = useState(false);
+
+  // Quick No-Code Tubelight Templates & Reuse modal
+  const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
+  const [savingTemplates, setSavingTemplates] = useState(false);
+  const [templatesModalMsg, setTemplatesModalMsg] = useState('');
+  const [copySetupSourceId, setCopySetupSourceId] = useState<number>(0);
+  const [copySetupBusy, setCopySetupBusy] = useState(false);
 
   // New event modal & Tubelight template list
   const [newEventOpen, setNewEventOpen] = useState(false);
   const [newEventName, setNewEventName] = useState('SSO Hospital Event');
+  const [newEventDate, setNewEventDate] = useState('2026-12-20');
+  const [newEventStart, setNewEventStart] = useState('11:00');
+  const [newEventEnd, setNewEventEnd] = useState('17:00');
+  const [newEventVenue, setNewEventVenue] = useState('SSO Cancer Hospital');
+  const [newEventAddress, setNewEventAddress] = useState('');
+  const [newEventSheetInput, setNewEventSheetInput] = useState('');
+  const [newEventCopyFromId, setNewEventCopyFromId] = useState<number>(0);
+  const [newEventCopyArtwork, setNewEventCopyArtwork] = useState(true);
+  const [newEventError, setNewEventError] = useState('');
   const [creatingEvent, setCreatingEvent] = useState(false);
   const [tlTemplates, setTlTemplates] = useState<
     Array<{
@@ -311,8 +350,15 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setSettingsForm(currentEvent);
       setYesPhrasesText((currentEvent.yesPhrases ?? []).join('\n'));
       setNoPhrasesText((currentEvent.noPhrases ?? []).join('\n'));
+      setSheetUrlInput(currentEvent.sheetId ?? '');
+      setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
+      if (currentEvent.appsScriptUrl) {
+        setAdvancedBridgeOpen(true);
+      }
+      const fallbackOther = events.find((ev) => ev.id !== currentEvent.id)?.id ?? 0;
+      setCopySetupSourceId(fallbackOther);
     }
-  }, [currentEvent]);
+  }, [currentEvent, events]);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -388,11 +434,25 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     return () => window.clearInterval(t);
   }, [batches, guests, currentEvent, loadGuests, loadWebhookStatus]);
 
-  // Debounced incremental backup to free-tier Firestore when events or guests change
+  useEffect(() => {
+    return onAuthStateChanged(auth, () => {
+      setSheetsTokenReady(Boolean(getCachedSheetsAccessToken()));
+    });
+  }, []);
+
+  const lastFirestoreBackupAtRef = useRef<number>(0);
+  const hasRunningBatchForBackup = batches.some((b) => b.status === 'running');
+
+  // Debounced & throttled incremental backup to free-tier Firestore (batch-friendly at 20k+ scale)
   useEffect(() => {
     if (events.length === 0 || !auth.currentUser?.emailVerified) return;
+    const minIntervalMs = hasRunningBatchForBackup ? 25000 : 4000;
+    const elapsed = Date.now() - lastFirestoreBackupAtRef.current;
+    const delayMs = hasRunningBatchForBackup ? Math.max(4000, minIntervalMs - elapsed) : 3000;
+
     const timer = window.setTimeout(() => {
       if (!auth.currentUser?.emailVerified) return;
+      lastFirestoreBackupAtRef.current = Date.now();
       void backupSnapshotToFirestore(auth.currentUser).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.toLowerCase().includes('quota exceeded')) {
@@ -403,9 +463,17 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
           console.warn('Firestore backup skipped:', err);
         }
       });
-    }, 2500);
+    }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [events, guests, counts]);
+  }, [
+    events,
+    counts.total,
+    counts.inviteSent,
+    counts.saidYes,
+    counts.qrSent,
+    counts.checkedIn,
+    hasRunningBatchForBackup,
+  ]);
 
   const loadDeliveryReport = useCallback(async () => {
     if (!currentEvent) return;
@@ -437,8 +505,23 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     setTimeout(() => setCopiedKey(''), 2000);
   };
 
+  const extractSheetIdClient = (raw: string): string => {
+    const trimmed = raw.trim();
+    const match = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+    return match ? match[1] : trimmed;
+  };
+
   const handleCreateNewEvent = () => {
-    setNewEventName('SSO Hospital Event');
+    setNewEventName('');
+    setNewEventDate(new Date(Date.now() + 7 * 86400_000).toISOString().slice(0, 10));
+    setNewEventStart(currentEvent?.startTime || '11:00');
+    setNewEventEnd(currentEvent?.endTime || '17:00');
+    setNewEventVenue(currentEvent?.venueName || 'SSO Cancer Hospital');
+    setNewEventAddress(currentEvent?.venueAddress || '');
+    setNewEventSheetInput('');
+    setNewEventCopyFromId(currentEvent?.id ?? events[0]?.id ?? 0);
+    setNewEventCopyArtwork(true);
+    setNewEventError('');
     setNewEventOpen(true);
   };
 
@@ -446,18 +529,37 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     e.preventDefault();
     if (!newEventName.trim()) return;
     setCreatingEvent(true);
+    setNewEventError('');
     try {
+      const parsedSheetId = extractSheetIdClient(newEventSheetInput);
       const res = await apiFetch('/api/organiser/events', {
         method: 'POST',
-        body: JSON.stringify({ name: newEventName.trim() }),
+        body: JSON.stringify({
+          name: newEventName.trim(),
+          eventDate: newEventDate,
+          startTime: newEventStart,
+          endTime: newEventEnd,
+          venueName: newEventVenue.trim() || 'SSO Cancer Hospital',
+          venueAddress: newEventAddress.trim() || 'Mumbai',
+          sheetId: parsedSheetId,
+          sheetTab: 'qr_invite',
+          copyFromEventId: newEventCopyFromId || undefined,
+          copyArtwork: newEventCopyArtwork,
+        }),
       });
       const data = await res.json();
-      if (res.ok && data.event) {
+      if (!res.ok) throw new Error(data.error || 'Could not create event.');
+      if (data.event) {
         setNewEventOpen(false);
         await onReloadOrganiser();
         setSelectedEventId(data.event.id);
-        setNavTab('settings');
+        setNavTab('flow');
+        setFlowSection('guests');
+        const reused = newEventCopyFromId > 0 ? ' with your saved Tubelight templates & pass design' : '';
+        setBannerNotice(`Created "${data.event.name}"${reused}. Ready to connect a Google Sheet or add guests!`);
       }
+    } catch (err) {
+      setNewEventError(err instanceof Error ? err.message : 'Could not create event.');
     } finally {
       setCreatingEvent(false);
     }
@@ -471,6 +573,203 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       await onReloadOrganiser();
       setSelectedEventId(data.event.id);
       setBannerNotice(`Duplicated settings into "${data.event.name}".`);
+    }
+  };
+
+  const openDeleteEventModal = (ev: EventItem) => {
+    setDeletingEvent(ev);
+    setDeleteEventTypedConfirm('');
+    setDeleteEventError('');
+  };
+
+  const handleConfirmDeleteEvent = async () => {
+    if (!deletingEvent || deleteEventTypedConfirm.trim().toUpperCase() !== 'DELETE') return;
+    setDeletingEventBusy(true);
+    setDeleteEventError('');
+    try {
+      const target = deletingEvent;
+      const res = await apiFetch(`/api/organiser/events/${target.id}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({} as Record<string, unknown>));
+      if (!res.ok) {
+        throw new Error((typeof data.error === 'string' && data.error) || 'Could not delete event.');
+      }
+
+      if (auth.currentUser?.emailVerified) {
+        try {
+          await deleteEventBackupFromFirestore(auth.currentUser, target.slug);
+        } catch (fsErr) {
+          console.warn('Firestore event backup cleanup skipped:', fsErr);
+        }
+      }
+
+      const nextEv = events.find((e) => e.id !== target.id);
+      setDeletingEvent(null);
+      setDeleteEventTypedConfirm('');
+      setGuests([]);
+      setBatches([]);
+      setSelectedGuestIds(new Set());
+      setSelectedEventId(nextEv?.id ?? 0);
+      setNavTab('flow');
+      await onReloadOrganiser();
+      setBannerNotice(`Deleted event "${target.name}" and its guest records.`);
+    } catch (err) {
+      setDeleteEventError(err instanceof Error ? err.message : 'Could not delete event.');
+    } finally {
+      setDeletingEventBusy(false);
+    }
+  };
+
+  const handleCopySetupFromEvent = async (sourceEventId: number, includeArtwork = true) => {
+    if (!currentEvent || !sourceEventId || sourceEventId === currentEvent.id) return;
+    setCopySetupBusy(true);
+    setTemplatesModalMsg('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/copy-setup`, {
+        method: 'POST',
+        body: JSON.stringify({ sourceEventId, includeArtwork }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not copy setup.');
+      await onReloadOrganiser();
+      const sourceName = events.find((e) => e.id === sourceEventId)?.name || 'selected event';
+      const msg = `Copied Tubelight templates${includeArtwork ? ' & pass design' : ''} from "${sourceName}".`;
+      setTemplatesModalMsg(msg);
+      setSettingsMsg(msg);
+      setBannerNotice(msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Copy failed.';
+      setTemplatesModalMsg(msg);
+      setBannerError(msg);
+    } finally {
+      setCopySetupBusy(false);
+    }
+  };
+
+  const handleLoadTubelightTemplates = async () => {
+    setTlTemplatesLoading(true);
+    setTlTemplatesError('');
+    setTlTemplatesNotice('');
+    try {
+      const res = await apiFetch('/api/organiser/settings/tubelight/templates');
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Could not load templates from Tubelight.');
+      }
+      const loaded = (data.templates ?? []) as Array<{
+        name: string;
+        language: string;
+        status: string;
+        category: string;
+        bodyParamCount: number | null;
+        headerFormat?: string;
+      }>;
+      setTlTemplates(loaded);
+
+      const detectMode = (tplName: string | undefined, lang: string | undefined): TemplateBodyVars | null => {
+        const target = (tplName ?? '').trim().toLowerCase();
+        if (!target) return null;
+        const targetLang = (lang ?? 'en').trim().toLowerCase();
+        const match =
+          loaded.find((t) => t.name.toLowerCase() === target && t.language.toLowerCase() === targetLang) ??
+          loaded.find((t) => t.name.toLowerCase() === target);
+        if (!match || match.bodyParamCount === null) return null;
+        return match.bodyParamCount === 0 ? 'none' : 'guest_name';
+      };
+
+      let autoDetectedCount = 0;
+      setSettingsForm((f) => {
+        const next = { ...f };
+        const invMode = detectMode(f.templateInvite, f.templateLanguage);
+        const passMode = detectMode(f.templatePass, f.templateLanguage);
+        const remMode = detectMode(f.templateReminder, f.templateLanguage);
+        const rem2Mode = detectMode(f.templateReminder2, f.templateLanguage);
+        const rem3Mode = detectMode(f.templateReminder3, f.templateLanguage);
+        const checkinMode = detectMode(f.templateCheckin, f.templateLanguage);
+        const tyMode = detectMode(f.templateThankyou, f.templateLanguage);
+        if (invMode !== null) {
+          next.templateInviteBodyVars = invMode;
+          autoDetectedCount++;
+        }
+        if (passMode !== null) {
+          next.templatePassBodyVars = passMode;
+          autoDetectedCount++;
+        }
+        if (remMode !== null) {
+          next.templateReminderBodyVars = remMode;
+          autoDetectedCount++;
+        }
+        if (rem2Mode !== null) {
+          next.templateReminder2BodyVars = rem2Mode;
+          autoDetectedCount++;
+        }
+        if (rem3Mode !== null) {
+          next.templateReminder3BodyVars = rem3Mode;
+          autoDetectedCount++;
+        }
+        if (checkinMode !== null) {
+          next.templateCheckinBodyVars = checkinMode;
+          autoDetectedCount++;
+        }
+        if (tyMode !== null) {
+          next.templateThankyouBodyVars = tyMode;
+          autoDetectedCount++;
+        }
+        return next;
+      });
+
+      if (autoDetectedCount > 0) {
+        setTlTemplatesNotice(
+          `Loaded ${loaded.length} template(s) and auto-detected Guest Name variables for ${autoDetectedCount} stage(s). Click Save when ready.`,
+        );
+      } else {
+        setTlTemplatesNotice(`Loaded ${loaded.length} template(s) from Tubelight. Click a role button beside any template to assign it.`);
+      }
+    } catch (err) {
+      setTlTemplatesError(err instanceof Error ? err.message : 'Unable to fetch templates.');
+    } finally {
+      setTlTemplatesLoading(false);
+    }
+  };
+
+  const handleSaveQuickTemplates = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!currentEvent) return;
+    setSavingTemplates(true);
+    setTemplatesModalMsg('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          templateInvite: settingsForm.templateInvite ?? '',
+          templateInviteBodyVars: settingsForm.templateInviteBodyVars ?? 'none',
+          templatePass: settingsForm.templatePass ?? '',
+          templatePassBodyVars: settingsForm.templatePassBodyVars ?? 'guest_name',
+          templateReminder: settingsForm.templateReminder ?? '',
+          templateReminderBodyVars: settingsForm.templateReminderBodyVars ?? 'guest_name',
+          templateReminder2: settingsForm.templateReminder2 ?? '',
+          templateReminder2BodyVars: settingsForm.templateReminder2BodyVars ?? 'guest_name',
+          templateReminder3: settingsForm.templateReminder3 ?? '',
+          templateReminder3BodyVars: settingsForm.templateReminder3BodyVars ?? 'guest_name',
+          templateCheckin: settingsForm.templateCheckin ?? '',
+          templateCheckinBodyVars: settingsForm.templateCheckinBodyVars ?? 'guest_name',
+          sendOnCheckin: Boolean(settingsForm.sendOnCheckin),
+          templateThankyou: settingsForm.templateThankyou ?? '',
+          templateThankyouBodyVars: settingsForm.templateThankyouBodyVars ?? 'guest_name',
+          templateLanguage: settingsForm.templateLanguage ?? 'en',
+          qrOnYes: Boolean(settingsForm.qrOnYes),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not save templates.');
+      await onReloadOrganiser();
+      setTemplatesModalMsg('All WhatsApp message templates saved.');
+      setBannerNotice('Updated WhatsApp message templates.');
+    } catch (err) {
+      setTemplatesModalMsg(err instanceof Error ? err.message : 'Save failed.');
+    } finally {
+      setSavingTemplates(false);
     }
   };
 
@@ -490,6 +789,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setAddPhone('');
       setAddRemarks('');
       await loadGuests();
+      void silentSheetMirror();
     } catch (err) {
       setAddError(err instanceof Error ? err.message : 'Unable to add guest.');
     } finally {
@@ -556,6 +856,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setPasteText('');
       setBannerNotice(`Added ${data.added} guest(s) to the list.`);
       await loadGuests();
+      void silentSheetMirror();
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Commit failed.');
     } finally {
@@ -611,6 +912,44 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     }
   };
 
+  const silentSheetMirror = async () => {
+    if (!currentEvent) return;
+    const token = getCachedSheetsAccessToken();
+    const hasAppsScript = Boolean(currentEvent.appsScriptUrl?.trim());
+    if ((!currentEvent.sheetId.trim() || !token) && !hasAppsScript) return;
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers['X-Google-Access-Token'] = token;
+      await apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ autoEnableSync: true, ...(token ? { googleAccessToken: token } : {}) }),
+      });
+    } catch {
+      // Non-fatal background mirror
+    }
+  };
+
+  const handleManualCheckIn = async (guest: GuestItem) => {
+    if (!currentEvent) return;
+    const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/${guest.id}/checkin`, {
+      method: 'POST',
+      body: JSON.stringify({ checkedInBy: `Organiser (${organiser.email})` }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setBannerError(data.error || `Could not check in ${guest.name}.`);
+      return;
+    }
+    if (data.outcome === 'already_checked_in') {
+      setBannerNotice(`${guest.name} is already checked in (${data.guest?.checkedInIst || ''}).`);
+    } else {
+      setBannerNotice(`Checked in ${guest.name} (${guest.passId}).`);
+    }
+    await loadGuests();
+    void silentSheetMirror();
+  };
+
   const handleUndoCheckIn = async (guest: GuestItem) => {
     if (!currentEvent) return;
     const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/guests/${guest.id}/undo-checkin`, {
@@ -619,6 +958,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     if (res.ok) {
       setBannerNotice(`Undid door check-in for ${guest.name}.`);
       await loadGuests();
+      void silentSheetMirror();
     }
   };
 
@@ -635,6 +975,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       setBannerNotice(`Sent ${kind.replace('_', ' ')} to ${guest.name}.`);
     }
     await loadGuests();
+    void silentSheetMirror();
   };
 
   const handleOpenBridgeScript = async () => {
@@ -688,6 +1029,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       if (!data.ok) setBannerError(text);
       else setBannerNotice(text);
       await loadGuests();
+      void silentSheetMirror();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Simulation failed.';
       setSimFeedback({ ok: false, text: msg });
@@ -741,6 +1083,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         if (!res.ok || !data.ok) setBannerError(msg);
         else setBannerNotice(msg);
         await loadGuests();
+        void silentSheetMirror();
       } finally {
         setSimBusy(false);
       }
@@ -811,41 +1154,136 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleConnectAndSyncSheets = async (promptAuthIfMissing: boolean) => {
-    if (!currentEvent) return;
+  const handleConnectAndSyncSheets = async (
+    promptAuthIfMissing: boolean,
+    overrides?: { sheetId?: string; sheetTab?: string },
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentEvent) return { ok: false, error: 'No active event.' };
     setSheetsBusy(true);
     setSheetsStatusMsg('');
+    setSheetModalError('');
     try {
+      const nextSheetId = extractSheetIdClient(
+        overrides?.sheetId !== undefined ? overrides.sheetId : String(settingsForm.sheetId ?? currentEvent.sheetId ?? ''),
+      );
+      const nextSheetTab =
+        (overrides?.sheetTab !== undefined ? overrides.sheetTab : String(settingsForm.sheetTab ?? currentEvent.sheetTab ?? '')).trim() ||
+        'qr_invite';
+      const savedAppsScriptUrl = (currentEvent.appsScriptUrl ?? '').trim();
+      const draftAppsScriptUrl = (settingsForm.appsScriptUrl ?? currentEvent.appsScriptUrl ?? '').trim();
+
+      if (!nextSheetId && !draftAppsScriptUrl) {
+        const msg = 'Please paste your Google Sheet link or ID first.';
+        setSheetsStatusMsg(msg);
+        setSheetModalError(msg);
+        return { ok: false, error: msg };
+      }
+
+      const hasSavedAppsScript = Boolean(draftAppsScriptUrl || savedAppsScriptUrl);
       let token = getCachedSheetsAccessToken();
-      if (!token && promptAuthIfMissing) {
-        token = await authorizeGoogleSheets();
-        setSheetsTokenReady(true);
+      if (!token && (!hasSavedAppsScript || (promptAuthIfMissing && nextSheetId))) {
+        try {
+          token = await authorizeGoogleSheets();
+          setSheetsTokenReady(true);
+        } catch (authErr) {
+          if (!hasSavedAppsScript || !savedAppsScriptUrl) throw authErr;
+        }
       }
-      if (!token) {
-        setSheetsStatusMsg('Click "Connect Google Sheets" to grant spreadsheet access.');
-        return;
+
+      if (!token && !hasSavedAppsScript) {
+        const msg = 'Click "Connect Google Sheet" to sign in and grant spreadsheet access.';
+        setSheetsStatusMsg(msg);
+        setSheetModalError(msg);
+        return { ok: false, error: msg };
       }
-      const nextSheetId = String(settingsForm.sheetId ?? '').trim();
-      const nextSheetTab = String(settingsForm.sheetTab ?? '').trim();
-      if (nextSheetId !== currentEvent.sheetId || nextSheetTab !== currentEvent.sheetTab) {
-        await apiFetch(`/api/organiser/events/${currentEvent.id}`, {
+
+      if (draftAppsScriptUrl && draftAppsScriptUrl !== savedAppsScriptUrl) {
+        const patchAppRes = await apiFetch(`/api/organiser/events/${currentEvent.id}`, {
           method: 'PATCH',
-          body: JSON.stringify({ sheetId: nextSheetId, sheetTab: nextSheetTab }),
+          body: JSON.stringify({ appsScriptUrl: draftAppsScriptUrl }),
         });
+        if (!patchAppRes.ok) {
+          const patchErr = await patchAppRes.json().catch(() => ({}));
+          throw new Error(patchErr.error || 'Could not save Apps Script URL.');
+        }
       }
+      if (nextSheetId !== currentEvent.sheetId || nextSheetTab !== currentEvent.sheetTab) {
+        const patchSheetRes = await apiFetch(`/api/organiser/events/${currentEvent.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ sheetId: nextSheetId, sheetTab: nextSheetTab, sheetAutoSync: true }),
+        });
+        if (!patchSheetRes.ok) {
+          const patchErr = await patchSheetRes.json().catch(() => ({}));
+          throw new Error(patchErr.error || 'Could not save Google Sheet ID.');
+        }
+      }
+
+      if (token && nextSheetId) {
+        const probeRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(nextSheetId)}?fields=properties.title`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (!probeRes.ok) {
+          const probeErr = (await probeRes.json().catch(() => null)) as {
+            error?: { message?: string; status?: string };
+          } | null;
+          const googleMsg = probeErr?.error?.message || `HTTP ${probeRes.status}`;
+          if (probeRes.status === 401) {
+            clearCachedSheetsAccessToken();
+            setSheetsTokenReady(false);
+            throw new Error(`Google sign-in token was rejected (${googleMsg}). Please sign in again.`);
+          }
+          if (probeRes.status === 403 && googleMsg.toLowerCase().includes('insufficient')) {
+            clearCachedSheetsAccessToken();
+            setSheetsTokenReady(false);
+            throw new Error(
+              'Google Sheets permission box was not checked. Please click "Connect Google Sheet" and tick the Google Sheets checkbox.',
+            );
+          }
+          if (probeRes.status === 403) {
+            throw new Error(`Google Sheets access denied: ${googleMsg}`);
+          }
+          if (probeRes.status === 404) {
+            throw new Error('Google Sheet not found. Please check that the pasted link or Sheet ID is right.');
+          }
+          throw new Error(`Google Sheets check failed (${probeRes.status}): ${googleMsg}`);
+        }
+      }
+
+      const headers: Record<string, string> = {};
+      if (token) headers['X-Google-Access-Token'] = token;
       const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/sheets/sync`, {
         method: 'POST',
-        headers: { 'X-Google-Access-Token': token },
+        headers,
+        body: JSON.stringify({ autoEnableSync: true, ...(token ? { googleAccessToken: token } : {}) }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Google Sheets sync failed.');
-      setSheetsStatusMsg(
-        `Synced tab "${data.tab}": ${data.imported} imported, ${data.mirrored} updated, ${data.appendedToSheet ?? 0} appended, ${data.removedUntouched ?? 0} untouched removed.`,
-      );
+
+      const data = await res.json().catch(() => ({} as Record<string, unknown>));
+      if (res.status === 401) {
+        clearCachedSheetsAccessToken();
+        setSheetsTokenReady(false);
+        const serverErr = typeof data.error === 'string' && data.error.trim() ? data.error : '';
+        throw new Error(
+          serverErr || 'Google Sheets authorization is required. Please click "Connect Google Sheet" to sign in again.',
+        );
+      }
+
+      if (!res.ok) throw new Error((typeof data.error === 'string' && data.error) || 'Google Sheets sync failed.');
+      const summary =
+        data.via === 'apps_script'
+          ? `Pushed ${data.mirrored} guest(s) to Google Sheet tab "${data.tab}".`
+          : `Connected & synced "${data.tab}": ${data.imported} imported, ${data.mirrored} updated, ${data.appendedToSheet ?? 0} added to sheet.`;
+      setSheetsStatusMsg(summary);
+      setBannerNotice(summary);
       await onReloadOrganiser();
       await loadGuests();
+      return { ok: true };
     } catch (err) {
-      setSheetsStatusMsg(err instanceof Error ? err.message : 'Google Sheets sync failed.');
+      const errMsg = err instanceof Error ? err.message : 'Google Sheets sync failed.';
+      setSheetsStatusMsg(errMsg);
+      setSheetModalError(errMsg);
+      setBannerError(errMsg);
+      return { ok: false, error: errMsg };
     } finally {
       setSheetsBusy(false);
     }
@@ -1016,7 +1454,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       </header>
 
       {/* Main Content */}
-      {navTab === 'guide' && <HowToGuide currentEventSlug={currentEvent.slug} staffPin={currentEvent.staffPin} />}
+      {navTab === 'guide' && <HowToGuide staffPin={currentEvent.staffPin} />}
 
       {navTab === 'analytics' && (
         <AnalyticsDashboard
@@ -1099,6 +1537,79 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => openDeleteEventModal(currentEvent)}
+                title="Permanently delete this event"
+                className="px-3 py-1.5 rounded-full border border-[#ce0035]/25 bg-white hover:bg-[#fdeef1] text-[11px] font-label text-[#ce0035] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Delete</span>
+              </button>
+              {currentEvent.sheetId || currentEvent.appsScriptUrl ? (
+                <div className="inline-flex items-center">
+                  <button
+                    type="button"
+                    disabled={sheetsBusy}
+                    onClick={() => {
+                      if (!sheetsTokenReady && !currentEvent.appsScriptUrl) {
+                        setSheetUrlInput(currentEvent.sheetId);
+                        setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
+                        setSheetModalError('');
+                        setConnectSheetModalOpen(true);
+                      } else {
+                        void handleConnectAndSyncSheets(false);
+                      }
+                    }}
+                    title={
+                      currentEvent.sheetLastSyncIst
+                        ? `Last synced ${currentEvent.sheetLastSyncIst} IST`
+                        : 'Sync all guest updates with Google Sheets'
+                    }
+                    className={`px-3 py-1.5 rounded-l-full border text-[11px] font-label inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                      sheetsTokenReady || currentEvent.appsScriptUrl
+                        ? 'border-[#297a31]/30 bg-[#edf9ee] text-[#297a31] hover:bg-[#dff4e1]'
+                        : 'border-[#d24a00]/30 bg-[#fff2ea] text-[#d24a00] hover:bg-[#ffe7d9]'
+                    }`}
+                  >
+                    <FileSpreadsheet className="w-3 h-3" />
+                    <span>
+                      {sheetsBusy
+                        ? 'Syncing...'
+                        : sheetsTokenReady || currentEvent.appsScriptUrl
+                          ? 'Sync Sheet'
+                          : 'Connect Sheet'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    title="Change or view Google Sheet link"
+                    onClick={() => {
+                      setSheetUrlInput(currentEvent.sheetId);
+                      setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
+                      setSheetModalError('');
+                      setConnectSheetModalOpen(true);
+                    }}
+                    className="px-2 py-1.5 rounded-r-full border border-l-0 border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[#4a3a68] text-[11px] cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSheetUrlInput('');
+                    setSheetTabInput('qr_invite');
+                    setSheetModalError('');
+                    setConnectSheetModalOpen(true);
+                  }}
+                  className="px-3 py-1.5 rounded-full border border-[#297a31]/40 bg-[#edf9ee] hover:bg-[#dff4e1] text-[11px] font-label text-[#297a31] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3 h-3" />
+                  <span>Connect Google Sheet</span>
+                </button>
+              )}
+              <button
+                type="button"
                 onClick={() => void loadGuests()}
                 className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#4e0e96] inline-flex items-center gap-1 cursor-pointer"
               >
@@ -1137,7 +1648,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 [
                   ['guests', `Guests (${counts.total})`],
                   ['messaging', `Send WhatsApp & Unreceived`],
-                  ['door_sheets', `Door Scanner, USB Kiosk & qr_invite`],
+                  ['door_sheets', `Door Scanner & Google Sheet`],
                   ['webhook', `Webhook & Simulate Reply`],
                 ] as const
               ).map(([secId, label]) => {
@@ -1555,7 +2066,17 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
-                            {g.checkedInAt && (
+                            {!g.checkedInAt ? (
+                              <button
+                                type="button"
+                                title="Manual check-in"
+                                onClick={() => void handleManualCheckIn(g)}
+                                className="px-2 py-1 rounded-full bg-[#fff2ea] hover:bg-[#ffe5d4] text-[#d24a00] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              >
+                                <UserCheck className="w-3 h-3" />
+                                <span>Check in</span>
+                              </button>
+                            ) : (
                               <button
                                 type="button"
                                 title="Undo check-in"
@@ -1653,6 +2174,17 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTemplatesModalMsg('');
+                      setTemplatesModalOpen(true);
+                    }}
+                    className="px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] hover:bg-[#f4efff] text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <MessageSquare className="w-3 h-3" />
+                    <span>Message Templates</span>
+                  </button>
                   <button
                     type="button"
                     disabled={pendingInviteCount === 0}
@@ -1762,7 +2294,19 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           Unreceived: {pendingInviteCount}
                         </span>
                       </div>
-                      <h2 className="text-lg text-[#2e2145]">Send the invite</h2>
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="text-lg text-[#2e2145]">Send the invite</h2>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTemplatesModalMsg('');
+                            setTemplatesModalOpen(true);
+                          }}
+                          className="text-[11px] font-label text-[#4e0e96] hover:underline cursor-pointer"
+                        >
+                          Change template
+                        </button>
+                      </div>
                       <p className="text-xs text-[#4a3a68] truncate">
                         <span className="font-mono-num">{currentEvent.templateInvite || 'Not set'}</span> ({currentEvent.templateLanguage}) · {formatBodyVarsLabel(currentEvent.templateInviteBodyVars, 'none')}
                       </p>
@@ -1857,15 +2401,27 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       </div>
                       <div className="flex items-center justify-between gap-2">
                         <h2 className="text-lg text-[#2e2145]">QR Pass on Yes</h2>
-                        <button
-                          type="button"
-                          onClick={() => void handlePatchEventField({ qrOnYes: !currentEvent.qrOnYes })}
-                          className={`px-3 py-1 rounded-full text-[11px] font-label cursor-pointer ${
-                            currentEvent.qrOnYes ? 'bg-[#297a31] text-white' : 'bg-[#e0e4ea] text-[#2e2145]'
-                          }`}
-                        >
-                          Auto: {currentEvent.qrOnYes ? 'ON' : 'OFF'}
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTemplatesModalMsg('');
+                              setTemplatesModalOpen(true);
+                            }}
+                            className="text-[11px] font-label text-[#4e0e96] hover:underline cursor-pointer"
+                          >
+                            Template
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handlePatchEventField({ qrOnYes: !currentEvent.qrOnYes })}
+                            className={`px-3 py-1 rounded-full text-[11px] font-label cursor-pointer ${
+                              currentEvent.qrOnYes ? 'bg-[#297a31] text-white' : 'bg-[#e0e4ea] text-[#2e2145]'
+                            }`}
+                          >
+                            Auto: {currentEvent.qrOnYes ? 'ON' : 'OFF'}
+                          </button>
+                        </div>
                       </div>
                       <p className="text-xs text-[#4a3a68] truncate">
                         <span className="font-mono-num">{currentEvent.templatePass || 'Not set'}</span> · {formatBodyVarsLabel(currentEvent.templatePassBodyVars, 'guest_name')}
@@ -1946,9 +2502,9 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       </div>
                       <div className="grid grid-cols-3 gap-1.5">
                         {([
-                          ['reminder_1', 'Wave 1'],
-                          ['reminder_2', 'Wave 2'],
-                          ['reminder_3', 'Wave 3'],
+                          ['reminder_1', 'Reminder 1'],
+                          ['reminder_2', 'Reminder 2'],
+                          ['reminder_3', 'Reminder 3'],
                         ] as const).map(([w, lbl]) => (
                           <button
                             key={w}
@@ -1963,6 +2519,25 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                             {lbl}
                           </button>
                         ))}
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-xs text-[#4a3a68]">
+                        <span className="truncate font-mono-num">
+                          {(reminderWave === 'reminder_2'
+                            ? currentEvent.templateReminder2 || currentEvent.templateReminder
+                            : reminderWave === 'reminder_3'
+                              ? currentEvent.templateReminder3 || currentEvent.templateReminder
+                              : currentEvent.templateReminder) || 'Template not picked yet'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTemplatesModalMsg('');
+                            setTemplatesModalOpen(true);
+                          }}
+                          className="text-[11px] font-label text-[#4e0e96] hover:underline shrink-0 cursor-pointer"
+                        >
+                          Pick template
+                        </button>
                       </div>
                       <select
                         value={reminderAudience}
@@ -2061,8 +2636,20 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         Auto on scan: {currentEvent.sendOnCheckin ? 'ON' : 'OFF'}
                       </button>
                     </div>
-                    <p className="text-xs text-[#656c78]">
-                      Template: <span className="font-mono-num text-[#2e2145]">{currentEvent.templateCheckin || 'Not set in Settings'}</span> · Sent: {counts.checkinMsgSent} · Unreceived: {eligibleCheckinMsgCount}
+                    <p className="text-xs text-[#656c78] flex items-center justify-between gap-2">
+                      <span className="truncate">
+                        Template: <span className="font-mono-num text-[#2e2145]">{currentEvent.templateCheckin || 'Not set'}</span> · Sent: {counts.checkinMsgSent} · Unreceived: {eligibleCheckinMsgCount}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTemplatesModalMsg('');
+                          setTemplatesModalOpen(true);
+                        }}
+                        className="text-[11px] font-label text-[#4e0e96] hover:underline shrink-0 cursor-pointer"
+                      >
+                        Pick template
+                      </button>
                     </p>
                     <div className="flex flex-wrap gap-2">
                       <input
@@ -2113,9 +2700,19 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       </select>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#656c78]">
-                      <span>
-                        Template: <span className="font-mono-num text-[#2e2145]">{currentEvent.templateThankyou || 'Not set in Settings'}</span> · Sent: {counts.thankyouSent}
+                      <span className="truncate">
+                        Template: <span className="font-mono-num text-[#2e2145]">{currentEvent.templateThankyou || 'Not set'}</span> · Sent: {counts.thankyouSent}
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTemplatesModalMsg('');
+                          setTemplatesModalOpen(true);
+                        }}
+                        className="text-[11px] font-label text-[#4e0e96] hover:underline shrink-0 cursor-pointer"
+                      >
+                        Pick template
+                      </button>
                       {activeThankyouBatch && (
                         <span className="text-[#297a31] font-mono-num">
                           Batch: {activeThankyouBatch.processedCount}/{activeThankyouBatch.totalCount}
@@ -2292,37 +2889,36 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Google Sheets "qr_invite" + Apps Script 4-Flow Bridge */}
+              {/* Google Sheets Zero-Code Connect + Optional Advanced Bridge */}
               <div className="sso-panel p-5 space-y-3.5 overflow-y-auto">
                 <div className="flex items-start justify-between gap-3">
                   <div>
-                    <p className="font-label text-[11px] text-[#4e0e96]">Sheet tab &ldquo;qr_invite&rdquo; + 4-flow bridge</p>
-                    <h2 className="text-xl text-[#2e2145]">Google Sheets &amp; Apps Script</h2>
+                    <p className="font-label text-[11px] text-[#297a31]">Two-way live sync</p>
+                    <h2 className="text-xl text-[#2e2145]">Google Sheet</h2>
                   </div>
                   <FileSpreadsheet className="w-5 h-5 text-[#297a31] shrink-0" />
                 </div>
 
                 <p className="text-xs text-[#4a3a68]">
-                  Syncs with tab <code className="font-mono-num text-[#4e0e96]">qr_invite</code> (Flows 1 &amp; 2). Connect Apps Script so Yes → QR pass works even with your laptop off (Flow 3) and scans tick the sheet (Flow 4).
+                  Paste any Google Sheet link below. We automatically create the <code className="font-mono-num text-[#4e0e96]">qr_invite</code> tab and keep names, RSVPs, QR status, reminders, and check-ins synced both ways.
                 </p>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-[11px] text-[#4a3a68] mb-1">Google Sheet ID</label>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] text-[#4a3a68] mb-1">Google Sheet link or ID</label>
                     <input
                       type="text"
                       value={settingsForm.sheetId ?? ''}
                       onChange={(e) => {
-                        const raw = e.target.value.trim();
-                        const match = raw.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-                        setSettingsForm((f) => ({ ...f, sheetId: match ? match[1] : raw }));
+                        const extracted = extractSheetIdClient(e.target.value);
+                        setSettingsForm((f) => ({ ...f, sheetId: extracted }));
                       }}
-                      placeholder="Paste Sheet URL or ID"
+                      placeholder="https://docs.google.com/spreadsheets/d/..."
                       className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] text-[#4a3a68] mb-1">Tab name</label>
+                    <label className="block text-[11px] text-[#4a3a68] mb-1">Sheet tab name</label>
                     <input
                       type="text"
                       value={settingsForm.sheetTab ?? 'qr_invite'}
@@ -2336,37 +2932,21 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={async () => {
-                      await handlePatchEventField({
+                    disabled={sheetsBusy}
+                    onClick={() =>
+                      void handleConnectAndSyncSheets(!sheetsTokenReady, {
                         sheetId: settingsForm.sheetId ?? '',
                         sheetTab: settingsForm.sheetTab ?? 'qr_invite',
-                      });
-                      setSheetsStatusMsg('Saved Sheet ID and tab.');
-                    }}
-                    className="px-3.5 py-2 rounded-full border border-[#e0e4ea] text-[11px] font-label text-[#2e2145] cursor-pointer"
+                      })
+                    }
+                    className="sso-primary-gradient text-white px-4 py-2 rounded-full text-[11px] font-label cursor-pointer disabled:opacity-50"
                   >
-                    Save Sheet ID
+                    {sheetsBusy
+                      ? 'Syncing...'
+                      : sheetsTokenReady
+                        ? 'Sync Sheet Now'
+                        : 'Connect Google Account & Sync'}
                   </button>
-
-                  {!sheetsTokenReady ? (
-                    <button
-                      type="button"
-                      disabled={sheetsBusy}
-                      onClick={() => void handleConnectAndSyncSheets(true)}
-                      className="sso-primary-gradient text-white px-4 py-2 rounded-full text-[11px] font-label cursor-pointer"
-                    >
-                      Connect Google Sheets
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={sheetsBusy}
-                      onClick={() => void handleConnectAndSyncSheets(false)}
-                      className="sso-primary-gradient text-white px-4 py-2 rounded-full text-[11px] font-label cursor-pointer"
-                    >
-                      {sheetsBusy ? 'Syncing...' : 'Import & mirror now'}
-                    </button>
-                  )}
 
                   <label className="inline-flex items-center gap-1.5 text-xs text-[#4a3a68] cursor-pointer">
                     <input
@@ -2374,50 +2954,77 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                       checked={currentEvent.sheetAutoSync}
                       onChange={(e) => void handlePatchEventField({ sheetAutoSync: e.target.checked })}
                     />
-                    <span>Auto-sync 30s</span>
+                    <span>Keep synced every 30s</span>
                   </label>
                 </div>
 
-                <div className="pt-3 border-t border-[#e0e4ea] space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-xs font-semibold text-[#2e2145]">Apps Script Web App URL</p>
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenBridgeScript()}
-                      className="px-3 py-1.5 rounded-full bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Code2 className="w-3.5 h-3.5" />
-                      <span>Open Code.gs</span>
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <input
-                      type="url"
-                      value={settingsForm.appsScriptUrl ?? ''}
-                      onChange={(e) => setSettingsForm((f) => ({ ...f, appsScriptUrl: e.target.value }))}
-                      placeholder="https://script.google.com/macros/s/.../exec"
-                      className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
-                    />
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await handlePatchEventField({ appsScriptUrl: settingsForm.appsScriptUrl ?? '' });
-                        setSheetsStatusMsg('Saved Apps Script Web App URL for door-scanner check-in ticks.');
-                      }}
-                      className="px-3.5 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-[11px] font-label cursor-pointer"
-                    >
-                      Save URL
-                    </button>
-                  </div>
-                </div>
-
                 {(sheetsStatusMsg || currentEvent.sheetLastSyncIst || currentEvent.sheetLastError) && (
-                  <div className="text-[11px] space-y-0.5 text-[#4a3a68] bg-[#f6f7f9] p-2.5 rounded-xl">
+                  <div className="text-[11px] space-y-1.5 text-[#4a3a68] bg-[#f6f7f9] p-2.5 rounded-xl">
                     {sheetsStatusMsg && <p className="text-[#2e2145] font-medium">{sheetsStatusMsg}</p>}
+                    {sheetsStatusMsg.toLowerCase().includes('popup') && (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <a
+                          href={typeof window !== 'undefined' ? window.location.href : '/'}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] font-label"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Open in New Tab</span>
+                        </a>
+                      </div>
+                    )}
                     {currentEvent.sheetLastSyncIst && <p>Last synced: {currentEvent.sheetLastSyncIst} IST</p>}
                     {currentEvent.sheetLastError && <p className="text-[#ce0035]">{currentEvent.sheetLastError}</p>}
                   </div>
                 )}
+
+                {/* Collapsible Advanced Bridge Section (hidden by default for non-coders) */}
+                <div className="pt-2 border-t border-[#e0e4ea]">
+                  <button
+                    type="button"
+                    onClick={() => setAdvancedBridgeOpen((v) => !v)}
+                    className="w-full flex items-center justify-between text-xs text-[#656c78] hover:text-[#2e2145] py-1 cursor-pointer"
+                  >
+                    <span>Advanced (optional): Sync &amp; auto-reply even when laptop is closed</span>
+                    <ChevronDown className={`w-4 h-4 transition-transform ${advancedBridgeOpen ? 'rotate-180' : ''}`} />
+                  </button>
+
+                  {advancedBridgeOpen && (
+                    <div className="mt-2 p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-[#2e2145]">Apps Script Web App URL</p>
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenBridgeScript()}
+                          className="px-3 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] text-[11px] font-label inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Code2 className="w-3.5 h-3.5" />
+                          <span>Open Code.gs</span>
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="url"
+                          value={settingsForm.appsScriptUrl ?? ''}
+                          onChange={(e) => setSettingsForm((f) => ({ ...f, appsScriptUrl: e.target.value }))}
+                          placeholder="https://script.google.com/macros/s/.../exec"
+                          className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await handlePatchEventField({ appsScriptUrl: settingsForm.appsScriptUrl ?? '' });
+                            setSheetsStatusMsg('Saved Apps Script Web App URL.');
+                          }}
+                          className="px-3.5 py-1.5 rounded-full border border-[#4e0e96] bg-white text-[#4e0e96] text-[11px] font-label cursor-pointer"
+                        >
+                          Save URL
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </section>
           )}
@@ -2831,6 +3438,38 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               <p className="text-sm px-4 py-3 rounded-xl bg-[#edf9ee] text-[#297a31]">{settingsMsg}</p>
             )}
 
+            {events.length > 1 && (
+              <div className="p-3.5 rounded-xl bg-[#f4efff] border border-[#cdb4f4] flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-[#2e2145]">
+                  <p className="font-semibold">Reuse templates &amp; QR pass design from a past event</p>
+                  <p className="text-[#4a3a68]">Copies all 7 Tubelight templates, body settings, artwork, and scanner PIN without affecting your guest list.</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={copySetupSourceId}
+                    onChange={(e) => setCopySetupSourceId(Number(e.target.value))}
+                    className="px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs text-[#2e2145]"
+                  >
+                    {events
+                      .filter((ev) => ev.id !== currentEvent.id)
+                      .map((ev) => (
+                        <option key={ev.id} value={ev.id}>
+                          {ev.name} ({ev.eventDate})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={copySetupBusy || !copySetupSourceId}
+                    onClick={() => void handleCopySetupFromEvent(copySetupSourceId, true)}
+                    className="px-4 py-1.5 rounded-full bg-[#4e0e96] text-white text-xs font-label cursor-pointer disabled:opacity-45"
+                  >
+                    {copySetupBusy ? 'Copying...' : 'Copy into this event'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
                 <label className="block text-xs font-medium text-[#4a3a68] mb-1">Event name</label>
@@ -2911,91 +3550,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 <button
                   type="button"
                   disabled={tlTemplatesLoading}
-                  onClick={async () => {
-                    setTlTemplatesLoading(true);
-                    setTlTemplatesError('');
-                    setTlTemplatesNotice('');
-                    try {
-                      const res = await apiFetch('/api/organiser/settings/tubelight/templates');
-                      const data = await res.json();
-                      if (!res.ok || !data.ok) {
-                        throw new Error(data.error || 'Could not load templates from Tubelight.');
-                      }
-                      const loaded = (data.templates ?? []) as Array<{
-                        name: string;
-                        language: string;
-                        status: string;
-                        category: string;
-                        bodyParamCount: number | null;
-                        headerFormat?: string;
-                      }>;
-                      setTlTemplates(loaded);
-
-                      const detectMode = (tplName: string | undefined, lang: string | undefined): TemplateBodyVars | null => {
-                        const target = (tplName ?? '').trim().toLowerCase();
-                        if (!target) return null;
-                        const targetLang = (lang ?? 'en').trim().toLowerCase();
-                        const match =
-                          loaded.find((t) => t.name.toLowerCase() === target && t.language.toLowerCase() === targetLang) ??
-                          loaded.find((t) => t.name.toLowerCase() === target);
-                        if (!match || match.bodyParamCount === null) return null;
-                        return match.bodyParamCount === 0 ? 'none' : 'guest_name';
-                      };
-
-                      let autoDetectedCount = 0;
-                      setSettingsForm((f) => {
-                        const next = { ...f };
-                        const invMode = detectMode(f.templateInvite, f.templateLanguage);
-                        const passMode = detectMode(f.templatePass, f.templateLanguage);
-                        const remMode = detectMode(f.templateReminder, f.templateLanguage);
-                        const rem2Mode = detectMode(f.templateReminder2, f.templateLanguage);
-                        const rem3Mode = detectMode(f.templateReminder3, f.templateLanguage);
-                        const checkinMode = detectMode(f.templateCheckin, f.templateLanguage);
-                        const tyMode = detectMode(f.templateThankyou, f.templateLanguage);
-                        if (invMode !== null) {
-                          next.templateInviteBodyVars = invMode;
-                          autoDetectedCount++;
-                        }
-                        if (passMode !== null) {
-                          next.templatePassBodyVars = passMode;
-                          autoDetectedCount++;
-                        }
-                        if (remMode !== null) {
-                          next.templateReminderBodyVars = remMode;
-                          autoDetectedCount++;
-                        }
-                        if (rem2Mode !== null) {
-                          next.templateReminder2BodyVars = rem2Mode;
-                          autoDetectedCount++;
-                        }
-                        if (rem3Mode !== null) {
-                          next.templateReminder3BodyVars = rem3Mode;
-                          autoDetectedCount++;
-                        }
-                        if (checkinMode !== null) {
-                          next.templateCheckinBodyVars = checkinMode;
-                          autoDetectedCount++;
-                        }
-                        if (tyMode !== null) {
-                          next.templateThankyouBodyVars = tyMode;
-                          autoDetectedCount++;
-                        }
-                        return next;
-                      });
-
-                      if (autoDetectedCount > 0) {
-                        setTlTemplatesNotice(
-                          `Loaded ${loaded.length} template(s) and auto-set Body variables for ${autoDetectedCount} matching template(s). Click "Save event settings" to save.`,
-                        );
-                      } else {
-                        setTlTemplatesNotice(`Loaded ${loaded.length} template(s) from Tubelight.`);
-                      }
-                    } catch (err) {
-                      setTlTemplatesError(err instanceof Error ? err.message : 'Unable to fetch templates.');
-                    } finally {
-                      setTlTemplatesLoading(false);
-                    }
-                  }}
+                  onClick={() => void handleLoadTubelightTemplates()}
                   className="px-4 py-2 rounded-full border border-[#4e0e96] text-[#4e0e96] hover:bg-[#f4efff] text-xs font-label cursor-pointer"
                 >
                   {tlTemplatesLoading ? 'Loading templates...' : 'Load templates from Tubelight'}
@@ -3564,6 +4119,26 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               </div>
             </div>
 
+            <div className="sso-panel p-6 sm:p-8 flex flex-col justify-between gap-4 border border-[#ce0035]/25">
+              <div className="space-y-2">
+                <p className="font-label text-xs text-[#ce0035]">Danger zone</p>
+                <h2 className="text-2xl text-[#2e2145]">Delete this event</h2>
+                <p className="text-sm text-[#4a3a68]">
+                  Permanently remove <span className="font-semibold text-[#2e2145]">{currentEvent.name}</span>, all of its
+                  guests, QR passes, delivery logs, staff scanner PIN sessions, and cloud backup. This cannot be undone.
+                </p>
+              </div>
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => openDeleteEventModal(currentEvent)}
+                  className="sso-crimson-gradient text-white px-5 py-2.5 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Delete event permanently</span>
+                </button>
+              </div>
+            </div>
           </div>
         </main>
       )}
@@ -3813,6 +4388,64 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         </div>
       )}
 
+      {/* DELETE EVENT TYPED CONFIRMATION MODAL */}
+      {deletingEvent && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-full bg-[#fdeef1] text-[#ce0035] shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-2xl text-[#2e2145]">Delete event</h2>
+                <p className="text-xs text-[#656c78]">
+                  {deletingEvent.name} · {deletingEvent.eventDate}
+                </p>
+              </div>
+            </div>
+            <p className="text-sm text-[#4a3a68]">
+              This permanently removes <span className="font-semibold text-[#2e2145]">{deletingEvent.name}</span>
+              {deletingEvent.id === currentEvent.id ? ` and all ${counts.total.toLocaleString()} guest record(s)` : ''},
+              its QR passes, delivery reports, staff scanner access, and cloud backup.
+            </p>
+            {deletingEvent.id === currentEvent.id && batches.some((b) => b.status === 'running') && (
+              <p className="text-xs text-[#d24a00] bg-[#fff2ea] p-3 rounded-xl">
+                A WhatsApp send batch is currently running for this event and will be stopped immediately.
+              </p>
+            )}
+            <p className="text-xs text-[#4a3a68]">
+              Type <span className="font-mono-num font-semibold text-[#ce0035]">DELETE</span> below to confirm:
+            </p>
+            <input
+              type="text"
+              value={deleteEventTypedConfirm}
+              onChange={(e) => setDeleteEventTypedConfirm(e.target.value)}
+              placeholder="Type DELETE"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+            />
+            {deleteEventError && <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2 rounded-xl">{deleteEventError}</p>}
+            <div className="flex justify-end gap-3">
+              <button
+                type="button"
+                disabled={deletingEventBusy}
+                onClick={() => setDeletingEvent(null)}
+                className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingEventBusy || deleteEventTypedConfirm.trim().toUpperCase() !== 'DELETE'}
+                onClick={() => void handleConfirmDeleteEvent()}
+                className="sso-crimson-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-45"
+              >
+                {deletingEventBusy ? 'Deleting...' : 'Delete event'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* NEEDS ATTENTION MODAL */}
       {needsAttentionOpen && totalNeedsAttention > 0 && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
@@ -4022,15 +4655,17 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                           </code>
                         </div>
                       </li>
-                      <li>Open <strong>Extensions → Apps Script</strong>, paste the code below, and save.</li>
-                      <li>Run <strong>Project Settings → Script Properties</strong> and fill <code>SYNC_URL</code>, <code>BRIDGE_TOKEN</code>, <code>TUBELIGHT_USER</code>, <code>TUBELIGHT_PASS</code>, and <code>APP_BASE_URL</code>.</li>
-                      <li>Deploy → <strong>New deployment → Web app</strong> (Execute as <em>Me</em>, Access <em>Anyone</em>), paste that Web App URL into the dashboard box, and add a 1-minute time trigger on <code>syncWithTool</code>.</li>
+                      <li>Open <strong>Extensions → Apps Script</strong>, paste the code below into <code className="font-mono-num">Code.gs</code>, and click Save.</li>
+                      <li>
+                        Open <strong>Project Settings → Script Properties</strong> and add: <code className="font-mono-num">BRIDGE_TOKEN</code> (shown below), <code className="font-mono-num">WEBHOOK_SECRET</code> (any secret string for Tubelight webhook), <code className="font-mono-num">TUBELIGHT_USERNAME</code>, and <code className="font-mono-num">TUBELIGHT_PASSWORD</code>. (<code className="font-mono-num">SYNC_URL</code> and <code className="font-mono-num">APP_URL</code> are already embedded inside <code className="font-mono-num">Code.gs</code>.)
+                      </li>
+                      <li>Deploy → <strong>New deployment → Web app</strong> (Execute as <em>Me</em>, Access <em>Anyone</em>), paste that Web App URL into the dashboard box, and add a 1-minute time-driven trigger on <code className="font-mono-num">syncWithTool</code>.</li>
                     </ol>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                     <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-1">
-                      <p className="text-[#656c78]">SYNC_URL</p>
+                      <p className="text-[#656c78]">SYNC_URL (already in Code.gs)</p>
                       <div className="flex items-center justify-between gap-2">
                         <code className="font-mono-num break-all text-[#2e2145]">{bridgeData.syncUrl}</code>
                         <button
@@ -4044,7 +4679,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     </div>
                     <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-1">
                       <div className="flex items-center justify-between">
-                        <p className="text-[#656c78]">BRIDGE_TOKEN (secret)</p>
+                        <p className="text-[#656c78]">BRIDGE_TOKEN (Script Property)</p>
                         <button
                           type="button"
                           onClick={() => void handleRotateBridgeToken()}
@@ -4067,16 +4702,36 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                   </div>
 
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <p className="text-xs font-label text-[#4e0e96]">Code.gs</p>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopy(bridgeData.code, 'bridge_code')}
-                        className="sso-primary-gradient text-white px-4 py-2 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        {copiedKey === 'bridge_code' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{copiedKey === 'bridge_code' ? 'Copied Code.gs' : 'Copy Code.gs'}</span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const blob = new Blob([bridgeData.code], { type: 'text/javascript;charset=utf-8' });
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `${currentEvent?.slug || 'sso-events'}-Code.gs`;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            URL.revokeObjectURL(url);
+                          }}
+                          className="px-3.5 py-2 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f6f7f9] text-[#2e2145] text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Save Code.gs</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(bridgeData.code, 'bridge_code')}
+                          className="sso-primary-gradient text-white px-4 py-2 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {copiedKey === 'bridge_code' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{copiedKey === 'bridge_code' ? 'Copied Code.gs' : 'Copy Code.gs'}</span>
+                        </button>
+                      </div>
                     </div>
                     <pre className="p-4 rounded-xl bg-[#150e24] text-[#e7dcfb] text-[11px] font-mono-num overflow-x-auto max-h-72">
                       {bridgeData.code}
@@ -4089,21 +4744,126 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         </div>
       )}
 
-      {/* NEW EVENT MODAL */}
+      {/* REUSABLE NEW EVENT MODAL */}
       {newEventOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <form onSubmit={handleConfirmCreateNewEvent} className="sso-panel max-w-md w-full p-6 space-y-4">
-            <h2 className="text-2xl text-[#2e2145]">Create new event</h2>
+          <form onSubmit={handleConfirmCreateNewEvent} className="sso-panel max-w-xl w-full p-6 space-y-4 max-h-[92vh] overflow-y-auto">
             <div>
-              <label className="block text-xs font-medium text-[#4a3a68] mb-1">Event name</label>
+              <p className="font-label text-xs text-[#4e0e96]">Ready in 1 click</p>
+              <h2 className="text-2xl text-[#2e2145]">Create new event</h2>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Event name</label>
+                <input
+                  type="text"
+                  required
+                  value={newEventName}
+                  onChange={(e) => setNewEventName(e.target.value)}
+                  placeholder="e.g. SSO Borivali Launch"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Event date</label>
+                <input
+                  type="date"
+                  required
+                  value={newEventDate}
+                  onChange={(e) => setNewEventDate(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#4a3a68] mb-1">Start (IST)</label>
+                  <input
+                    type="time"
+                    required
+                    value={newEventStart}
+                    onChange={(e) => setNewEventStart(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#4a3a68] mb-1">End (IST)</label>
+                  <input
+                    type="time"
+                    required
+                    value={newEventEnd}
+                    onChange={(e) => setNewEventEnd(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Venue name</label>
+                <input
+                  type="text"
+                  required
+                  value={newEventVenue}
+                  onChange={(e) => setNewEventVenue(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#4a3a68] mb-1">Venue address</label>
+                <input
+                  type="text"
+                  value={newEventAddress}
+                  onChange={(e) => setNewEventAddress(e.target.value)}
+                  placeholder="Optional"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                />
+              </div>
+            </div>
+
+            {events.length > 0 && (
+              <div className="p-3.5 rounded-xl bg-[#f4efff] border border-[#cdb4f4] space-y-2">
+                <label className="block text-xs font-semibold text-[#2e2145]">
+                  Reuse WhatsApp templates &amp; setup from an existing event
+                </label>
+                <select
+                  value={newEventCopyFromId}
+                  onChange={(e) => setNewEventCopyFromId(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-sm text-[#2e2145]"
+                >
+                  <option value={0}>Start fresh with default templates</option>
+                  {events.map((ev) => (
+                    <option key={ev.id} value={ev.id}>
+                      Copy from: {ev.name} ({ev.eventDate})
+                    </option>
+                  ))}
+                </select>
+                {newEventCopyFromId > 0 && (
+                  <label className="inline-flex items-center gap-2 text-xs text-[#4a3a68] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newEventCopyArtwork}
+                      onChange={(e) => setNewEventCopyArtwork(e.target.checked)}
+                    />
+                    <span>Also reuse pass artwork &amp; QR placement (starts with 0 guests)</span>
+                  </label>
+                )}
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-[#4a3a68] mb-1">
+                Google Sheet link for this event (optional — you can also add it later)
+              </label>
               <input
                 type="text"
-                required
-                value={newEventName}
-                onChange={(e) => setNewEventName(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-sm"
+                value={newEventSheetInput}
+                onChange={(e) => setNewEventSheetInput(e.target.value)}
+                placeholder="Paste Google Sheet URL..."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
               />
             </div>
+
+            {newEventError && <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2 rounded-xl">{newEventError}</p>}
+
             <div className="flex justify-end gap-3 pt-2">
               <button
                 type="button"
@@ -4121,6 +4881,361 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* ZERO-CODE CONNECT GOOGLE SHEET MODAL */}
+      {connectSheetModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const res = await handleConnectAndSyncSheets(true, {
+                sheetId: sheetUrlInput,
+                sheetTab: sheetTabInput,
+              });
+              if (res.ok) {
+                setConnectSheetModalOpen(false);
+              }
+            }}
+            className="sso-panel max-w-lg w-full p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="font-label text-xs text-[#297a31]">No coding required</p>
+                <h2 className="text-2xl text-[#2e2145]">Connect Google Sheet</h2>
+              </div>
+              <FileSpreadsheet className="w-6 h-6 text-[#297a31] shrink-0" />
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-[#edf9ee] border border-[#297a31]/25 text-xs text-[#2e2145] space-y-1.5">
+              <p className="font-semibold">How it works (3 quick steps):</p>
+              <ol className="list-decimal list-inside space-y-1 text-[#4a3a68]">
+                <li>Open your Google Sheet (or create a blank Google Sheet) and copy its web link.</li>
+                <li>Paste that link below. We automatically create the <code className="font-mono-num text-[#2e2145] font-semibold">qr_invite</code> tab &amp; columns.</li>
+                <li>New doctors added in the Sheet appear here, and every WhatsApp RSVP, QR pass, Reminder &amp; Check-in updates the Sheet automatically.</li>
+              </ol>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#4a3a68] mb-1">Paste Google Sheet link or ID</label>
+              <input
+                type="text"
+                required
+                value={sheetUrlInput}
+                onChange={(e) => setSheetUrlInput(e.target.value)}
+                placeholder="https://docs.google.com/spreadsheets/d/1abc.../edit"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#4a3a68] mb-1">Sheet tab name (keep default unless needed)</label>
+              <input
+                type="text"
+                value={sheetTabInput}
+                onChange={(e) => setSheetTabInput(e.target.value)}
+                placeholder="qr_invite"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+              />
+            </div>
+
+            {sheetModalError && (
+              <div className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2.5 rounded-xl space-y-2">
+                <p>{sheetModalError}</p>
+                {sheetModalError.toLowerCase().includes('popup') && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={typeof window !== 'undefined' ? window.location.href : '/'}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] font-label text-[11px]"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Open in New Tab</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleConnectAndSyncSheets(true, {
+                          sheetId: sheetUrlInput,
+                          sheetTab: sheetTabInput,
+                        }).then((r) => {
+                          if (r.ok) setConnectSheetModalOpen(false);
+                        });
+                      }}
+                      className="px-3 py-1.5 rounded-full bg-white border border-[#e0e4ea] text-[#2e2145] font-label text-[11px] cursor-pointer"
+                    >
+                      Try Sign-In Again
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setConnectSheetModalOpen(false)}
+                className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={sheetsBusy}
+                className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer disabled:opacity-50"
+              >
+                {sheetsBusy ? 'Connecting & syncing...' : 'Connect & Sync Now'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* NO-CODE TUBELIGHT MESSAGE TEMPLATES MODAL */}
+      {templatesModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="sso-panel max-w-4xl w-full max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="p-5 border-b border-[#e0e4ea] flex items-center justify-between gap-3">
+              <div>
+                <p className="font-label text-xs text-[#4e0e96]">Point-and-click WhatsApp setup</p>
+                <h2 className="text-2xl text-[#2e2145]">Tubelight Message Templates</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTemplatesModalOpen(false)}
+                className="px-3.5 py-1.5 rounded-full border border-[#e0e4ea] text-xs font-label text-[#656c78] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveQuickTemplates} className="p-5 overflow-y-auto space-y-4">
+              {/* Step A: Connect Tubelight if needed, or load approved templates */}
+              {!organiser.tubelightConfigured ? (
+                <div className="p-4 rounded-xl bg-[#fff2ea] border border-[#d24a00]/30 space-y-2.5">
+                  <p className="text-xs font-semibold text-[#9c3600]">
+                    First, enter your Tubelight sign-in once so we can load your approved WhatsApp templates:
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={tlUser}
+                      onChange={(e) => setTlUser(e.target.value)}
+                      placeholder="Tubelight username"
+                      className="px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs"
+                    />
+                    <input
+                      type="password"
+                      value={tlPass}
+                      onChange={(e) => setTlPass(e.target.value)}
+                      placeholder="Tubelight password"
+                      className="px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await apiFetch('/api/organiser/settings/tubelight', {
+                          method: 'POST',
+                          body: JSON.stringify({ username: tlUser, password: tlPass }),
+                        });
+                        if (res.ok) {
+                          setTlPass('');
+                          await onReloadOrganiser();
+                          await handleLoadTubelightTemplates();
+                        }
+                      }}
+                      className="sso-primary-gradient text-white px-4 py-2 rounded-full text-xs font-label cursor-pointer"
+                    >
+                      Save &amp; Load Templates
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3.5 rounded-xl bg-[#f4efff] border border-[#cdb4f4] flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-[#2e2145]">
+                    <p className="font-semibold">Pick directly from your Tubelight account</p>
+                    <p className="text-[#4a3a68]">Click Load, then tap a button next to any template to assign it—no typing needed.</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={tlTemplatesLoading}
+                      onClick={() => void handleLoadTubelightTemplates()}
+                      className="sso-primary-gradient text-white px-4 py-2 rounded-full text-xs font-label cursor-pointer"
+                    >
+                      {tlTemplatesLoading ? 'Loading...' : 'Load My Tubelight Templates'}
+                    </button>
+                    {events.length > 1 && (
+                      <button
+                        type="button"
+                        disabled={copySetupBusy || !copySetupSourceId}
+                        onClick={() => void handleCopySetupFromEvent(copySetupSourceId, false)}
+                        className="px-3.5 py-2 rounded-full bg-white border border-[#4e0e96] text-[#4e0e96] text-xs font-label cursor-pointer disabled:opacity-45"
+                      >
+                        Copy from previous event
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {tlTemplatesError && <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-3 py-2 rounded-xl">{tlTemplatesError}</p>}
+              {tlTemplatesNotice && <p className="text-xs text-[#297a31] bg-[#edf9ee] px-3 py-2 rounded-xl">{tlTemplatesNotice}</p>}
+              {templatesModalMsg && <p className="text-xs text-[#297a31] bg-[#edf9ee] px-3 py-2 rounded-xl">{templatesModalMsg}</p>}
+
+              {/* Loaded Tubelight Template Picker */}
+              {tlTemplates.length > 0 && (
+                <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] max-h-52 overflow-y-auto divide-y divide-[#e0e4ea]">
+                  {tlTemplates.map((tpl) => {
+                    const detectedVars: TemplateBodyVars | undefined =
+                      tpl.bodyParamCount === null ? undefined : tpl.bodyParamCount === 0 ? 'none' : 'guest_name';
+                    return (
+                      <div key={`modal-${tpl.name}:${tpl.language}`} className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="font-mono-num font-semibold text-[#2e2145]">{tpl.name}</span>
+                          <span className="text-[#656c78]">({tpl.language})</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[11px] ${
+                              tpl.bodyParamCount === 0
+                                ? 'bg-[#edf9ee] text-[#297a31]'
+                                : tpl.bodyParamCount != null
+                                  ? 'bg-[#f4efff] text-[#4e0e96]'
+                                  : 'bg-white text-[#656c78] border border-[#e0e4ea]'
+                            }`}
+                          >
+                            {tpl.bodyParamCount === 0
+                              ? 'No name fill-in'
+                              : tpl.bodyParamCount != null
+                                ? `Uses Guest Name ({{1}})`
+                                : 'Check variables'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {(
+                            [
+                              ['Invite', 'templateInvite', 'templateInviteBodyVars'],
+                              ['QR Pass', 'templatePass', 'templatePassBodyVars'],
+                              ['R1', 'templateReminder', 'templateReminderBodyVars'],
+                              ['R2', 'templateReminder2', 'templateReminder2BodyVars'],
+                              ['R3', 'templateReminder3', 'templateReminder3BodyVars'],
+                              ['Check-in', 'templateCheckin', 'templateCheckinBodyVars'],
+                              ['Thank-you', 'templateThankyou', 'templateThankyouBodyVars'],
+                            ] as const
+                          ).map(([label, nameKey, varsKey]) => (
+                            <button
+                              key={label}
+                              type="button"
+                              onClick={() =>
+                                setSettingsForm((f) => ({
+                                  ...f,
+                                  [nameKey]: tpl.name,
+                                  templateLanguage: tpl.language,
+                                  ...(detectedVars ? { [varsKey]: detectedVars } : {}),
+                                }))
+                              }
+                              className="px-2.5 py-1 rounded-full bg-white border border-[#e0e4ea] hover:bg-[#4e0e96] hover:text-white text-[#4e0e96] text-[11px] cursor-pointer"
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Friendly 7-Stage Template Assignment Grid */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {(
+                  [
+                    ['1. Event Invite (initial invitation)', 'templateInvite', 'templateInviteBodyVars', 'none', 'e.g. sso_andheri_invite_ver4'],
+                    ['2. QR Entry Pass (auto-sent on Yes)', 'templatePass', 'templatePassBodyVars', 'guest_name', 'e.g. sso_andheri_pass_attendance_confirm_v3'],
+                    ['3. Reminder 1 (first nudge)', 'templateReminder', 'templateReminderBodyVars', 'guest_name', 'e.g. sso_reminder_1'],
+                    ['4. Reminder 2 (optional)', 'templateReminder2', 'templateReminder2BodyVars', 'guest_name', 'Defaults to Reminder 1 if blank'],
+                    ['5. Reminder 3 (final call, optional)', 'templateReminder3', 'templateReminder3BodyVars', 'guest_name', 'Defaults to Reminder 1 if blank'],
+                    ['6. Check-in Welcome (at venue gate)', 'templateCheckin', 'templateCheckinBodyVars', 'guest_name', 'e.g. sso_welcome_msg'],
+                    ['7. Post-event Thank-you', 'templateThankyou', 'templateThankyouBodyVars', 'guest_name', 'e.g. sso_thankyou_msg'],
+                  ] as const
+                ).map(([label, nameField, varsField, defaultVars, placeholder]) => (
+                  <div key={nameField} className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2">
+                    <label className="block text-xs font-semibold text-[#2e2145]">{label}</label>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        value={(settingsForm[nameField] as string | undefined) ?? ''}
+                        onChange={(e) => setSettingsForm((f) => ({ ...f, [nameField]: e.target.value }))}
+                        placeholder={placeholder}
+                        className="sm:col-span-2 px-3 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
+                      />
+                      <select
+                        value={(settingsForm[varsField] as TemplateBodyVars | undefined) ?? defaultVars}
+                        onChange={(e) =>
+                          setSettingsForm((f) => ({ ...f, [varsField]: e.target.value as TemplateBodyVars }))
+                        }
+                        className="px-2.5 py-2 rounded-xl border border-[#e0e4ea] bg-white text-xs"
+                      >
+                        <option value="none">No name variable</option>
+                        <option value="guest_name">{'Guest name ({{1}})'}</option>
+                      </select>
+                    </div>
+                  </div>
+                ))}
+
+                <div className="p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2 flex flex-col justify-between">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#2e2145] mb-1">Language &amp; Automations</label>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-[#4a3a68]">Language code:</span>
+                      <input
+                        type="text"
+                        value={settingsForm.templateLanguage ?? 'en'}
+                        onChange={(e) => setSettingsForm((f) => ({ ...f, templateLanguage: e.target.value }))}
+                        className="w-24 px-3 py-1.5 rounded-xl border border-[#e0e4ea] bg-white text-xs font-mono-num"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-4 text-xs text-[#2e2145]">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(settingsForm.qrOnYes)}
+                        onChange={(e) => setSettingsForm((f) => ({ ...f, qrOnYes: e.target.checked }))}
+                      />
+                      <span>Auto-send QR Pass on Yes</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(settingsForm.sendOnCheckin)}
+                        onChange={(e) => setSettingsForm((f) => ({ ...f, sendOnCheckin: e.target.checked }))}
+                      />
+                      <span>Auto-send Welcome on scan</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-3 pt-2 border-t border-[#e0e4ea]">
+                <button
+                  type="button"
+                  onClick={() => setTemplatesModalOpen(false)}
+                  className="px-4 py-2.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingTemplates}
+                  className="sso-primary-gradient text-white px-6 py-2.5 rounded-full text-xs font-label cursor-pointer"
+                >
+                  {savingTemplates ? 'Saving...' : 'Save Templates'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 

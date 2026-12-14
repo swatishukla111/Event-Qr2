@@ -18,7 +18,7 @@ import {
   syncOrganiserProfile,
 } from './firebase.ts';
 
-const CHUNK_SIZE = 200;
+const CHUNK_SIZE = 250;
 const MAX_CHUNKS = 100;
 
 interface SnapshotEventEntry {
@@ -323,5 +323,61 @@ export async function backupSnapshotToFirestore(user: User): Promise<void> {
     }
   } finally {
     backupInFlight = false;
+  }
+}
+
+/**
+ * Deletes an event backup document and all of its chunk subcollection documents from Firestore
+ * so a deleted event is never resurrected on reload.
+ */
+export async function deleteEventBackupFromFirestore(user: User, rawSlug: string): Promise<void> {
+  if (!user.uid || !user.emailVerified || !rawSlug.trim()) return;
+  const slug = sanitizeDocId(rawSlug).slice(0, 80);
+
+  // Wait briefly if a background snapshot write is currently finishing to prevent race re-creation
+  const deadline = Date.now() + 3000;
+  while (backupInFlight && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  lastEventPayloadHash.delete(slug);
+  lastChunkCountBySlug.delete(slug);
+  for (const key of Array.from(lastChunkHash.keys())) {
+    if (key.startsWith(`${slug}:`)) {
+      lastChunkHash.delete(key);
+    }
+  }
+
+  const chunksPath = `users/${user.uid}/events/${slug}/chunks`;
+  while (true) {
+    let snap;
+    try {
+      const cq = query(
+        collection(db, 'users', user.uid, 'events', slug, 'chunks'),
+        where('ownerId', '==', user.uid),
+        limit(100),
+      );
+      snap = await getDocs(cq);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, chunksPath);
+    }
+    if (!snap || snap.empty) break;
+
+    for (const chunkDoc of snap.docs) {
+      const chunkDocPath = `${chunksPath}/${chunkDoc.id}`;
+      try {
+        await deleteDoc(doc(db, 'users', user.uid, 'events', slug, 'chunks', chunkDoc.id));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, chunkDocPath);
+      }
+    }
+    if (snap.docs.length < 100) break;
+  }
+
+  const eventPath = `users/${user.uid}/events/${slug}`;
+  try {
+    await deleteDoc(doc(db, 'users', user.uid, 'events', slug));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, eventPath);
   }
 }

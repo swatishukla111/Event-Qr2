@@ -15,6 +15,7 @@ import {
   matchReplyIntent,
 } from './domain.ts';
 import { renderOrLoadPassPng } from './passRenderer.ts';
+import { scheduleImmediateSheetSync } from './sheets.ts';
 import { formatIst, getIstDayUtcBounds, nowUtcIso } from './time.ts';
 import { fetchTubelightDeliveryStatus, sendWhatsAppTemplate } from './tubelight.ts';
 
@@ -400,6 +401,7 @@ export async function sendPassToGuest(
         );
       }
 
+      scheduleImmediateSheetSync(db, event.id);
       return { ok: true, practice: result.practice };
     }
 
@@ -444,6 +446,7 @@ export async function sendPassToGuest(
       ).run(result.friendlyError ?? 'QR pass send failed', result.rawSnippet.slice(0, 300), now, guest.id);
     }
 
+    scheduleImmediateSheetSync(db, event.id);
     return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unexpected pass send error';
@@ -508,6 +511,7 @@ export async function applyGuestRsvpDecision(
   );
 
   if (intent === 'no') {
+    scheduleImmediateSheetSync(db, event.id);
     return {
       rsvp: 'no',
       passClaimed: false,
@@ -517,6 +521,7 @@ export async function applyGuestRsvpDecision(
   }
 
   if (!options.ignoreQrOnYesSetting && event.qr_on_yes !== 1) {
+    scheduleImmediateSheetSync(db, event.id);
     return {
       rsvp: 'yes',
       passClaimed: false,
@@ -619,6 +624,7 @@ export async function sendInviteToGuest(
     } catch {
       // Non-fatal: pass will still be rendered on demand if pre-warm fails
     }
+    scheduleImmediateSheetSync(db, event.id);
     return { ok: true };
   }
 
@@ -631,6 +637,7 @@ export async function sendInviteToGuest(
          updated_at = ?
      WHERE id = ?`,
   ).run(result.friendlyError ?? 'Invite send failed', result.rawSnippet.slice(0, 300), now, guest.id);
+  scheduleImmediateSheetSync(db, event.id);
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
 }
 
@@ -702,6 +709,7 @@ export async function sendReminderToGuest(
            updated_at = ?
        WHERE id = ?`,
     ).run(result.practice ? 'practice' : 'sent', now, wave, now, result.rawSnippet.slice(0, 300), now, guest.id);
+    scheduleImmediateSheetSync(db, event.id);
     return { ok: true };
   }
 
@@ -714,6 +722,7 @@ export async function sendReminderToGuest(
          updated_at = ?
      WHERE id = ?`,
   ).run(result.friendlyError ?? 'Reminder send failed', result.rawSnippet.slice(0, 300), now, guest.id);
+  scheduleImmediateSheetSync(db, event.id);
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
 }
 
@@ -765,6 +774,7 @@ export async function sendCheckinMessageToGuest(
            updated_at = ?
        WHERE id = ?`,
     ).run(result.practice ? 'practice' : 'sent', now, result.rawSnippet.slice(0, 300), now, guest.id);
+    scheduleImmediateSheetSync(db, event.id);
     return { ok: true };
   }
 
@@ -777,6 +787,7 @@ export async function sendCheckinMessageToGuest(
          updated_at = ?
      WHERE id = ?`,
   ).run(result.friendlyError ?? 'Check-in message failed', result.rawSnippet.slice(0, 300), now, guest.id);
+  scheduleImmediateSheetSync(db, event.id);
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
 }
 
@@ -828,6 +839,7 @@ export async function sendThankyouToGuest(
            updated_at = ?
        WHERE id = ?`,
     ).run(result.practice ? 'practice' : 'sent', now, result.rawSnippet.slice(0, 300), now, guest.id);
+    scheduleImmediateSheetSync(db, event.id);
     return { ok: true };
   }
 
@@ -840,6 +852,7 @@ export async function sendThankyouToGuest(
          updated_at = ?
      WHERE id = ?`,
   ).run(result.friendlyError ?? 'Thank-you message failed', result.rawSnippet.slice(0, 300), now, guest.id);
+  scheduleImmediateSheetSync(db, event.id);
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
 }
 
@@ -1160,6 +1173,9 @@ export async function processWebhookEvent(
     nowUtcIso(),
     webhookId,
   );
+  if (matchedEventId) {
+    scheduleImmediateSheetSync(db, matchedEventId);
+  }
   return { status: finalStatus, note: noteStr };
 }
 
@@ -1266,7 +1282,22 @@ export async function processNextRunningBatch(
     }
 
     const chunkIds = guestIds.slice(cursor, cursor + concurrency);
-    const results = await Promise.all(chunkIds.map((gid) => sendOneGuest(gid)));
+    let results: Array<{ ok: boolean; limitReached?: boolean }> = [];
+    try {
+      results = await Promise.all(chunkIds.map((gid) => sendOneGuest(gid)));
+    } catch (err) {
+      const stillExists = db.prepare('SELECT id FROM events WHERE id = ?').get(event.id);
+      if (!stillExists) {
+        return true;
+      }
+      throw err;
+    }
+
+    const stillExists = db.prepare('SELECT id FROM events WHERE id = ?').get(event.id);
+    if (!stillExists) {
+      return true;
+    }
+
     const chunkSent = results.filter((r) => r.ok).length;
     const chunkFailed = results.length - chunkSent;
     const hitProviderLimit = results.some((r) => Boolean(r.limitReached));
@@ -1313,6 +1344,7 @@ export async function processNextRunningBatch(
   if (finalRow && finalRow.status === 'running' && finalRow.processed_count >= finalRow.total_count) {
     db.prepare("UPDATE send_batches SET status = 'completed', updated_at = ? WHERE id = ?").run(nowUtcIso(), batch.id);
   }
+  scheduleImmediateSheetSync(db, batch.event_id);
   return true;
 }
 

@@ -239,6 +239,27 @@ const MAX_DISK_PASS_FILES = 1200;
 const memoryPassCache = new Map<string, Buffer>();
 let diskFileCountEstimate = -1;
 
+export function evictCachedPassesForEvent(eventId: number): void {
+  const prefix = `${eventId}_`;
+  for (const key of memoryPassCache.keys()) {
+    if (key.startsWith(prefix)) {
+      memoryPassCache.delete(key);
+    }
+  }
+  try {
+    if (!fs.existsSync(PASS_CACHE_DIR)) return;
+    const entries = fs.readdirSync(PASS_CACHE_DIR);
+    for (const f of entries) {
+      if (f.startsWith(prefix)) {
+        fs.unlinkSync(path.join(PASS_CACHE_DIR, f));
+        if (diskFileCountEstimate > 0) diskFileCountEstimate--;
+      }
+    }
+  } catch {
+    // Non-fatal /tmp cleanup failure
+  }
+}
+
 export async function renderOrLoadPassPng(params: RenderPassParams): Promise<Buffer> {
   const key = computePassCacheKey(params);
   const memHit = memoryPassCache.get(key);

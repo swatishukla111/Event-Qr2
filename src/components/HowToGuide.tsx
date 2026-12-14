@@ -1,25 +1,12 @@
-import React, { useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import React from 'react';
 
 interface HowToGuideProps {
-  currentEventSlug?: string;
   staffPin?: string;
 }
 
 export const HowToGuide: React.FC<HowToGuideProps> = ({
-  currentEventSlug = 'sso-andheri',
   staffPin = '344004',
 }) => {
-  const [copied, setCopied] = useState('');
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const dashboardUrl = `${origin}/`;
-  const scannerUrl = `${origin}/scan/${encodeURIComponent(currentEventSlug)}`;
-
-  const copyText = async (text: string, key: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopied(key);
-    setTimeout(() => setCopied(''), 2000);
-  };
 
   const steps = [
     {
@@ -67,47 +54,6 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
         <p className="text-[16px] text-[#4a3a68]">
           Specialised cancer care, shaped around you. Follow these seven calm steps from guest upload to reception check-in.
         </p>
-      </div>
-
-      {/* Quick links & Team QR Scanner info */}
-      <div className="sso-panel p-6 space-y-4">
-        <p className="font-label text-xs text-[#4e0e96]">Links to bookmark and share</p>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="p-4 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-2">
-            <p className="text-xs font-semibold text-[#2e2145]">Organiser dashboard (for you)</p>
-            <div className="flex items-center justify-between gap-2">
-              <code className="text-xs font-mono-num text-[#4a3a68] break-all">{dashboardUrl}</code>
-              <button
-                type="button"
-                onClick={() => void copyText(dashboardUrl, 'dash')}
-                className="shrink-0 px-3 py-1.5 rounded-full bg-white border border-[#e0e4ea] text-xs font-ui inline-flex items-center gap-1 cursor-pointer"
-              >
-                {copied === 'dash' ? <Check className="w-3.5 h-3.5 text-[#297a31]" /> : <Copy className="w-3.5 h-3.5 text-[#4e0e96]" />}
-                <span>{copied === 'dash' ? 'Copied' : 'Copy'}</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="p-4 rounded-xl bg-[#f4efff] border border-[#cdb4f4] space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-[#2e2145]">Team QR Door Scanner (share with staff)</p>
-              <span className="font-mono-num text-xs font-semibold text-[#4e0e96] bg-white px-2.5 py-0.5 rounded-md border border-[#cdb4f4]">
-                PIN: {staffPin}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <code className="text-xs font-mono-num text-[#2e2145] break-all">{scannerUrl}</code>
-              <button
-                type="button"
-                onClick={() => void copyText(scannerUrl, 'scan')}
-                className="shrink-0 px-3 py-1.5 rounded-full bg-white border border-[#cdb4f4] text-xs font-ui inline-flex items-center gap-1 cursor-pointer"
-              >
-                {copied === 'scan' ? <Check className="w-3.5 h-3.5 text-[#297a31]" /> : <Copy className="w-3.5 h-3.5 text-[#4e0e96]" />}
-                <span>{copied === 'scan' ? 'Copied' : 'Copy'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
       </div>
 
       <div className="space-y-4">

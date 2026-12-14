@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import express from 'express';
 import { describe, expect, it } from 'vitest';
+import { registerAppRoutes } from '../src/server/routes.ts';
 import {
   checkPinRateLimit,
   clearPinAttempts,
@@ -41,6 +43,11 @@ import {
   normalizeScannedPassId,
 } from '../src/server/domain.ts';
 import { renderPassPngBuffer } from '../src/server/passRenderer.ts';
+import {
+  extractSpreadsheetId,
+  pushUpdatesToAppsScript,
+  syncGoogleSheetForEvent,
+} from '../src/server/sheets.ts';
 import { formatIst } from '../src/server/time.ts';
 import {
   inspectTemplateMetadata,
@@ -1075,6 +1082,504 @@ describe('SSO Events Core Guarantees', () => {
       db.close();
     }
   });
+
+  it('extracts Spreadsheet ID from full URLs, pushes dirty QR updates to Apps Script, and mirrors QR sent diffs even when needs_sheet_sync is 0', async () => {
+    expect(extractSpreadsheetId('https://docs.google.com/spreadsheets/d/1AbCDefGhIjkLMN0123/edit#gid=0')).toBe(
+      '1AbCDefGhIjkLMN0123',
+    );
+    expect(extractSpreadsheetId('1AbCDefGhIjkLMN0123')).toBe('1AbCDefGhIjkLMN0123');
+
+    let capturedAppsScriptPayload: Record<string, unknown> | null = null;
+    const bridgeServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        capturedAppsScriptPayload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, updated: 1 }));
+      });
+    });
+
+    let capturedSheetBatch: Array<{ range: string; values: unknown[][] }> = [];
+    const originalFetch = globalThis.fetch;
+
+    await new Promise<void>((resolve) => bridgeServer.listen(0, '127.0.0.1', resolve));
+    const bridgeAddr = bridgeServer.address() as { port: number };
+    const db = createDatabase(':memory:');
+    try {
+      const eventId = seedTestEvent(db, 'live');
+      const now = new Date().toISOString();
+      db.prepare(
+        `UPDATE events
+         SET sheet_id = 'https://docs.google.com/spreadsheets/d/test_sheet_99/edit',
+             sheet_tab = 'qr_invite',
+             bridge_token = 'bridge_tok_test_1',
+             apps_script_url = ?
+         WHERE id = ?`,
+      ).run(`http://127.0.0.1:${bridgeAddr.port}`, eventId);
+
+      // Guest has needs_sheet_sync = 1 initially -> pushUpdatesToAppsScript sends QR sent status
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, rsvp, invite_status, pass_status, pass_at, needs_sheet_sync, created_at, updated_at)
+         VALUES (?, 'Dr. Kavita Mehta', '919820444555', '9820444555', 'SSO4455abc', 'yes', 'sent', 'sent', ?, 1, ?, ?)`,
+      ).run(eventId, now, now, now);
+
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow;
+      const code = generateAppsScriptCode(ev, 'https://events.example.org');
+      expect(code).toContain("body.action === 'sync_updates'");
+      expect(code).toContain('handleToolSyncPush_');
+
+      const pushed = await pushUpdatesToAppsScript(db, ev);
+      expect(pushed).toBe(1);
+      const sentPayload = capturedAppsScriptPayload as Record<string, unknown> | null;
+      expect(sentPayload?.action).toBe('sync_updates');
+      const pushedUpdates = sentPayload?.updates as Array<{ qrSent: string; passId: string }>;
+      expect(pushedUpdates?.[0]?.passId).toBe('SSO4455abc');
+      expect(pushedUpdates?.[0]?.qrSent).toBeTruthy();
+
+      // Now simulate Google Sheets REST API where Pass ID is already in sheet, needs_sheet_sync is 0,
+      // but 'QR sent' cell in sheet is STILL blank -> syncGoogleSheetForEvent MUST detect the cell diff and write it!
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('fields=sheets.properties.title')) {
+          return new Response(JSON.stringify({ sheets: [{ properties: { title: 'qr_invite' } }] }), { status: 200 });
+        }
+        if (url.includes('/values/') && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              values: [
+                [
+                  'Name',
+                  'Phone Number',
+                  'Invite status (RSVP)',
+                  'QR sent',
+                  'Pass ID',
+                  'Checked in',
+                  'Check-in time',
+                  'Checked in by',
+                  'Reminder Sent',
+                  'Remarks',
+                ],
+                ['Dr. Kavita Mehta', '919820444555', 'Yes', '', 'SSO4455abc', 'FALSE', '', '', '', ''],
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes(':batchUpdate')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+            data: Array<{ range: string; values: unknown[][] }>;
+          };
+          capturedSheetBatch = parsed.data;
+          return new Response(JSON.stringify({ totalUpdatedCells: parsed.data.length }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch;
+
+      const syncOut = await syncGoogleSheetForEvent(db, ev, 'fake-oauth-token', 'secret-1', 'test@sso.org');
+      expect(syncOut.mirrored).toBe(1);
+      const qrCellUpdate = capturedSheetBatch.find((c) => c.range === "'qr_invite'!D2");
+      expect(qrCellUpdate?.values?.[0]?.[0]).toBeTruthy();
+    } finally {
+      globalThis.fetch = originalFetch;
+      db.close();
+      await new Promise<void>((resolve) => bridgeServer.close(() => resolve()));
+    }
+  });
+
+  it('reuses Tubelight templates, body vars, artwork/layout, and scanner PIN 344004 across new & existing events without copying guests', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-pass-secret', webhookToken: 'test-webhook-token' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const sourceId = seedTestEvent(db, 'live');
+      const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      db.prepare(
+        `UPDATE events
+         SET template_invite = 'custom_launch_invite_v9',
+             template_invite_body_vars = 'none',
+             template_pass = 'custom_qr_pass_v5',
+             template_pass_body_vars = 'guest_name',
+             template_reminder = 'custom_rem_1',
+             template_reminder_2 = 'custom_rem_2',
+             template_reminder_3 = 'custom_rem_3',
+             template_checkin = 'custom_welcome_scan',
+             send_on_checkin = 1,
+             template_thankyou = 'custom_thankyou_msg',
+             template_language = 'en',
+             daily_cap = 950,
+             pass_artwork_blob = ?,
+             pass_artwork_mime = 'image/png'
+         WHERE id = ?`,
+      ).run(fakePng, sourceId);
+
+      // Seed a guest on source event to confirm guests are NEVER copied to new events
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, created_at, updated_at)
+         VALUES (?, 'Dr. Source Only', '919820777888', '9820777888', 'SSO7788abc', ?, ?)`,
+      ).run(sourceId, now, now);
+
+      // 1) Create new event copying setup from sourceId + full Google Sheet URL
+      const createRes = await fetch(`${apiBase}/api/organiser/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'SSO Borivali Launch',
+          eventDate: '2027-01-15',
+          venueName: 'SSO Borivali',
+          copyFromEventId: sourceId,
+          copyArtwork: true,
+          sheetId: 'https://docs.google.com/spreadsheets/d/1ReuseSheetXYZ123/edit#gid=0',
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const createdJson = (await createRes.json()) as {
+        event: {
+          id: number;
+          staffPin: string;
+          sheetId: string;
+          sheetTab: string;
+          sheetAutoSync: boolean;
+          hasUploadedArtwork: boolean;
+          templateInvite: string;
+          templateInviteBodyVars: string;
+          templatePass: string;
+          templateReminder: string;
+          templateReminder2: string;
+          templateReminder3: string;
+          templateCheckin: string;
+          sendOnCheckin: boolean;
+          templateThankyou: string;
+          dailyCap: number | null;
+        };
+      };
+      const created = createdJson.event;
+      expect(created.staffPin).toBe('344004');
+      expect(created.sheetId).toBe('1ReuseSheetXYZ123');
+      expect(created.sheetTab).toBe('qr_invite');
+      expect(created.sheetAutoSync).toBe(true);
+      expect(created.hasUploadedArtwork).toBe(true);
+      expect(created.templateInvite).toBe('custom_launch_invite_v9');
+      expect(created.templateInviteBodyVars).toBe('none');
+      expect(created.templatePass).toBe('custom_qr_pass_v5');
+      expect(created.templateReminder).toBe('custom_rem_1');
+      expect(created.templateReminder2).toBe('custom_rem_2');
+      expect(created.templateReminder3).toBe('custom_rem_3');
+      expect(created.templateCheckin).toBe('custom_welcome_scan');
+      expect(created.sendOnCheckin).toBe(true);
+      expect(created.templateThankyou).toBe('custom_thankyou_msg');
+      expect(created.dailyCap).toBe(950);
+
+      const newGuestsCount = (
+        db.prepare('SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ?').get(created.id) as { cnt: number }
+      ).cnt;
+      expect(newGuestsCount).toBe(0);
+
+      // 2) Create a blank event and later copy setup into it via /copy-setup
+      const blankRes = await fetch(`${apiBase}/api/organiser/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Blank Event' }),
+      });
+      const blankId = ((await blankRes.json()) as { event: { id: number } }).event.id;
+
+      const copyRes = await fetch(`${apiBase}/api/organiser/events/${blankId}/copy-setup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceEventId: sourceId, includeArtwork: true }),
+      });
+      expect(copyRes.status).toBe(200);
+      const copied = ((await copyRes.json()) as {
+        event: { templateInvite: string; templateThankyou: string; hasUploadedArtwork: boolean };
+      }).event;
+      expect(copied.templateInvite).toBe('custom_launch_invite_v9');
+      expect(copied.templateThankyou).toBe('custom_thankyou_msg');
+      expect(copied.hasUploadedArtwork).toBe(true);
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('deletes an event cleanly with full child cascade, non-cascading log cleanup, and safe mid-batch abort', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json({ limit: '15mb' }));
+    registerAppRoutes(app, db, { passIdSecret: 'test-pass-secret', webhookToken: 'test-webhook-token' });
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const eventId = seedTestEvent(db, 'live');
+      const evRow = db.prepare('SELECT slug FROM events WHERE id = ?').get(eventId) as { slug: string };
+      const now = new Date().toISOString();
+
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, created_at, updated_at)
+         VALUES (?, 'Dr. Cascade Test', '919820111222', '9820111222', 'SSO1122abc', ?, ?)`,
+      ).run(eventId, now, now);
+      const guestRow = db.prepare('SELECT id FROM guests WHERE event_id = ?').get(eventId) as { id: number };
+
+      db.prepare(
+        `INSERT INTO message_logs (event_id, guest_id, guest_name, phone, kind, template_name, status, created_at, updated_at)
+         VALUES (?, ?, 'Dr. Cascade Test', '919820111222', 'invite', 'tpl_inv', 'sent', ?, ?)`,
+      ).run(eventId, guestRow.id, now, now);
+      db.prepare(
+        `INSERT INTO send_batches (event_id, kind, status, guest_ids_json, total_count, started_by, created_at, updated_at)
+         VALUES (?, 'invite', 'running', ?, 1, 'organiser@test', ?, ?)`,
+      ).run(eventId, JSON.stringify([guestRow.id]), now, now);
+      db.prepare(
+        `INSERT INTO webhook_events (event_hash, event_id, raw_payload, created_at) VALUES (?, ?, '{"test":true}', ?)`,
+      ).run(`hash-${eventId}`, eventId, now);
+      db.prepare(
+        `INSERT INTO activity_logs (event_id, actor, action, details, created_at) VALUES (?, 'organiser@test', 'seeded', 'Seeded activity', ?)`,
+      ).run(eventId, now);
+      db.prepare(
+        `INSERT INTO staff_sessions (event_id, staff_name, token_hash, expires_at, created_at) VALUES (?, 'Gate 1', 'hash123', ?, ?)`,
+      ).run(eventId, new Date(Date.now() + 3600_000).toISOString(), now);
+
+      const badRes = await fetch(`${apiBase}/api/organiser/events/not-an-id`, { method: 'DELETE' });
+      expect(badRes.status).toBe(400);
+
+      const missingRes = await fetch(`${apiBase}/api/organiser/events/999999`, { method: 'DELETE' });
+      expect(missingRes.status).toBe(404);
+
+      await expect(
+        processNextRunningBatch(db, apiBase, async () => {
+          const delRes = await fetch(`${apiBase}/api/organiser/events/${eventId}`, { method: 'DELETE' });
+          expect(delRes.status).toBe(200);
+          const delJson = (await delRes.json()) as {
+            ok: boolean;
+            deletedId: number;
+            deletedSlug: string;
+            remainingCount: number;
+          };
+          expect(delJson.ok).toBe(true);
+          expect(delJson.deletedId).toBe(eventId);
+          expect(delJson.deletedSlug).toBe(evRow.slug);
+          expect(delJson.remainingCount).toBe(0);
+          return { ok: true };
+        }),
+      ).resolves.toBe(true);
+
+      expect((db.prepare('SELECT COUNT(*) AS c FROM events WHERE id = ?').get(eventId) as { c: number }).c).toBe(0);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM guests WHERE event_id = ?').get(eventId) as { c: number }).c).toBe(0);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM message_logs WHERE event_id = ?').get(eventId) as { c: number }).c).toBe(0);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM send_batches WHERE event_id = ?').get(eventId) as { c: number }).c).toBe(0);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM webhook_events WHERE event_id = ?').get(eventId) as { c: number }).c).toBe(0);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM staff_sessions WHERE event_id = ?').get(eventId) as { c: number }).c).toBe(0);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM activity_logs WHERE event_id = ?').get(eventId) as { c: number }).c).toBe(0);
+
+      const auditRow = db
+        .prepare("SELECT action, event_id FROM activity_logs WHERE action = 'event_deleted' ORDER BY id DESC LIMIT 1")
+        .get() as { action: string; event_id: number | null } | undefined;
+      expect(auditRow?.action).toBe('event_deleted');
+      expect(auditRow?.event_id).toBeNull();
+
+      const scanRes = await fetch(`${apiBase}/api/scan/${evRow.slug}/info`);
+      expect(scanRes.status).toBe(404);
+    } finally {
+      db.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it(
+    'UAT 22,000-guest scale: bulk import, paginated search, live analytics, 500-burst scanner check-in, batch queue, and bridge sync',
+    { timeout: 30000 },
+    async () => {
+      const db = createDatabase(':memory:');
+      const app = express();
+      app.use(express.json({ limit: '15mb' }));
+      registerAppRoutes(app, db, { passIdSecret: 'uat-pass-secret-22k', webhookToken: 'uat-webhook-22k' });
+
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address() as { port: number };
+      const apiBase = `http://127.0.0.1:${addr.port}`;
+
+      try {
+        const eventId = seedTestEvent(db, 'live');
+        const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow;
+
+        // 1. Bulk HTTP import of 22,000 unique guests
+        const TOTAL = 22000;
+        const rows = Array.from({ length: TOTAL }, (_, idx) => {
+          const num = 9000000000 + idx;
+          return {
+            name: `Dr. Delegate ${idx + 1}`,
+            phone: `+91 ${num}`,
+            remarks: idx % 10 === 0 ? 'VIP Speaker' : '',
+          };
+        });
+
+        const tImport0 = performance.now();
+        const importRes = await fetch(`${apiBase}/api/organiser/events/${eventId}/guests/commit-import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rows, invalidRows: [] }),
+        });
+        const importMs = Math.round(performance.now() - tImport0);
+        expect(importRes.status).toBe(200);
+        const importJson = (await importRes.json()) as { added: number; rejectedRecorded: number };
+        expect(importJson.added).toBe(TOTAL);
+        expect(importJson.rejectedRecorded).toBe(0);
+        expect(importMs).toBeLessThan(10000);
+
+        // 2. Paginated guest list + partial search + filter on 22,000 rows
+        const tSearch0 = performance.now();
+        const listRes = await fetch(`${apiBase}/api/organiser/events/${eventId}/guests?page=40&pageSize=50&filter=not_invited`);
+        const searchRes = await fetch(`${apiBase}/api/organiser/events/${eventId}/guests?search=Delegate%2021995&page=1&pageSize=50`);
+        const searchMs = Math.round(performance.now() - tSearch0);
+
+        expect(listRes.status).toBe(200);
+        const listJson = (await listRes.json()) as {
+          counts: { total: number; inviteUnreceived: number };
+          pagination: { page: number; totalPages: number; totalFiltered: number };
+          guests: Array<{ id: number; passId: string }>;
+        };
+        expect(listJson.counts.total).toBe(TOTAL);
+        expect(listJson.counts.inviteUnreceived).toBe(TOTAL);
+        expect(listJson.pagination.totalFiltered).toBe(TOTAL);
+        expect(listJson.pagination.totalPages).toBe(440);
+        expect(listJson.guests).toHaveLength(50);
+
+        expect(searchRes.status).toBe(200);
+        const searchJson = (await searchRes.json()) as {
+          guests: Array<{ name: string; passId: string }>;
+          pagination: { totalFiltered: number };
+        };
+        expect(searchJson.pagination.totalFiltered).toBeGreaterThanOrEqual(1);
+        expect(searchJson.guests.some((g) => g.name === 'Dr. Delegate 21995')).toBe(true);
+
+        // 3. Seed realistic mid-event RSVP & pass telemetry
+        db.transaction(() => {
+          db.prepare(
+            `UPDATE guests
+             SET invite_status = 'delivered',
+                 rsvp = CASE WHEN id % 5 = 0 THEN 'no' WHEN id % 2 = 0 THEN 'yes' ELSE '' END,
+                 pass_status = CASE WHEN id % 5 != 0 AND id % 2 = 0 THEN 'delivered' ELSE 'not_sent' END
+             WHERE event_id = ? AND id <= 15000`,
+          ).run(eventId);
+        })();
+
+        const loginRes = await fetch(`${apiBase}/api/scan/${ev.slug}/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: ev.staff_pin, staffName: 'Main Gate USB 1' }),
+        });
+        expect(loginRes.status).toBe(200);
+        const { token: staffToken } = (await loginRes.json()) as { token: string };
+
+        // 4. Simulated 500-guest burst from door scanner / USB wedge behind single IP
+        const burstPasses = db
+          .prepare('SELECT pass_id FROM guests WHERE event_id = ? ORDER BY id ASC LIMIT 500')
+          .all(eventId) as Array<{ pass_id: string }>;
+
+        const tBurst0 = performance.now();
+        const burstResults = await Promise.all(
+          burstPasses.map((row) =>
+            fetch(`${apiBase}/api/scan/${ev.slug}/checkin`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${staffToken}`,
+              },
+              body: JSON.stringify({ passId: row.pass_id }),
+            }).then(async (r) => ({ status: r.status, body: (await r.json()) as { outcome?: string } })),
+          ),
+        );
+        const burstMs = Math.round(performance.now() - tBurst0);
+        expect(burstResults.every((r) => r.status === 200 && r.body.outcome === 'welcome')).toBe(true);
+
+        const dupRes = await fetch(`${apiBase}/api/scan/${ev.slug}/checkin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staffToken}` },
+          body: JSON.stringify({ passId: burstPasses[0].pass_id }),
+        });
+        expect(dupRes.status).toBe(200);
+        expect(((await dupRes.json()) as { outcome: string }).outcome).toBe('already_checked_in');
+
+        // 5. Analytics across 22,000 guests
+        const tAnalytics0 = performance.now();
+        const analyticsRes = await fetch(`${apiBase}/api/organiser/events/${eventId}/analytics`);
+        const analyticsMs = Math.round(performance.now() - tAnalytics0);
+        expect(analyticsRes.status).toBe(200);
+        const analyticsJson = (await analyticsRes.json()) as {
+          counts: { total: number; checkedIn: number };
+          gateBreakdown: Array<{ staffName: string; count: number }>;
+        };
+        expect(analyticsJson.counts.total).toBe(TOTAL);
+        expect(analyticsJson.counts.checkedIn).toBe(500);
+        expect(analyticsJson.gateBreakdown[0]).toEqual({ staffName: 'Main Gate USB 1', count: 500 });
+
+        // 6. Start bulk invite batch for remaining 7,000 pending guests & exercise worker daily-cap pause
+        db.prepare('UPDATE events SET send_concurrency = 8, send_rate_ms = 50 WHERE id = ?').run(eventId);
+        const tBatch0 = performance.now();
+        const batchRes = await fetch(`${apiBase}/api/organiser/events/${eventId}/batches`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: 'invite', scope: 'pending' }),
+        });
+        const batchQueueMs = Math.round(performance.now() - tBatch0);
+        expect(batchRes.status).toBe(201);
+        const batchJson = (await batchRes.json()) as { batchId: number; totalCount: number };
+        expect(batchJson.totalCount).toBe(TOTAL - 15000);
+
+        let processedViaWorker = 0;
+        db.prepare('UPDATE events SET practice_mode = 0, daily_cap = 16 WHERE id = ?').run(eventId);
+        const workerRes = await processNextRunningBatch(db, apiBase, async (_ev, guest) => {
+          db.prepare("UPDATE guests SET invite_status = 'sent', updated_at = ? WHERE id = ?").run(
+            new Date().toISOString(),
+            guest.id,
+          );
+          db.prepare(
+            `INSERT INTO message_logs (event_id, guest_id, guest_name, phone, kind, template_name, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'invite', 'tpl', 'sent', ?, ?)`,
+          ).run(eventId, guest.id, guest.name, guest.phone, new Date().toISOString(), new Date().toISOString());
+          processedViaWorker++;
+          return { ok: true };
+        });
+        expect(workerRes).toBe(true);
+        expect(processedViaWorker).toBeGreaterThanOrEqual(16);
+
+        const pausedRow = db.prepare('SELECT status, deferred_count FROM send_batches WHERE id = ?').get(batchJson.batchId) as {
+          status: string;
+          deferred_count: number;
+        };
+        expect(pausedRow.status).toBe('paused_cap');
+        expect(pausedRow.deferred_count).toBeGreaterThan(6900);
+
+        // 7. Bridge sync dirty-snapshot across 22,000 rows (batched 500 per sync cycle to stay under Apps Script limits)
+        const tBridge0 = performance.now();
+        const bridgeOut = processBridgeSync(db, ev, 'uat-pass-secret-22k', {
+          dirtyOnly: true,
+          rows: [],
+        });
+        const bridgeMs = Math.round(performance.now() - tBridge0);
+        expect(bridgeOut.syncedAtIst).toBeTruthy();
+        expect(bridgeOut.updates.length).toBe(500);
+
+        console.log(
+          `[22k UAT timings] commit-import=${importMs}ms | list+search=${searchMs}ms | 500-burst-checkin=${burstMs}ms | analytics=${analyticsMs}ms | queue-batch=${batchQueueMs}ms | bridge-22k=${bridgeMs}ms`,
+        );
+      } finally {
+        db.close();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
 });
 
 
