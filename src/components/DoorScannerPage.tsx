@@ -75,7 +75,8 @@ interface RecentKioskCheckin {
 }
 
 function normalizeScanTokenClient(raw: string): string {
-  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  // Passes sent by the previous tool may carry an old "SSOEVT:" start before the Pass ID
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim().replace(/^SSOEVT:\s*/i, '');
   if (!cleaned) return '';
   const urlMatch = cleaned.match(/\/pass\/([A-Za-z]{1,6}\d{4}[A-Za-z]{3})(?:\.png)?/i);
   const token = urlMatch ? urlMatch[1] : cleaned;

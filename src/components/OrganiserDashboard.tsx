@@ -2702,12 +2702,13 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               <h1 className="text-lg sm:text-xl text-[#2e2145] leading-tight truncate">{currentEvent.name}</h1>
             </div>
 
-            {/* 5 Live KPI Chips */}
+            {/* 6 Live KPI Chips */}
             <div className="flex flex-wrap items-center gap-2">
               {[
                 { label: 'Guests', val: counts.total, tone: 'text-[#2e2145]', bg: 'bg-[#f6f7f9]' },
                 { label: 'Invited', val: counts.inviteSent, tone: 'text-[#4e0e96]', bg: 'bg-[#f4efff]' },
                 { label: 'Yes', val: counts.saidYes, tone: 'text-[#297a31]', bg: 'bg-[#edf9ee]' },
+                { label: 'No', val: counts.saidNo, tone: 'text-[#ce0035]', bg: 'bg-[#fdeef1]' },
                 { label: 'QR sent', val: counts.qrSent, tone: 'text-[#0d6fa8]', bg: 'bg-[#eaf5fb]' },
                 { label: 'Checked in', val: counts.checkedIn, tone: 'text-[#d24a00]', bg: 'bg-[#fff2ea]' },
               ].map((kpi) => (
