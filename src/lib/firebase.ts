@@ -28,7 +28,12 @@ loginProvider.setCustomParameters({ prompt: 'select_account' });
 
 const sheetsProvider = new GoogleAuthProvider();
 sheetsProvider.addScope('https://www.googleapis.com/auth/spreadsheets');
-sheetsProvider.setCustomParameters({ prompt: 'consent' });
+// The full Google permission screen is only shown the first time (or after a permission problem).
+// Showing it on every connect made connecting slow.
+let forceSheetsConsent = false;
+export function forceSheetsConsentNextTime(): void {
+  forceSheetsConsent = true;
+}
 
 // In-memory only Google Workspace OAuth access token (never persisted to localStorage/sessionStorage)
 let cachedSheetsAccessToken: string | null = null;
@@ -142,15 +147,21 @@ export async function signOutOrganiser(): Promise<void> {
 
 export async function authorizeGoogleSheets(): Promise<string> {
   try {
+    const hint = auth.currentUser?.email ?? '';
+    sheetsProvider.setCustomParameters(
+      forceSheetsConsent ? { prompt: 'consent' } : hint ? { login_hint: hint } : {},
+    );
     const res = await signInWithPopup(auth, sheetsProvider);
     const credential = GoogleAuthProvider.credentialFromResult(res);
     if (!credential?.accessToken) {
+      forceSheetsConsent = true;
       throw new Error(
         'Google Sheets permission was not granted. Please tick the Google Sheets access checkbox in the Google sign-in window and try again.',
       );
     }
     cachedSheetsAccessToken = credential.accessToken;
-    await syncOrganiserProfile(res.user);
+    forceSheetsConsent = false;
+    void syncOrganiserProfile(res.user);
     return cachedSheetsAccessToken;
   } catch (err: unknown) {
     throw mapFirebaseAuthError(err, 'sheets');
