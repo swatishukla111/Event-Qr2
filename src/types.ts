@@ -121,6 +121,9 @@ export interface EventSheetStatus {
   lastError: string;
   staleOver5Min?: boolean;
   waitingOver5Min: boolean;
+  permanentAccountEmail?: string;
+  permanentAccessActive?: boolean;
+  permanentAccessError?: string;
 }
 
 export interface CloudBackupStatus {
