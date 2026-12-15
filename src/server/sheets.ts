@@ -503,7 +503,10 @@ async function runGoogleSheetSyncForEvent(
   markedInvited: number;
   tab: string;
   sheetName: string;
+  /** How long this sync took and where the time went (shown to the organiser) */
+  timing: { totalMs: number; readMs: number; writeMs: number; sheetRows: number; cellsWritten: number };
 }> {
+  const timingStart = Date.now();
   const sheetId = extractSpreadsheetId(event.sheet_id);
   if (!sheetId) {
     throw new Error('No Google Sheet ID is configured for this event.');
@@ -532,6 +535,7 @@ async function runGoogleSheetSyncForEvent(
 
   const valuesJson = (await valuesRes.json()) as { values?: string[][] };
   let rows = valuesJson.values ?? [];
+  const timingReadMs = Date.now() - timingStart;
 
   // Initialize blank tab automatically with the standard 13 headers so guests mirror immediately
   if (rows.length === 0 || (rows.length === 1 && rows[0].every((c) => !String(c ?? '').trim()))) {
@@ -955,6 +959,7 @@ async function runGoogleSheetSyncForEvent(
 
   // Write in large batches: 1,400 guests go in 2-3 requests instead of 30 (each request costs seconds
   // and counts against Google's per-minute limit)
+  const timingWriteStart = Date.now();
   const CELL_BATCH = 8000;
   for (let i = 0; i < batchData.length; i += CELL_BATCH) {
     const chunk = batchData.slice(i, i + CELL_BATCH);
@@ -1042,6 +1047,7 @@ async function runGoogleSheetSyncForEvent(
     }
   }
 
+  const timingSheetWriteMs = Date.now() - timingWriteStart;
   db.prepare('UPDATE guests SET needs_sheet_sync = 0 WHERE event_id = ?').run(event.id);
   db.prepare('DELETE FROM sheet_write_queue WHERE event_id = ?').run(event.id);
   db.prepare(
@@ -1078,6 +1084,13 @@ async function runGoogleSheetSyncForEvent(
     markedInvited,
     tab,
     sheetName: resolvedSheetName,
+    timing: {
+      totalMs: Date.now() - timingStart,
+      readMs: timingReadMs,
+      writeMs: timingSheetWriteMs,
+      sheetRows: rows.length,
+      cellsWritten: batchData.length,
+    },
   };
 }
 
