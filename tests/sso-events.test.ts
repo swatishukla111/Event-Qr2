@@ -66,7 +66,16 @@ import {
 } from '../src/server/sheets.ts';
 import { processAutoThankyou } from '../src/server/workers.ts';
 import { buildWorkspaceBackupSnapshot, restoreWorkspaceBackupSnapshot } from '../src/server/cloudBackup.ts';
-import { getEventExtras, saveEventExtras, applyDefaultSendOnCheckin, markSendOnCheckinChosen } from '../src/server/db.ts';
+import {
+  getEventExtras,
+  saveEventExtras,
+  applyDefaultSendOnCheckin,
+  markSendOnCheckinChosen,
+  isCloudRestorePending,
+  markCloudRestoreChecked,
+  noteCloudRestoreError,
+} from '../src/server/db.ts';
+import { sendReminderToGuest as sendReminderToGuest4 } from '../src/server/workers.ts';
 import { importPreviousToolCsv } from '../src/server/legacyImport.ts';
 import { formatIst, parseIstTimestampToUtcIso } from '../src/server/time.ts';
 import {
@@ -4524,6 +4533,81 @@ describe('Check-in message switch is ON by default', () => {
       ensureDefaultEvent(db);
       expect((db.prepare('SELECT send_on_checkin AS v FROM events WHERE id = ?').get(ev.id) as { v: number }).v).toBe(0);
     } finally {
+      db.close();
+    }
+  });
+});
+
+describe('Reminder 4 and keeping everything after a restart', () => {
+  it('sends Reminder 4 once per guest with its own template, with or without the QR pass', async () => {
+    const db = createDatabase(':memory:');
+    try {
+      const ev = ensureDefaultEvent(db);
+      db.prepare('UPDATE events SET practice_mode = 1 WHERE id = ?').run(ev.id);
+      const event = db.prepare('SELECT * FROM events WHERE id = ?').get(ev.id) as typeof ev;
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, reminder_count, created_at, updated_at)
+         VALUES (?, 'Dr. Four', '919811100044', '9811100044', 'SSO4444abc', 'sent', 1, ?, ?)`,
+      ).run(ev.id, now, now);
+      const guest = db.prepare("SELECT * FROM guests WHERE pass_id = 'SSO4444abc'").get() as Parameters<typeof sendReminderToGuest4>[2];
+
+      expect(getEventExtras(db, ev.slug).reminder4Template).toBe('');
+      expect(getEventExtras(db, ev.slug).reminder4WithQr).toBe(false);
+      saveEventExtras(db, ev.slug, { reminder4Template: ' sso_reminder_four ', reminder4WithQr: false });
+      expect(getEventExtras(db, ev.slug).reminder4Template).toBe('sso_reminder_four');
+
+      const res = await sendReminderToGuest4(db, event, guest, 'https://example.test', 4);
+      expect(res.ok).toBe(true);
+      const after = db.prepare("SELECT reminder_4_at, reminder_count FROM guests WHERE pass_id = 'SSO4444abc'").get() as {
+        reminder_4_at: string | null;
+        reminder_count: number;
+      };
+      expect(after.reminder_4_at).toBeTruthy();
+      expect(after.reminder_count).toBe(1); // Reminder 1-3 counts are not disturbed
+      const log = db.prepare("SELECT kind, template_name FROM message_logs WHERE kind = 'reminder_4'").get() as {
+        kind: string;
+        template_name: string;
+      };
+      expect(log.template_name).toBe('sso_reminder_four');
+
+      // It is part of the saved copy
+      expect(JSON.stringify(buildWorkspaceBackupSnapshot(db))).toContain('"reminder4At"');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('after a restart of the live tool, asks for the saved copy first and never saves over it', () => {
+    const db = createDatabase(':memory:');
+    const before = process.env['K_SERVICE'];
+    try {
+      ensureDefaultEvent(db);
+      delete process.env['K_SERVICE'];
+      expect(isCloudRestorePending(db)).toBe(false); // on a laptop nothing changes
+
+      process.env['K_SERVICE'] = 'live-tool';
+      expect(isCloudRestorePending(db)).toBe(true);
+      noteCloudRestoreError(db);
+      noteCloudRestoreError(db);
+      expect(isCloudRestorePending(db)).toBe(true);
+      noteCloudRestoreError(db); // third failure: stop blocking
+      expect(isCloudRestorePending(db)).toBe(false);
+
+      const db2 = createDatabase(':memory:');
+      try {
+        ensureDefaultEvent(db2);
+        expect(isCloudRestorePending(db2)).toBe(true);
+        markCloudRestoreChecked(db2);
+        expect(isCloudRestorePending(db2)).toBe(false);
+        // The marker itself is never part of the saved copy
+        expect(JSON.stringify(buildWorkspaceBackupSnapshot(db2))).not.toContain('cloud_restore_checked');
+      } finally {
+        db2.close();
+      }
+    } finally {
+      if (before === undefined) delete process.env['K_SERVICE'];
+      else process.env['K_SERVICE'] = before;
       db.close();
     }
   });
