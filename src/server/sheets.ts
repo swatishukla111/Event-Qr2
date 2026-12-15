@@ -154,12 +154,118 @@ export function setInMemorySheetsToken(eventId: number, accessToken: string): vo
 
 export function getInMemorySheetsToken(eventId: number): string | null {
   const item = activeSheetsTokens.get(eventId);
-  if (!item || Date.now() > item.expiresAt) return null;
-  return item.token;
+  if (item && Date.now() <= item.expiresAt) return item.token;
+  // Permanent access: the tool's own Google account, once the sheet has been shared with it
+  if (serverSheetsToken && Date.now() < serverSheetsToken.expiresAt && serverAccessEventIds.has(eventId)) {
+    return serverSheetsToken.token;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Permanent Google Sheet access through the tool's own Google account.
+// When the tool runs on Google Cloud Run it has its own Google account (an email address).
+// Once a sheet is shared with that address as Editor, the tool can write to the sheet at any
+// time: nobody has to stay signed in, and nothing has to be reconnected after a restart.
+// ---------------------------------------------------------------------------
+const GOOGLE_METADATA_BASE = 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default';
+const SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
+
+let serverSheetsToken: { token: string; expiresAt: number } | null = null;
+let serverSheetsAccountEmail = '';
+let serverSheetsLastError = '';
+const serverAccessEventIds = new Set<number>();
+
+function serverSheetsAccountAvailable(): boolean {
+  return Boolean(process.env['K_SERVICE']);
+}
+
+async function fetchGoogleMetadata(pathAndQuery: string): Promise<Response> {
+  return fetch(`${GOOGLE_METADATA_BASE}${pathAndQuery}`, {
+    headers: { 'Metadata-Flavor': 'Google' },
+    signal: AbortSignal.timeout(5000),
+  });
+}
+
+export function getServerSheetsAccess(eventId: number): { accountEmail: string; active: boolean; lastError: string } {
+  return {
+    accountEmail: serverSheetsAccountEmail,
+    active: Boolean(
+      serverSheetsToken && Date.now() < serverSheetsToken.expiresAt && serverAccessEventIds.has(eventId),
+    ),
+    lastError: serverSheetsLastError,
+  };
+}
+
+/** Looks up the tool's own Google account and checks which connected sheets have been shared with it. */
+export async function refreshServerSheetsAccess(db: Database.Database): Promise<void> {
+  if (!serverSheetsAccountAvailable()) return;
+  try {
+    if (!serverSheetsAccountEmail) {
+      const emailRes = await fetchGoogleMetadata('/email');
+      if (emailRes.ok) serverSheetsAccountEmail = (await emailRes.text()).trim();
+    }
+
+    if (!serverSheetsToken || Date.now() > serverSheetsToken.expiresAt - 10 * 60 * 1000) {
+      const tokenRes = await fetchGoogleMetadata(`/token?scopes=${encodeURIComponent(SHEETS_SCOPE)}`);
+      if (!tokenRes.ok) {
+        serverSheetsLastError = `Could not get the tool's Google access (${tokenRes.status}).`;
+        return;
+      }
+      const data = (await tokenRes.json()) as { access_token?: string; expires_in?: number };
+      if (!data.access_token) {
+        serverSheetsLastError = "Could not get the tool's Google access.";
+        return;
+      }
+      const lifetimeMs = Math.max(60, Number(data.expires_in) || 3000) * 1000;
+      serverSheetsToken = { token: data.access_token, expiresAt: Date.now() + lifetimeMs - 60_000 };
+    }
+
+    const events = db
+      .prepare("SELECT id, sheet_id, sheet_permission_lost FROM events WHERE TRIM(sheet_id) != ''")
+      .all() as Array<{ id: number; sheet_id: string; sheet_permission_lost: number }>;
+    const stillConnected = new Set(events.map((e) => e.id));
+    for (const id of [...serverAccessEventIds]) {
+      if (!stillConnected.has(id)) serverAccessEventIds.delete(id);
+    }
+
+    for (const ev of events) {
+      try {
+        const res = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(ev.sheet_id.trim())}?fields=properties.title`,
+          { headers: { Authorization: `Bearer ${serverSheetsToken.token}` }, signal: AbortSignal.timeout(10_000) },
+        );
+        if (res.ok) {
+          const hadAccess = serverAccessEventIds.has(ev.id);
+          serverAccessEventIds.add(ev.id);
+          serverSheetsLastError = '';
+          if (!hadAccess && ev.sheet_permission_lost === 1) {
+            db.prepare("UPDATE events SET sheet_permission_lost = 0, sheet_last_error = '' WHERE id = ?").run(ev.id);
+          }
+        } else {
+          serverAccessEventIds.delete(ev.id);
+          if (res.status !== 403 && res.status !== 404) {
+            serverSheetsLastError = `Google Sheets answered ${res.status} to the tool's own account.`;
+          } else {
+            const body = await res.text().catch(() => '');
+            // 403 because the Sheets service is switched off for the project (not because the sheet is unshared)
+            serverSheetsLastError = /has not been used|is disabled|SERVICE_DISABLED/i.test(body)
+              ? 'Google Sheets is not switched on for this tool\'s Google project.'
+              : '';
+          }
+        }
+      } catch {
+        // network hiccup: keep the previous answer and try again on the next round
+      }
+    }
+  } catch (err) {
+    serverSheetsLastError = err instanceof Error ? err.message.slice(0, 200) : 'Could not check permanent sheet access.';
+  }
 }
 
 export function clearInMemorySheetsToken(eventId: number): void {
   activeSheetsTokens.delete(eventId);
+  serverAccessEventIds.delete(eventId); // checked again on the next round
   const pendingTimer = immediateSyncTimers.get(eventId);
   if (pendingTimer) {
     clearTimeout(pendingTimer);
@@ -1118,6 +1224,10 @@ export interface EventSheetStatus {
   lastError: string;
   staleOver5Min: boolean;
   waitingOver5Min: boolean;
+  /** The tool's own Google account; share the sheet with it (Editor) for permanent saving. */
+  permanentAccountEmail: string;
+  permanentAccessActive: boolean;
+  permanentAccessError: string;
 }
 
 export function getEventSheetStatus(db: Database.Database, event: EventRow): EventSheetStatus {
@@ -1125,6 +1235,7 @@ export function getEventSheetStatus(db: Database.Database, event: EventRow): Eve
   const viaAppsScript = Boolean(event.apps_script_url.trim());
   const connected = viaOAuth || viaAppsScript;
   const sessionTokenActive = Boolean(getInMemorySheetsToken(event.id));
+  const serverAccess = getServerSheetsAccess(event.id);
 
   const qRow = db
     .prepare(
@@ -1167,6 +1278,9 @@ export function getEventSheetStatus(db: Database.Database, event: EventRow): Eve
     lastError: event.sheet_last_error,
     staleOver5Min,
     waitingOver5Min: staleOver5Min,
+    permanentAccountEmail: serverAccess.accountEmail,
+    permanentAccessActive: serverAccess.active,
+    permanentAccessError: serverAccess.lastError,
   };
 }
 
@@ -1385,6 +1499,10 @@ export function startSheetsBackgroundPoller(db: Database.Database, passIdSecret:
   registeredPassIdSecret = passIdSecret;
   if (sheetsTimerStarted) return;
   sheetsTimerStarted = true;
+
+  // Permanent sheet access through the tool's own Google account: check now, then every 2 minutes
+  void refreshServerSheetsAccess(db);
+  setInterval(() => void refreshServerSheetsAccess(db), 120_000);
 
   // Flush queued writes every 10s (well within 1 minute) + run full auto-sync every 30s
   setInterval(async () => {
