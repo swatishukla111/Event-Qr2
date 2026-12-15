@@ -75,6 +75,7 @@ import {
   markCloudRestoreChecked,
   noteCloudRestoreError,
   applyDefaultAndheriSheet,
+  markEventEditedLocally,
 } from '../src/server/db.ts';
 import { sendReminderToGuest as sendReminderToGuest4 } from '../src/server/workers.ts';
 import { importPreviousToolCsv } from '../src/server/legacyImport.ts';
@@ -4633,6 +4634,42 @@ describe('Default Google Sheet comes back after the saved copy is restored', () 
       expect(kept.sheet_tab).toBe('Guests');
     } finally {
       db.close();
+    }
+  });
+});
+
+describe('A template saved just after a restart is not undone by the older saved copy', () => {
+  it('keeps the newly saved Check-in template, but still brings back an untouched event', () => {
+    const cloud = createDatabase(':memory:');
+    const fresh = createDatabase(':memory:');
+    const untouched = createDatabase(':memory:');
+    try {
+      // The saved copy: has an invite template, no check-in template yet
+      const cloudEv = ensureDefaultEvent(cloud);
+      cloud.prepare("UPDATE events SET template_invite = 'saved_invite', template_checkin = '' WHERE id = ?").run(cloudEv.id);
+      const snapshot = buildWorkspaceBackupSnapshot(cloud);
+
+      // Restarted tool: the organiser saves the Check-in template before the saved copy is brought back
+      const ev = ensureDefaultEvent(fresh);
+      fresh.prepare("UPDATE events SET template_checkin = 'sso_andheri_invite_after_check_in' WHERE id = ?").run(ev.id);
+      markEventEditedLocally(fresh, ev.id);
+      saveEventExtras(fresh, ev.slug, { reminder4Template: 'r4_new' });
+      restoreWorkspaceBackupSnapshot(fresh, snapshot);
+      const kept = fresh.prepare('SELECT template_checkin FROM events WHERE id = ?').get(ev.id) as { template_checkin: string };
+      expect(kept.template_checkin).toBe('sso_andheri_invite_after_check_in');
+      expect(getEventExtras(fresh, ev.slug).reminder4Template).toBe('r4_new');
+      // The marker never travels into the saved copy
+      expect(JSON.stringify(buildWorkspaceBackupSnapshot(fresh))).not.toContain('local_edit:');
+
+      // Restarted tool nobody touched: the saved copy comes back in full
+      const ev2 = ensureDefaultEvent(untouched);
+      restoreWorkspaceBackupSnapshot(untouched, snapshot);
+      const back = untouched.prepare('SELECT template_invite FROM events WHERE id = ?').get(ev2.id) as { template_invite: string };
+      expect(back.template_invite).toBe('saved_invite');
+    } finally {
+      cloud.close();
+      fresh.close();
+      untouched.close();
     }
   });
 });
