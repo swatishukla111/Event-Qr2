@@ -907,7 +907,7 @@ export function getDefaultEventPayload(name = 'SSO Andheri Centre Inauguration')
     template_reminder_3_body_vars: 'guest_name' as const,
     template_checkin: '',
     template_checkin_body_vars: 'guest_name' as const,
-    send_on_checkin: 0,
+    send_on_checkin: 1,
     template_thankyou: '',
     template_thankyou_body_vars: 'guest_name' as const,
     sheet_tab: 'qr_invite',
@@ -940,6 +940,23 @@ export function applyDefaultAndheriSheet(db: Database.Database): void {
   ).run(sheetId, sheetTab);
 }
 
+/**
+ * The Check-in message switch is ON unless an organiser has switched it off themselves.
+ * (The message still only goes out when a Check-in template name is filled in.)
+ */
+export function applyDefaultSendOnCheckin(db: Database.Database): void {
+  const events = db.prepare('SELECT id, slug FROM events WHERE send_on_checkin != 1').all() as Array<{ id: number; slug: string }>;
+  for (const ev of events) {
+    if (readSettingValue(db, `send_on_checkin_user_set:${ev.slug}`) === '1') continue;
+    db.prepare('UPDATE events SET send_on_checkin = 1 WHERE id = ?').run(ev.id);
+  }
+}
+
+/** Remember that an organiser chose the Check-in message switch themselves, so the default never overrides it. */
+export function markSendOnCheckinChosen(db: Database.Database, eventSlug: string): void {
+  writeSettingValue(db, `send_on_checkin_user_set:${eventSlug}`, '1');
+}
+
 /** True when the sheet id is the built-in default (so a brand-new, untouched event still counts as untouched). */
 export function isDefaultAndheriSheetId(sheetId: string | null | undefined): boolean {
   const current = (sheetId ?? '').trim();
@@ -951,6 +968,7 @@ export function ensureDefaultEvent(db: Database.Database): EventRow {
   const existing = db.prepare('SELECT * FROM events ORDER BY id ASC LIMIT 1').get() as EventRow | undefined;
   if (existing) {
     applyDefaultAndheriSheet(db);
+    applyDefaultSendOnCheckin(db);
     return db.prepare('SELECT * FROM events WHERE id = ?').get(existing.id) as EventRow;
   }
 

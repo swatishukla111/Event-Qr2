@@ -30,6 +30,8 @@ import {
 import {
   DEFAULT_SCANNER_PIN,
   applyDefaultAndheriSheet,
+  applyDefaultSendOnCheckin,
+  markSendOnCheckinChosen,
   getEventExtras,
   saveEventExtras,
   isDefaultAndheriSheetId,
@@ -1465,6 +1467,7 @@ export function registerAppRoutes(
         ? normalizeBodyVars(b.templateCheckinBodyVars, 'guest_name')
         : normalizeBodyVars(ev.template_checkin_body_vars, 'guest_name');
     const nextSendOnCheckin = b.sendOnCheckin !== undefined ? (b.sendOnCheckin ? 1 : 0) : (ev.send_on_checkin ?? 0);
+    if (nextSendOnCheckin !== (ev.send_on_checkin ?? 0)) markSendOnCheckinChosen(db, ev.slug);
     const nextTplThankyou = b.templateThankyou != null ? String(b.templateThankyou).trim() : (ev.template_thankyou ?? '');
     const nextTplThankyouBodyVars =
       b.templateThankyouBodyVars != null
@@ -5160,6 +5163,7 @@ export function registerAppRoutes(
     });
     // A restored Andheri event with no sheet saved gets its default sheet back.
     applyDefaultAndheriSheet(db);
+    applyDefaultSendOnCheckin(db);
     if (secrets.passIdSecret && result.restoredEvents > 0) {
       await reconcileSheetsAfterStartup(db, secrets.passIdSecret);
     }
