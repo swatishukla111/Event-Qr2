@@ -4755,3 +4755,12 @@ describe('The tool loads its saved copy by itself, and a Yes reply is read even 
     }
   });
 });
+
+describe('A reply shows the guest who replied, not our own WhatsApp number', () => {
+  it('lists the sender before the number the reply was sent to', async () => {
+    const { extractWebhookSignals } = await import('../src/server/domain.ts');
+    const sig = extractWebhookSignals({ to: '918976897192', from: '917084456283', button_text: 'Yes - I will attend' });
+    expect(sig.senderPhonesLast10[0]).toBe('7084456283');
+    expect(sig.senderPhonesLast10).toContain('8976897192');
+  });
+});
