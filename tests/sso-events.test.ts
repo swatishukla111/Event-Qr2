@@ -4764,3 +4764,58 @@ describe('A reply shows the guest who replied, not our own WhatsApp number', () 
     expect(sig.senderPhonesLast10).toContain('8976897192');
   });
 });
+
+describe('Guests who said Yes while the event was not Live can still get their QR pass', () => {
+  it('re-reads the earlier reply once the event is Live, sends the pass once, and clears Needs attention', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json({ limit: '15mb' }));
+    registerAppRoutes(app, db, { passIdSecret: 'test-pass-secret', webhookToken: 'test-webhook-token' });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const apiBase = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    try {
+      const eventId = seedTestEvent(db, 'draft');
+      db.prepare('UPDATE events SET practice_mode = 1, qr_on_yes = 1 WHERE id = ?').run(eventId);
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, created_at, updated_at)
+         VALUES (?, 'Dr. Early Yes', '917084456283', '7084456283', 'SSO7777abc', 'sent', ?, ?)`,
+      ).run(eventId, now, now);
+
+      // The reply arrives while the event is still a draft: nobody is matched
+      const { webhookId } = recordIncomingWebhook(db, { to: '918976897192', from: '917084456283', button_text: 'Yes - I will attend' });
+      await processWebhookEvent(db, webhookId, 'http://localhost:3000');
+      const open = () => (db.prepare('SELECT COUNT(*) AS c FROM needs_attention_replies WHERE resolved = 0').get() as { c: number }).c;
+      expect(open()).toBe(1);
+      const shown = db.prepare('SELECT phone_last10 FROM needs_attention_replies').get() as { phone_last10: string };
+      expect(shown.phone_last10).toBe('7084456283'); // the guest's number, not our own line
+
+      const call = async (dryRun: boolean) => {
+        const res = await fetch(`${apiBase}/api/organiser/events/${eventId}/recheck-replies`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dryRun }),
+        });
+        return { status: res.status, data: (await res.json()) as Record<string, unknown> };
+      };
+      expect((await call(true)).status).toBe(400); // not Live yet
+
+      db.prepare("UPDATE events SET status = 'live' WHERE id = ?").run(eventId);
+      const preview = await call(true);
+      expect(preview.data.qrToSend).toBe(1);
+      expect((db.prepare('SELECT rsvp FROM guests WHERE event_id = ?').get(eventId) as { rsvp: string }).rsvp).not.toBe('yes'); // preview changes nothing
+
+      const done = await call(false);
+      expect(done.status).toBe(200);
+      const g = db.prepare('SELECT rsvp, pass_status FROM guests WHERE event_id = ?').get(eventId) as { rsvp: string; pass_status: string };
+      expect(g.rsvp).toBe('yes');
+      expect(['practice', 'sent']).toContain(g.pass_status);
+      expect(open()).toBe(0);
+      expect((await call(true)).data.qrToSend).toBe(0); // never sent twice
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    }
+  });
+});
