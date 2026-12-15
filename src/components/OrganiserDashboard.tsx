@@ -59,6 +59,7 @@ import type {
 import { AnalyticsDashboard } from './AnalyticsDashboard.tsx';
 import { FirstRunSetup } from './FirstRunSetup.tsx';
 import { EventExtrasPanel } from './EventExtrasPanel.tsx';
+import { Reminder4Panel } from './Reminder4Panel.tsx';
 import { HowToGuide } from './HowToGuide.tsx';
 import { PassLayoutEditor } from './PassLayoutEditor.tsx';
 import { SsoLogo } from './SsoLogo.tsx';
@@ -532,8 +533,40 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [tlTemplatesError, setTlTemplatesError] = useState('');
   const [tlTemplatesNotice, setTlTemplatesNotice] = useState('');
 
+  // The page reloads its data in the background. That must never wipe what the organiser is typing:
+  // only boxes the organiser has not touched follow the freshly loaded values.
+  const lastLoadedEventRef = useRef<EventItem | null>(null);
   useEffect(() => {
     if (currentEvent) {
+      const prevLoaded = lastLoadedEventRef.current;
+      lastLoadedEventRef.current = currentEvent;
+      if (prevLoaded && prevLoaded.id === currentEvent.id) {
+        const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+        const prevRec = prevLoaded as unknown as Record<string, unknown>;
+        const nextRec = currentEvent as unknown as Record<string, unknown>;
+        setSettingsForm((f) => {
+          const form = f as unknown as Record<string, unknown>;
+          let changed = false;
+          const merged: Record<string, unknown> = { ...form };
+          for (const key of Object.keys(nextRec)) {
+            if (same(prevRec[key], nextRec[key])) continue;
+            if (same(form[key], prevRec[key])) {
+              merged[key] = nextRec[key];
+              changed = true;
+            }
+          }
+          return changed ? (merged as unknown as Partial<EventItem>) : f;
+        });
+        if (!same(prevLoaded.yesPhrases, currentEvent.yesPhrases)) {
+          setYesPhrasesText((currentEvent.yesPhrases ?? []).join('\n'));
+        }
+        if (!same(prevLoaded.noPhrases, currentEvent.noPhrases)) {
+          setNoPhrasesText((currentEvent.noPhrases ?? []).join('\n'));
+        }
+        if (prevLoaded.sheetId !== currentEvent.sheetId) setSheetUrlInput(currentEvent.sheetId ?? '');
+        if (prevLoaded.sheetTab !== currentEvent.sheetTab) setSheetTabInput(currentEvent.sheetTab || 'qr_invite');
+        return;
+      }
       setSettingsForm(currentEvent);
       setYesPhrasesText((currentEvent.yesPhrases ?? []).join('\n'));
       setNoPhrasesText((currentEvent.noPhrases ?? []).join('\n'));
@@ -715,9 +748,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     });
   }, []);
 
-  // Debounced & throttled incremental backup to free-tier Firestore (batch-friendly at 20k+ scale)
+  // Debounced & throttled incremental backup to free-tier Firestore (batch-friendly at 20k+ scale).
+  // Depends on the NUMBER of events, not the freshly loaded list itself: otherwise every save reloaded the
+  // list, which started another save, in an endless loop every few seconds.
+  const eventsCountForBackup = events.length;
   useEffect(() => {
-    if (isViewer || events.length === 0 || !auth.currentUser?.emailVerified) return;
+    if (isViewer || eventsCountForBackup === 0 || !auth.currentUser?.emailVerified) return;
     const minIntervalMs = hasRunningBatchForBackup ? 25000 : 2000;
     const elapsed = Date.now() - lastFirestoreBackupAtRef.current;
     const delayMs = hasRunningBatchForBackup ? Math.max(4000, minIntervalMs - elapsed) : 1500;
@@ -728,7 +764,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     return () => window.clearTimeout(timer);
   }, [
     isViewer,
-    events,
+    eventsCountForBackup,
     currentEvent?.updatedAt,
     counts.total,
     counts.inviteSent,
@@ -2077,7 +2113,27 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     const phone = testPhones[kind] || testPhones.reminder || testPhones.invite;
     const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/test-template`, {
       method: 'POST',
-      body: JSON.stringify({ kind, phone, sampleName: 'Dr. Ananya Deshmukh' }),
+      body: JSON.stringify({
+        kind,
+        phone,
+        sampleName: 'Dr. Ananya Deshmukh',
+        // test the name that is in the box right now, even if Save has not been pressed yet
+        templateName: String(
+          (kind === 'invite'
+            ? settingsForm.templateInvite
+            : kind === 'pass'
+              ? settingsForm.templatePass
+              : kind === 'reminder'
+                ? settingsForm.templateReminder
+                : kind === 'reminder_2'
+                  ? settingsForm.templateReminder2
+                  : kind === 'reminder_3'
+                    ? settingsForm.templateReminder3
+                    : kind === 'checkin_msg'
+                      ? settingsForm.templateCheckin
+                      : settingsForm.templateThankyou) ?? '',
+        ).trim(),
+      }),
     });
     const data = await res.json();
     setTestFeedback({ kind, ok: Boolean(data.ok), text: data.message || data.error || 'Done' });
@@ -4099,6 +4155,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         Send {reminderWave.replace('_', ' ')} unreceived ({eligibleReminderCount})
                       </button>
                     )}
+                    {currentEvent && <Reminder4Panel eventId={currentEvent.id} isViewer={isViewer} compact />}
                   </section>
                 </div>
 
