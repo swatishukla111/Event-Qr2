@@ -4565,7 +4565,7 @@ describe('Reminder 4 and keeping everything after a restart', () => {
         reminder_4_at: string | null;
         reminder_count: number;
       };
-      expect(after.reminder_4_at).toBeTruthy();
+      expect(after.reminder_4_at).toBeNull(); // a practice run never uses up the guest's Reminder 4
       expect(after.reminder_count).toBe(1); // Reminder 1-3 counts are not disturbed
       const log = db.prepare("SELECT kind, template_name FROM message_logs WHERE kind = 'reminder_4'").get() as {
         kind: string;
@@ -4593,7 +4593,10 @@ describe('Reminder 4 and keeping everything after a restart', () => {
       noteCloudRestoreError(db);
       noteCloudRestoreError(db);
       expect(isCloudRestorePending(db)).toBe(true);
-      noteCloudRestoreError(db); // third failure: stop blocking
+      noteCloudRestoreError(db); // three quick failures are only a hiccup: keep protecting the saved copy
+      expect(isCloudRestorePending(db)).toBe(true);
+      db.prepare("UPDATE settings SET value = ? WHERE key = 'cloud_restore_first_error_ms'").run(String(Date.now() - 6 * 60 * 1000));
+      noteCloudRestoreError(db); // still failing more than 5 minutes later: stop blocking
       expect(isCloudRestorePending(db)).toBe(false);
 
       const db2 = createDatabase(':memory:');
