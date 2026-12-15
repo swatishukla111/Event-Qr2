@@ -74,6 +74,55 @@ function getFirebaseAdminAuth() {
   return getAuth(app);
 }
 
+/**
+ * After the live tool has been asleep its access list is empty until the saved copy is loaded. So that an
+ * added person does not have to wait for the owner to open the tool first, look the person up in the
+ * saved copy itself (read with that person's own Google sign-in). Answers are remembered for a minute.
+ */
+const cloudRoleCache = new Map<string, { role: string | null; at: number }>();
+
+export function parseCloudAllowlistRole(doc: unknown, email: string): string | null {
+  const wanted = email.trim().toLowerCase();
+  const values = (doc as any)?.fields?.payload?.mapValue?.fields?.allowlist?.arrayValue?.values;
+  if (!Array.isArray(values)) return null;
+  for (const v of values) {
+    const f = v?.mapValue?.fields;
+    const rowEmail = String(f?.email?.stringValue ?? '').trim().toLowerCase();
+    if (rowEmail && rowEmail === wanted) {
+      const role = String(f?.role?.stringValue ?? '');
+      return role === 'owner' || role === 'organiser' || role === 'viewer' ? role : 'organiser';
+    }
+  }
+  return null;
+}
+
+async function lookupRoleInCloudCopy(idToken: string, email: string): Promise<string | null> {
+  const cached = cloudRoleCache.get(email);
+  if (cached && Date.now() - cached.at < 60_000) return cached.role;
+  let role: string | null = null;
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string; firestoreDatabaseId?: string };
+    const projectId = String(cfg.projectId ?? '').trim();
+    const databaseId = String(cfg.firestoreDatabaseId ?? '').trim() || '(default)';
+    if (projectId) {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(
+        databaseId,
+      )}/documents/shared_events/workspace-metadata`;
+      const resp = await fetch(url, {
+        headers: { Authorization: `Bearer ${idToken}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.ok) role = parseCloudAllowlistRole(await resp.json(), email);
+    }
+  } catch {
+    role = null;
+  }
+  cloudRoleCache.set(email, { role, at: Date.now() });
+  if (cloudRoleCache.size > 500) cloudRoleCache.clear();
+  return role;
+}
+
 export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
@@ -118,6 +167,22 @@ export function createOrganiserMiddleware(db: Database.Database, options: Organi
         let entry = db
           .prepare('SELECT email, role FROM allowlist WHERE LOWER(email) = ?')
           .get(email) as { email: string; role: string } | undefined;
+
+        if (!entry && process.env['K_SERVICE'] && !options.verifyIdTokenOverride) {
+          const restoreDone = (
+            db.prepare("SELECT value FROM settings WHERE key = 'cloud_restore_checked'").get() as { value: string } | undefined
+          )?.value === '1';
+          if (!restoreDone) {
+            const cloudRole = await lookupRoleInCloudCopy(token, email);
+            if (cloudRole) {
+              db.prepare(
+                `INSERT INTO allowlist (email, role, added_by, created_at) VALUES (?, ?, 'cloud_copy', ?)
+                 ON CONFLICT(email) DO UPDATE SET role = excluded.role`,
+              ).run(email, cloudRole, nowUtcIso());
+              entry = { email, role: cloudRole };
+            }
+          }
+        }
 
         if (!entry) {
           const totalCount = (db.prepare('SELECT COUNT(*) AS cnt FROM allowlist').get() as { cnt: number }).cnt;
