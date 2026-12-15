@@ -64,6 +64,8 @@ import {
   getInMemorySheetsToken,
   refreshServerSheetsAccess,
 } from '../src/server/sheets.ts';
+import { processAutoThankyou } from '../src/server/workers.ts';
+import { getEventExtras, saveEventExtras } from '../src/server/db.ts';
 import { importPreviousToolCsv } from '../src/server/legacyImport.ts';
 import { formatIst, parseIstTimestampToUtcIso } from '../src/server/time.ts';
 import {
@@ -4273,6 +4275,90 @@ describe('Permanent Google Sheet access through the tool\'s own Google account',
       globalThis.fetch = realFetch;
       if (hadKService === undefined) delete process.env['K_SERVICE'];
       else process.env['K_SERVICE'] = hadKService;
+      db.close();
+    }
+  });
+});
+
+describe('Walk-in registration form and automatic Thank-you', () => {
+  it('registers a walk-in guest once, sends one QR pass, and sends Thank-you 8 hours after check-in', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-walkin-secret', webhookToken: 'test-walkin-webhook' });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      db.prepare("UPDATE events SET practice_mode = 1, template_thankyou = 'sso_thanks' WHERE id = ?").run(evId);
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+      const post = (body: unknown) =>
+        fetch(`${apiBase}/api/public/events/${ev.slug}/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      const walkin = { name: 'Dr. Meera Walkin', phone: '9820555111', organisation: 'City Care Hospital' };
+
+      // 1. Off by default: nobody is added
+      expect(getEventExtras(db, ev.slug).walkinOpen).toBe(false);
+      expect(getEventExtras(db, ev.slug).thankyouAutoHours).toBe(8);
+      expect((await post(walkin)).status).toBe(403);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM guests WHERE event_id = ?').get(evId) as { c: number }).c).toBe(0);
+
+      // 2. Switched on: missing details are refused
+      saveEventExtras(db, ev.slug, { walkinOpen: true });
+      const info = (await (await fetch(`${apiBase}/api/public/events/${ev.slug}/register-info`)).json()) as { open: boolean };
+      expect(info.open).toBe(true);
+      expect((await post({ ...walkin, organisation: '' })).status).toBe(400);
+      expect((await post({ ...walkin, phone: '123' })).status).toBe(400);
+
+      // 3. A proper registration adds the guest as Yes with a Pass ID and the hospital in remarks
+      const okRes = await post(walkin);
+      expect(okRes.status).toBe(201);
+      const okJson = (await okRes.json()) as { passId: string; passSent: boolean; alreadyRegistered: boolean };
+      expect(okJson.passId).toMatch(/^[A-Z]{2,6}\d{4}[a-z]{3}$/);
+      expect(okJson.alreadyRegistered).toBe(false);
+      const guest = db.prepare('SELECT * FROM guests WHERE event_id = ?').get(evId) as GuestRow;
+      expect(guest.rsvp).toBe('yes');
+      expect(guest.remarks).toBe('Walk-in · City Care Hospital');
+      expect(guest.pass_id).toBe(okJson.passId);
+      const passLogs = () =>
+        (db.prepare("SELECT COUNT(*) AS c FROM message_logs WHERE guest_id = ? AND kind = 'pass'").get(guest.id) as { c: number }).c;
+      expect(passLogs()).toBe(1);
+
+      // 4. The same number again: no second guest and no second QR pass
+      const again = await post({ ...walkin, name: 'Meera W' });
+      expect(again.status).toBe(200);
+      expect(((await again.json()) as { alreadyRegistered: boolean }).alreadyRegistered).toBe(true);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM guests WHERE event_id = ?').get(evId) as { c: number }).c).toBe(1);
+      expect(passLogs()).toBe(1);
+
+      // 5. The door scanner accepts the walk-in pass
+      const checkin = performAtomicCheckIn(db, evId, { passId: okJson.passId }, 'Gate 1');
+      expect(checkin.outcome).toBe('welcome');
+
+      // 6. Thank-you: nothing before 8 hours, exactly one after 8 hours, never a second one
+      const thankyouLogs = () =>
+        (db.prepare("SELECT COUNT(*) AS c FROM message_logs WHERE guest_id = ? AND kind = 'thankyou'").get(guest.id) as { c: number }).c;
+      await processAutoThankyou(db, apiBase, Date.now() + 7 * 60 * 60 * 1000);
+      expect(thankyouLogs()).toBe(0);
+      const first = await processAutoThankyou(db, apiBase, Date.now() + 8 * 60 * 60 * 1000 + 60_000);
+      expect(first.sent).toBe(1);
+      expect(thankyouLogs()).toBe(1);
+      await processAutoThankyou(db, apiBase, Date.now() + 9 * 60 * 60 * 1000);
+      expect(thankyouLogs()).toBe(1);
+
+      // 7. Hours set to 0 switches the automatic Thank-you off
+      db.prepare("UPDATE guests SET thankyou_status = 'not_sent' WHERE id = ?").run(guest.id);
+      saveEventExtras(db, ev.slug, { thankyouAutoHours: 0 });
+      await processAutoThankyou(db, apiBase, Date.now() + 10 * 60 * 60 * 1000);
+      expect(thankyouLogs()).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
       db.close();
     }
   });
