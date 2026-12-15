@@ -63,6 +63,7 @@ export function formatReminderCell(guest: GuestRow): string {
   if (guest.reminder_1_at) times.push(`#1 ${formatIst(guest.reminder_1_at)}`);
   if (guest.reminder_2_at) times.push(`#2 ${formatIst(guest.reminder_2_at)}`);
   if (guest.reminder_3_at) times.push(`#3 ${formatIst(guest.reminder_3_at)}`);
+  if (guest.reminder_4_at) times.push(`#4 ${formatIst(guest.reminder_4_at)}`);
   if (times.length > 0) return times.join(' | ');
   if (
     guest.reminder_status === 'sent' ||

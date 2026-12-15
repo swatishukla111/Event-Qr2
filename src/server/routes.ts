@@ -32,6 +32,9 @@ import {
   applyDefaultAndheriSheet,
   applyDefaultSendOnCheckin,
   markSendOnCheckinChosen,
+  isCloudRestorePending,
+  markCloudRestoreChecked,
+  noteCloudRestoreError,
   getEventExtras,
   saveEventExtras,
   isDefaultAndheriSheetId,
@@ -827,6 +830,16 @@ export function registerAppRoutes(
     const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
     res.json({
       ...getEventExtras(db, ev.slug),
+      reminder4Pending: (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ? AND invite_status IN ('sent', 'delivered', 'read', 'practice') AND reminder_4_at IS NULL`,
+          )
+          .get(ev.id) as { cnt: number }
+      ).cnt,
+      reminder4Sent: (
+        db.prepare('SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ? AND reminder_4_at IS NOT NULL').get(ev.id) as { cnt: number }
+      ).cnt,
       registerUrl: `${baseUrl}/register/${encodeURIComponent(ev.slug)}`,
       registerQrUrl: `${baseUrl}/api/public/events/${encodeURIComponent(ev.slug)}/register-qr.png`,
       thankyouTemplateSet: Boolean((ev.template_thankyou || '').trim()),
@@ -843,13 +856,15 @@ export function registerAppRoutes(
     const next = saveEventExtras(db, ev.slug, {
       walkinOpen: typeof req.body?.walkinOpen === 'boolean' ? req.body.walkinOpen : undefined,
       thankyouAutoHours: typeof req.body?.thankyouAutoHours === 'number' ? req.body.thankyouAutoHours : undefined,
+      reminder4Template: typeof req.body?.reminder4Template === 'string' ? req.body.reminder4Template : undefined,
+      reminder4WithQr: typeof req.body?.reminder4WithQr === 'boolean' ? req.body.reminder4WithQr : undefined,
     });
     logActivity(
       db,
       ev.id,
       req.organiser!.email,
       'settings_updated',
-      `Walk-in registration ${next.walkinOpen ? 'ON' : 'OFF'}; automatic Thank-you ${next.thankyouAutoHours > 0 ? `${next.thankyouAutoHours} hours after check-in` : 'OFF'}.`,
+      `Walk-in registration ${next.walkinOpen ? 'ON' : 'OFF'}; automatic Thank-you ${next.thankyouAutoHours > 0 ? `${next.thankyouAutoHours} hours after check-in` : 'OFF'}; Reminder 4 template ${next.reminder4Template || 'not set'}${next.reminder4WithQr ? ' with QR pass' : ''}.`,
     );
     notifyCloudDirty(db);
     res.json(next);
@@ -1144,6 +1159,7 @@ export function registerAppRoutes(
       hasEvents: eventCount > 0,
       totalGuests,
       isPristineDefault,
+      needsCloudRestore: isCloudRestorePending(db),
       missingSecrets,
       cloudBackupStatus: getCloudSyncStatus(db),
       secretsConfiguredInEnv: {
@@ -4627,7 +4643,7 @@ export function registerAppRoutes(
     }
 
     const rawKind = String(req.body?.kind ?? 'invite');
-    const allowedKinds = new Set(['invite', 'pass', 'reminder', 'reminder_1', 'reminder_2', 'reminder_3', 'checkin_msg', 'thankyou']);
+    const allowedKinds = new Set(['invite', 'pass', 'reminder', 'reminder_1', 'reminder_2', 'reminder_3', 'reminder_4', 'checkin_msg', 'thankyou']);
     const kind = allowedKinds.has(rawKind) ? rawKind : 'invite';
 
     const refuseBatch = (status: number, reason: string) => {
@@ -4653,6 +4669,10 @@ export function registerAppRoutes(
     }
     if (kind === 'thankyou' && !(ev.template_thankyou || '').trim()) {
       refuseBatch(400, 'Thank-you template name is empty. Configure it in Settings first.');
+      return;
+    }
+    if (kind === 'reminder_4' && !getEventExtras(db, ev.slug).reminder4Template) {
+      refuseBatch(400, 'Reminder 4 template name is empty. Add it in Settings first.');
       return;
     }
 
@@ -4702,7 +4722,9 @@ export function registerAppRoutes(
       const waveFilter =
         kind === 'reminder_2'
           ? ' AND reminder_2_at IS NULL'
-          : kind === 'reminder_3'
+          : kind === 'reminder_4'
+            ? ' AND reminder_4_at IS NULL'
+            : kind === 'reminder_3'
             ? ' AND reminder_3_at IS NULL'
             : ' AND reminder_1_at IS NULL';
       const rows = db
@@ -4778,7 +4800,7 @@ export function registerAppRoutes(
     let sql = 'SELECT * FROM message_logs WHERE event_id = ?';
     const params: unknown[] = [eventId];
     if (kind === 'reminder') {
-      sql += " AND kind IN ('reminder', 'reminder_1', 'reminder_2', 'reminder_3')";
+      sql += " AND kind IN ('reminder', 'reminder_1', 'reminder_2', 'reminder_3', 'reminder_4')";
     } else if (kind !== 'all') {
       sql += ' AND kind = ?';
       params.push(kind);
@@ -5151,8 +5173,20 @@ export function registerAppRoutes(
     res.json({ cloudBackupStatus: getCloudSyncStatus(db) });
   });
 
+  // The browser reports that it has looked for the saved cloud copy after a restart
+  app.post('/api/organiser/cloud-restore-checked', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
+    if (req.body?.outcome === 'error') noteCloudRestoreError(db);
+    else markCloudRestoreChecked(db);
+    res.json({ ok: true, needsCloudRestore: isCloudRestorePending(db) });
+  });
+
   // Organiser Backup Snapshot & Idempotent Restore (full workspace backup including logs, webhook events & queue)
   app.get('/api/organiser/backup-snapshot', requireOrganiser, (_req: OrganiserRequest, res: Response) => {
+    if (isCloudRestorePending(db)) {
+      // Freshly restarted: never save the empty state over the good cloud copy before it has been brought back
+      res.status(409).json({ error: 'The saved copy has not been brought back yet.' });
+      return;
+    }
     res.json(buildWorkspaceBackupSnapshot(db));
   });
 
@@ -5164,6 +5198,7 @@ export function registerAppRoutes(
     // A restored Andheri event with no sheet saved gets its default sheet back.
     applyDefaultAndheriSheet(db);
     applyDefaultSendOnCheckin(db);
+    markCloudRestoreChecked(db);
     if (secrets.passIdSecret && result.restoredEvents > 0) {
       await reconcileSheetsAfterStartup(db, secrets.passIdSecret);
     }

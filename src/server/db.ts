@@ -95,6 +95,7 @@ export interface GuestRow {
   reminder_1_at: string | null;
   reminder_2_at: string | null;
   reminder_3_at: string | null;
+  reminder_4_at?: string | null;
   checkin_msg_status: string;
   checkin_msg_at: string | null;
   thankyou_status: string;
@@ -217,6 +218,7 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       reminder_1_at TEXT,
       reminder_2_at TEXT,
       reminder_3_at TEXT,
+      reminder_4_at TEXT,
       checkin_msg_status TEXT NOT NULL DEFAULT 'not_sent',
       checkin_msg_at TEXT,
       thankyou_status TEXT NOT NULL DEFAULT 'not_sent',
@@ -476,6 +478,9 @@ export function createDatabase(dbFilePath?: string): Database.Database {
   }
   if (!guestCols.has('reminder_3_at')) {
     db.exec('ALTER TABLE guests ADD COLUMN reminder_3_at TEXT');
+  }
+  if (!guestCols.has('reminder_4_at')) {
+    db.exec('ALTER TABLE guests ADD COLUMN reminder_4_at TEXT');
   }
   if (!guestCols.has('checkin_msg_status')) {
     db.exec("ALTER TABLE guests ADD COLUMN checkin_msg_status TEXT NOT NULL DEFAULT 'not_sent'");
@@ -1041,6 +1046,10 @@ export interface EventExtras {
   walkinOpen: boolean;
   /** Send the Thank-you message this many hours after check-in (0 = never automatically) */
   thankyouAutoHours: number;
+  /** Reminder 4: WhatsApp template name (blank = not set up) */
+  reminder4Template: string;
+  /** Reminder 4: attach each guest's own QR pass picture */
+  reminder4WithQr: boolean;
 }
 
 function readSettingValue(db: Database.Database, key: string): string | undefined {
@@ -1061,6 +1070,8 @@ export function getEventExtras(db: Database.Database, eventSlug: string): EventE
   return {
     walkinOpen: readSettingValue(db, `walkin_open:${eventSlug}`) === '1',
     thankyouAutoHours: Number.isFinite(hours) && hours >= 0 ? Math.min(72, Math.floor(hours)) : DEFAULT_THANKYOU_AUTO_HOURS,
+    reminder4Template: (readSettingValue(db, `reminder4_template:${eventSlug}`) ?? '').trim(),
+    reminder4WithQr: readSettingValue(db, `reminder4_with_qr:${eventSlug}`) === '1',
   };
 }
 
@@ -1075,5 +1086,32 @@ export function saveEventExtras(db: Database.Database, eventSlug: string, next: 
       String(Math.max(0, Math.min(72, Math.floor(next.thankyouAutoHours)))),
     );
   }
+  if (typeof next.reminder4Template === 'string') {
+    writeSettingValue(db, `reminder4_template:${eventSlug}`, next.reminder4Template.trim().slice(0, 200));
+  }
+  if (typeof next.reminder4WithQr === 'boolean') {
+    writeSettingValue(db, `reminder4_with_qr:${eventSlug}`, next.reminder4WithQr ? '1' : '0');
+  }
   return getEventExtras(db, eventSlug);
+}
+
+// ---------------------------------------------------------------------------
+// After a restart the live tool starts empty. Until the saved cloud copy has been
+// looked for, the tool must (a) bring it back and (b) never save its empty state
+// over the good copy.
+// ---------------------------------------------------------------------------
+export function isCloudRestorePending(db: Database.Database): boolean {
+  if (!process.env['K_SERVICE']) return false;
+  return readSettingValue(db, 'cloud_restore_checked') !== '1';
+}
+
+export function markCloudRestoreChecked(db: Database.Database): void {
+  writeSettingValue(db, 'cloud_restore_checked', '1');
+}
+
+/** A failed look-up is retried on the next page load; after 3 failures saving is allowed again. */
+export function noteCloudRestoreError(db: Database.Database): void {
+  const count = (Number.parseInt(readSettingValue(db, 'cloud_restore_error_count') ?? '0', 10) || 0) + 1;
+  writeSettingValue(db, 'cloud_restore_error_count', String(count));
+  if (count >= 3) markCloudRestoreChecked(db);
 }

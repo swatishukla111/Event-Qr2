@@ -185,7 +185,7 @@ export function getTodaySendCount(db: Database.Database, eventId: number): numbe
       `SELECT COUNT(*) AS cnt
        FROM message_logs
        WHERE event_id = ?
-         AND kind IN ('invite', 'reminder', 'reminder_2', 'reminder_3', 'checkin_msg', 'thankyou')
+         AND kind IN ('invite', 'reminder', 'reminder_2', 'reminder_3', 'reminder_4', 'checkin_msg', 'thankyou')
          AND status != 'practice'
          AND created_at >= ?
          AND created_at < ?`,
@@ -888,13 +888,18 @@ export async function sendReminderToGuest(
   event: EventRow,
   guest: GuestRow,
   baseUrl: string,
-  wave: 1 | 2 | 3 = 1,
+  wave: 1 | 2 | 3 | 4 = 1,
 ): Promise<{ ok: boolean; error?: string; limitReached?: boolean }> {
   const now = nowUtcIso();
-  await ensureGuestPassPngReady(event, guest);
-  const passUrl = buildGuestPassImageUrl(baseUrl, guest.pass_id);
+  // Reminder 4 has its own template and a tick-box for attaching the guest's QR pass
+  const r4 = wave === 4 ? getEventExtras(db, event.slug) : null;
+  const attachQr = wave !== 4 || Boolean(r4?.reminder4WithQr);
+  if (attachQr) await ensureGuestPassPngReady(event, guest);
+  const passUrl = attachQr ? buildGuestPassImageUrl(baseUrl, guest.pass_id) : buildEventInviteImageUrl(baseUrl, event);
   const templateName =
-    wave === 3
+    wave === 4
+      ? r4?.reminder4Template || ''
+      : wave === 3
       ? event.template_reminder_3?.trim() || event.template_reminder
       : wave === 2
         ? event.template_reminder_2?.trim() || event.template_reminder
@@ -938,19 +943,20 @@ export async function sendReminderToGuest(
   );
 
   if (result.ok) {
-    const waveCol = wave === 3 ? 'reminder_3_at' : wave === 2 ? 'reminder_2_at' : 'reminder_1_at';
+    const waveCol =
+      wave === 4 ? 'reminder_4_at' : wave === 3 ? 'reminder_3_at' : wave === 2 ? 'reminder_2_at' : 'reminder_1_at';
     db.prepare(
       `UPDATE guests
        SET reminder_status = ?,
            reminder_at = ?,
-           reminder_count = MAX(reminder_count + 1, ?),
+           reminder_count = CASE WHEN ? = 4 THEN reminder_count ELSE MAX(reminder_count + 1, ?) END,
            ${waveCol} = ?,
            last_error = '',
            last_result = ?,
            needs_sheet_sync = 1,
            updated_at = ?
        WHERE id = ?`,
-    ).run(result.practice ? 'practice' : 'sent', now, wave, now, result.rawSnippet.slice(0, 300), now, guest.id);
+    ).run(result.practice ? 'practice' : 'sent', now, wave, wave, now, result.rawSnippet.slice(0, 300), now, guest.id);
     scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'reminder_sent');
     notifyCloudDirty(db);
     return { ok: true };
@@ -1578,6 +1584,7 @@ export async function processNextRunningBatch(
           | 'reminder_1'
           | 'reminder_2'
           | 'reminder_3'
+          | 'reminder_4'
           | 'checkin_msg'
           | 'thankyou';
         status: string;
@@ -1650,6 +1657,9 @@ export async function processNextRunningBatch(
     }
     if (batch.kind === 'reminder_3') {
       return sendReminderToGuest(db, event, guest, baseUrl, 3);
+    }
+    if (batch.kind === 'reminder_4') {
+      return sendReminderToGuest(db, event, guest, baseUrl, 4);
     }
     if (batch.kind === 'checkin_msg') {
       return sendCheckinMessageToGuest(db, event, guest, baseUrl);

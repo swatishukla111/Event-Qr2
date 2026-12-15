@@ -65,6 +65,8 @@ const EXCLUDED_SETTING_KEYS = new Set([
   'cloud_last_saved_at',
   'cloud_last_save_error',
   'cloud_unsaved_count',
+  'cloud_restore_checked',
+  'cloud_restore_error_count',
 ]);
 
 function setSetting(db: Database.Database, key: string, value: string): void {
@@ -261,6 +263,7 @@ export function buildWorkspaceBackupSnapshot(db: Database.Database): CloudBackup
         reminder1At: g.reminder_1_at,
         reminder2At: g.reminder_2_at,
         reminder3At: g.reminder_3_at,
+        reminder4At: g.reminder_4_at ?? null,
         checkinMsgStatus: g.checkin_msg_status,
         checkinMsgAt: g.checkin_msg_at,
         thankyouStatus: g.thankyou_status,
@@ -700,11 +703,11 @@ export function restoreWorkspaceBackupSnapshot(
               `INSERT INTO guests
                (event_id, name, phone, phone_last10, pass_id, pass_attempt, rsvp, rsvp_at,
                 invite_status, invite_at, pass_status, pass_at, pass_retry_count, pass_next_retry_at, pass_claimed_for_rsvp_at,
-                reminder_status, reminder_at, reminder_count, reminder_1_at, reminder_2_at, reminder_3_at,
+                reminder_status, reminder_at, reminder_count, reminder_1_at, reminder_2_at, reminder_3_at, reminder_4_at,
                 checkin_msg_status, checkin_msg_at, thankyou_status, thankyou_at,
                 checked_in_at, checked_in_by, remarks, last_error, last_result,
                 sheet_row_index, needs_sheet_sync, sheet_excluded, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               eventId,
@@ -728,6 +731,7 @@ export function restoreWorkspaceBackupSnapshot(
               g.reminder1At ? String(g.reminder1At) : null,
               g.reminder2At ? String(g.reminder2At) : null,
               g.reminder3At ? String(g.reminder3At) : null,
+              g.reminder4At ? String(g.reminder4At) : null,
               String(g.checkinMsgStatus ?? 'not_sent'),
               g.checkinMsgAt ? String(g.checkinMsgAt) : null,
               String(g.thankyouStatus ?? 'not_sent'),

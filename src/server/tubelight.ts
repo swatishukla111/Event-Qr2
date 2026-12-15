@@ -586,13 +586,20 @@ export async function sendWhatsAppTemplate(
 
   const headerDisabled = spec?.headerFormat === 'NONE' || spec?.headerFormat === 'TEXT';
   let headerParams = !headerDisabled && params.headerImageUrl ? [params.headerImageUrl] : [];
+  // A template saved in Tubelight under another language code (for example en_US) is sent with that code,
+  // otherwise WhatsApp says the template does not exist.
+  const wantedLanguage = params.language.trim() || 'en';
+  const sendLanguage =
+    spec?.language && spec.language.trim() && spec.language.trim().toLowerCase() !== wantedLanguage.toLowerCase()
+      ? spec.language.trim()
+      : wantedLanguage;
 
   const doPost = async (accessToken: string) => {
     const payload = {
       to: [params.toPhone],
       message: {
         template_name: params.templateName.trim(),
-        language: params.language.trim() || 'en',
+        language: sendLanguage,
         type: 'template',
         body_params: bodyParams,
         header_params: headerParams,
