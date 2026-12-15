@@ -33,6 +33,7 @@ export function Reminder4Panel({
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
+  const [testPhone, setTestPhone] = useState('');
 
   const load = useCallback(
     async (keepTyped: boolean) => {
@@ -112,6 +113,26 @@ export function Reminder4Panel({
     }
   };
 
+  const sendTest = async () => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${eventId}/test-template`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'reminder_4', phone: testPhone.trim(), sampleName: 'Dr. Ananya Deshmukh' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) throw new Error(data.error || data.message || 'Test message failed.');
+      setNotice(data.message || 'Test Reminder 4 sent to ' + testPhone.trim() + '.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Test message failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const savedTemplate = info?.reminder4Template ?? '';
 
   return (
@@ -169,6 +190,25 @@ export function Reminder4Panel({
                 </button>
               </div>
               {touched && <p className="text-[11px] text-[#d24a00]">Not saved yet. Press Save.</p>}
+              {savedTemplate && !touched && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="tel"
+                    value={testPhone}
+                    onChange={(e) => setTestPhone(e.target.value)}
+                    placeholder="Test 10-digit number"
+                    className="flex-1 min-w-[150px] px-3 py-1.5 rounded-xl border border-[#e0e4ea] text-xs font-mono-num"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !testPhone.trim()}
+                    onClick={() => void sendTest()}
+                    className="px-4 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-xs font-label cursor-pointer disabled:opacity-50"
+                  >
+                    Test Reminder 4
+                  </button>
+                </div>
+              )}
               {savedTemplate && !touched && (
                 <div className="flex flex-wrap items-center gap-2">
                   <select
