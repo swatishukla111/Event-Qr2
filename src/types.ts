@@ -34,6 +34,7 @@ export type SendKind =
   | 'reminder_1'
   | 'reminder_2'
   | 'reminder_3'
+  | 'reminder_4'
   | 'checkin_msg'
   | 'thankyou';
 
@@ -266,6 +267,7 @@ export interface SendBatchItem {
     | 'reminder_1'
     | 'reminder_2'
     | 'reminder_3'
+    | 'reminder_4'
     | 'checkin_msg'
     | 'thankyou';
   status: 'running' | 'stopped' | 'paused_cap' | 'completed';
@@ -328,6 +330,7 @@ export interface OrganiserInfo {
   hasEvents: boolean;
   totalGuests?: number;
   isPristineDefault?: boolean;
+  needsCloudRestore?: boolean;
   missingSecrets?: string[];
   cloudBackupStatus?: CloudBackupStatus;
   secretsConfiguredInEnv: {

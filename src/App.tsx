@@ -87,7 +87,8 @@ function OrganiserWorkspace() {
       let loadedEvents: EventItem[] = evRes.ok ? (evData.events ?? []) : [];
 
       const isEditor = meData.role !== 'viewer';
-      const shouldCheckRestore = isEditor && (loadedEvents.length === 0 || Boolean(meData.isPristineDefault));
+      const shouldCheckRestore =
+        isEditor && (loadedEvents.length === 0 || Boolean(meData.isPristineDefault) || Boolean(meData.needsCloudRestore));
       if (shouldCheckRestore) {
         try {
           const restored = await restoreFromFirestoreIfNeeded(activeUser, {
@@ -106,8 +107,20 @@ function OrganiserWorkspace() {
               loadedEvents = evData2.events ?? [];
             }
           }
+          if (meData.needsCloudRestore) {
+            await apiFetch('/api/organiser/cloud-restore-checked', {
+              method: 'POST',
+              body: JSON.stringify({ outcome: 'done' }),
+            }).catch(() => {});
+          }
         } catch (restoreErr) {
           console.warn('Firestore backup check skipped:', restoreErr);
+          if (meData.needsCloudRestore) {
+            await apiFetch('/api/organiser/cloud-restore-checked', {
+              method: 'POST',
+              body: JSON.stringify({ outcome: 'error' }),
+            }).catch(() => {});
+          }
         }
       }
 
