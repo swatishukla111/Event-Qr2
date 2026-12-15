@@ -74,6 +74,7 @@ import {
   isCloudRestorePending,
   markCloudRestoreChecked,
   noteCloudRestoreError,
+  applyDefaultAndheriSheet,
 } from '../src/server/db.ts';
 import { sendReminderToGuest as sendReminderToGuest4 } from '../src/server/workers.ts';
 import { importPreviousToolCsv } from '../src/server/legacyImport.ts';
@@ -4608,6 +4609,29 @@ describe('Reminder 4 and keeping everything after a restart', () => {
     } finally {
       if (before === undefined) delete process.env['K_SERVICE'];
       else process.env['K_SERVICE'] = before;
+      db.close();
+    }
+  });
+});
+
+describe('Default Google Sheet comes back after the saved copy is restored', () => {
+  it('fills the default sheet for a restored Andheri event saved under a longer name, and leaves a chosen sheet alone', () => {
+    const db = createDatabase(':memory:');
+    try {
+      const ev = ensureDefaultEvent(db);
+      // As after a restore of a copy that had no sheet saved, under a longer event code
+      db.prepare("UPDATE events SET slug = 'sso-andheri-centre-opening', sheet_id = '', sheet_tab = 'qr_invite' WHERE id = ?").run(ev.id);
+      applyDefaultAndheriSheet(db);
+      const row = db.prepare('SELECT sheet_id, sheet_tab FROM events WHERE id = ?').get(ev.id) as { sheet_id: string; sheet_tab: string };
+      expect(row.sheet_id).toBe('10F7e5vSKGvNKgHgP1TmmSi_8dA_WrjwOx7j0dIPDgNY');
+      expect(row.sheet_tab).toBe('Sheet1');
+
+      db.prepare("UPDATE events SET sheet_id = 'my-own-sheet', sheet_tab = 'Guests' WHERE id = ?").run(ev.id);
+      applyDefaultAndheriSheet(db);
+      const kept = db.prepare('SELECT sheet_id, sheet_tab FROM events WHERE id = ?').get(ev.id) as { sheet_id: string; sheet_tab: string };
+      expect(kept.sheet_id).toBe('my-own-sheet');
+      expect(kept.sheet_tab).toBe('Guests');
+    } finally {
       db.close();
     }
   });
