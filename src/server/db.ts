@@ -1012,3 +1012,50 @@ export function ensureDefaultEvent(db: Database.Database): EventRow {
 export function ensureGuestNameExact(name: string): string {
   return cleanGuestName(name);
 }
+
+// ---------------------------------------------------------------------------
+// Per-event extras kept in the settings table (so they are part of the cloud copy)
+// ---------------------------------------------------------------------------
+export const DEFAULT_THANKYOU_AUTO_HOURS = 8;
+
+export interface EventExtras {
+  /** Public walk-in registration form is open */
+  walkinOpen: boolean;
+  /** Send the Thank-you message this many hours after check-in (0 = never automatically) */
+  thankyouAutoHours: number;
+}
+
+function readSettingValue(db: Database.Database, key: string): string | undefined {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
+  return row?.value;
+}
+
+function writeSettingValue(db: Database.Database, key: string, value: string): void {
+  db.prepare(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).run(key, value, nowUtcIso());
+}
+
+export function getEventExtras(db: Database.Database, eventSlug: string): EventExtras {
+  const hoursRaw = readSettingValue(db, `thankyou_auto_hours:${eventSlug}`);
+  const hours = hoursRaw === undefined ? DEFAULT_THANKYOU_AUTO_HOURS : Number(hoursRaw);
+  return {
+    walkinOpen: readSettingValue(db, `walkin_open:${eventSlug}`) === '1',
+    thankyouAutoHours: Number.isFinite(hours) && hours >= 0 ? Math.min(72, Math.floor(hours)) : DEFAULT_THANKYOU_AUTO_HOURS,
+  };
+}
+
+export function saveEventExtras(db: Database.Database, eventSlug: string, next: Partial<EventExtras>): EventExtras {
+  if (typeof next.walkinOpen === 'boolean') {
+    writeSettingValue(db, `walkin_open:${eventSlug}`, next.walkinOpen ? '1' : '0');
+  }
+  if (typeof next.thankyouAutoHours === 'number' && Number.isFinite(next.thankyouAutoHours)) {
+    writeSettingValue(
+      db,
+      `thankyou_auto_hours:${eventSlug}`,
+      String(Math.max(0, Math.min(72, Math.floor(next.thankyouAutoHours)))),
+    );
+  }
+  return getEventExtras(db, eventSlug);
+}

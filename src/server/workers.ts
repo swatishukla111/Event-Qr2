@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import {
   claimPassForYes,
+  getEventExtras,
   logActivity,
   notifyCloudDirty,
   parseEventPassLayout,
@@ -1103,6 +1104,71 @@ export async function sendThankyouToGuest(
   return { ok: false, error: result.friendlyError, limitReached: result.limitReached };
 }
 
+/**
+ * Sends the Thank-you message by itself to guests who checked in the chosen number of hours ago.
+ * Only when a Thank-you template is set for the event. Each guest gets it once.
+ * Check-ins older than 2 days are left alone, so old imported history never triggers messages.
+ */
+export async function processAutoThankyou(
+  db: Database.Database,
+  baseUrl: string,
+  nowMs = Date.now(),
+): Promise<{ sent: number; failed: number }> {
+  let sent = 0;
+  let failed = 0;
+  const events = db
+    .prepare("SELECT * FROM events WHERE TRIM(COALESCE(template_thankyou, '')) != '' AND status != 'draft'")
+    .all() as EventRow[];
+
+  for (const event of events) {
+    const hours = getEventExtras(db, event.slug).thankyouAutoHours;
+    if (hours <= 0) continue;
+    const dueBefore = new Date(nowMs - hours * 60 * 60 * 1000).toISOString();
+    const notOlderThan = new Date(nowMs - 48 * 60 * 60 * 1000).toISOString();
+    const due = db
+      .prepare(
+        `SELECT * FROM guests
+         WHERE event_id = ?
+           AND checked_in_at IS NOT NULL
+           AND checked_in_at <= ?
+           AND checked_in_at >= ?
+           AND (thankyou_status = 'not_sent' OR thankyou_status IS NULL OR thankyou_status = '')
+         ORDER BY checked_in_at ASC
+         LIMIT 25`,
+      )
+      .all(event.id, dueBefore, notOlderThan) as GuestRow[];
+
+    for (const guest of due) {
+      // Claim first, so a manual Thank-you batch running at the same moment cannot send a second copy
+      const claim = db
+        .prepare(
+          `UPDATE guests SET thankyou_status = 'queued', updated_at = ?
+           WHERE id = ? AND (thankyou_status = 'not_sent' OR thankyou_status IS NULL OR thankyou_status = '')`,
+        )
+        .run(nowUtcIso(), guest.id);
+      if (claim.changes !== 1) continue;
+
+      const outcome = await sendThankyouToGuest(db, event, guest, baseUrl);
+      if (outcome.ok) {
+        sent++;
+      } else {
+        failed++;
+        if (outcome.limitReached) break;
+      }
+    }
+    if (sent + failed > 0) {
+      logActivity(
+        db,
+        event.id,
+        'automatic',
+        'thankyou_auto',
+        `Automatic Thank-you (${hours} hours after check-in): ${sent} sent, ${failed} failed.`,
+      );
+    }
+  }
+  return { sent, failed };
+}
+
 export function computeWebhookEventHash(payload: unknown): string {
   const signals = extractWebhookSignals(payload);
   // If provider supplies stable event/message IDs + status/text, include them; otherwise hash full canonical JSON
@@ -1704,6 +1770,20 @@ export function startBackgroundWorkers(db: Database.Database, baseUrlResolver: (
       batchBusy = false;
     }
   }, 1000);
+
+  // 1b. Automatic Thank-you some hours after check-in (checked every 5 minutes)
+  let autoThankyouBusy = false;
+  setInterval(async () => {
+    if (autoThankyouBusy) return;
+    autoThankyouBusy = true;
+    try {
+      await processAutoThankyou(db, baseUrlResolver());
+    } catch (err) {
+      console.error('Automatic Thank-you worker error:', err);
+    } finally {
+      autoThankyouBusy = false;
+    }
+  }, 5 * 60 * 1000);
 
   // 2. Pass-on-Yes retry worker (6 retries, >= 60s apart)
   setInterval(async () => {

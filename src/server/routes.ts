@@ -4,6 +4,7 @@ import ExcelJS from 'exceljs';
 import express, { type Request, type Response } from 'express';
 import multer from 'multer';
 import Papa from 'papaparse';
+import QRCode from 'qrcode';
 import {
   checkPinRateLimit,
   clearPinAttempts,
@@ -29,6 +30,8 @@ import {
 import {
   DEFAULT_SCANNER_PIN,
   applyDefaultAndheriSheet,
+  getEventExtras,
+  saveEventExtras,
   isDefaultAndheriSheetId,
   claimCheckinMsgForGuest,
   generateBridgeToken,
@@ -656,6 +659,198 @@ export function registerAppRoutes(
         status: ev.status,
       },
     });
+  });
+
+  // --------------------------------------------------------------------------
+  // PUBLIC WALK-IN REGISTRATION (guests who were not on the list)
+  // A QR code at the venue opens /register/<event>. The guest types name, WhatsApp number and
+  // hospital/organisation; they are added to the guest list as "Yes" and get their QR pass on WhatsApp.
+  // Off until an organiser switches it on for the event.
+  // --------------------------------------------------------------------------
+  const walkinLimiter = createRateLimiter(60, 10 * 60_000);
+  const WALKIN_MAX_PER_DAY = 1000;
+
+  app.get('/api/public/events/:slug/register-info', publicPassLimiter, (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db.prepare('SELECT * FROM events WHERE slug = ?').get(slug) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+    res.json({
+      eventName: ev.name,
+      venueName: ev.venue_name,
+      open: getEventExtras(db, ev.slug).walkinOpen && ev.status !== 'closed',
+    });
+  });
+
+  app.get('/api/public/events/:slug/register-qr.png', publicPassLimiter, async (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db.prepare('SELECT slug FROM events WHERE slug = ?').get(slug) as { slug: string } | undefined;
+    if (!ev) {
+      res.status(404).send('Not found');
+      return;
+    }
+    try {
+      const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+      const png = await QRCode.toBuffer(`${baseUrl}/register/${encodeURIComponent(ev.slug)}`, {
+        errorCorrectionLevel: 'M',
+        margin: 3,
+        width: 900,
+      });
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(png);
+    } catch {
+      res.status(500).send('Could not draw the QR code');
+    }
+  });
+
+  app.post('/api/public/events/:slug/register', walkinLimiter, async (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const ev = db.prepare('SELECT * FROM events WHERE slug = ?').get(slug) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+    if (!getEventExtras(db, ev.slug).walkinOpen || ev.status === 'closed') {
+      res.status(403).json({ error: 'Registration is not open for this event. Please speak to the reception desk.' });
+      return;
+    }
+    if (!secrets.passIdSecret) {
+      res.status(503).json({ error: 'Registration is not available right now. Please speak to the reception desk.' });
+      return;
+    }
+
+    const name = cleanGuestName(req.body?.name ?? '');
+    const organisation = String(req.body?.organisation ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Please type your full name.' });
+      return;
+    }
+    if (!organisation) {
+      res.status(400).json({ error: 'Please type your hospital or organisation.' });
+      return;
+    }
+    const cleaned = cleanPhoneNumber(String(req.body?.phone ?? ''));
+    if (!cleaned.ok) {
+      res.status(400).json({ error: 'Please type a valid 10-digit WhatsApp number.' });
+      return;
+    }
+
+    const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+    const now = nowUtcIso();
+
+    // Same WhatsApp number already on the list: never add a second entry
+    let guest = db
+      .prepare('SELECT * FROM guests WHERE event_id = ? AND phone = ? ORDER BY id ASC LIMIT 1')
+      .get(ev.id, cleaned.phone) as GuestRow | undefined;
+    const alreadyOnList = Boolean(guest);
+
+    if (!guest) {
+      const dayStart = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const recent = db
+        .prepare("SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ? AND remarks LIKE 'Walk-in%' AND created_at >= ?")
+        .get(ev.id, dayStart) as { cnt: number };
+      if (recent.cnt >= WALKIN_MAX_PER_DAY) {
+        res.status(429).json({ error: 'Registration is busy. Please speak to the reception desk.' });
+        return;
+      }
+
+      const { passId, attempt } = generateUniquePassIdForEvent(
+        db,
+        secrets.passIdSecret,
+        ev.id,
+        ev.pass_prefix,
+        name,
+        cleaned.phone,
+      );
+      const info = db
+        .prepare(
+          `INSERT INTO guests
+           (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, needs_sheet_sync, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        )
+        .run(ev.id, name, cleaned.phone, cleaned.last10, passId, attempt, `Walk-in · ${organisation}`, now, now);
+      guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(info.lastInsertRowid)) as GuestRow;
+      logActivity(
+        db,
+        ev.id,
+        'walk-in form',
+        'guest_added',
+        `Walk-in registration: added "${name}" (${cleaned.phone}), ${organisation}.`,
+      );
+    }
+
+    const passAlreadySent = ['sent', 'delivered', 'read', 'practice'].includes(String(guest.pass_status ?? ''));
+    if (passAlreadySent) {
+      scheduleImmediateSheetSync(db, ev.id, secrets.passIdSecret, guest.id, 'walkin_repeat');
+      res.json({
+        ok: true,
+        alreadyRegistered: true,
+        passSent: true,
+        name: guest.name,
+        passId: guest.pass_id,
+        message: 'You are already registered. Your QR pass was sent to this WhatsApp number earlier.',
+      });
+      return;
+    }
+
+    const outcome = await applyGuestRsvpDecision(db, ev, guest, 'yes', baseUrl, {
+      actor: 'walk-in form',
+      sourceLabel: 'Walk-in registration',
+      ignoreQrOnYesSetting: true,
+    });
+    scheduleImmediateSheetSync(db, ev.id, secrets.passIdSecret, guest.id, 'walkin_registered');
+
+    res.status(alreadyOnList ? 200 : 201).json({
+      ok: true,
+      alreadyRegistered: alreadyOnList,
+      passSent: outcome.passOk,
+      name: guest.name,
+      passId: guest.pass_id,
+      message: outcome.passOk
+        ? 'You are registered. Your QR pass has been sent to your WhatsApp.'
+        : 'You are registered. If your QR pass does not arrive on WhatsApp in a minute, show this Pass ID at the reception desk.',
+    });
+  });
+
+  // Organiser switches for the walk-in form and the automatic Thank-you
+  app.get('/api/organiser/events/:id/extras', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(req.params.id)) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+    const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+    res.json({
+      ...getEventExtras(db, ev.slug),
+      registerUrl: `${baseUrl}/register/${encodeURIComponent(ev.slug)}`,
+      registerQrUrl: `${baseUrl}/api/public/events/${encodeURIComponent(ev.slug)}/register-qr.png`,
+      thankyouTemplateSet: Boolean((ev.template_thankyou || '').trim()),
+      checkinMessageOn: ev.send_on_checkin === 1 && Boolean((ev.template_checkin || '').trim()),
+    });
+  });
+
+  app.post('/api/organiser/events/:id/extras', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(req.params.id)) as EventRow | undefined;
+    if (!ev) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+    const next = saveEventExtras(db, ev.slug, {
+      walkinOpen: typeof req.body?.walkinOpen === 'boolean' ? req.body.walkinOpen : undefined,
+      thankyouAutoHours: typeof req.body?.thankyouAutoHours === 'number' ? req.body.thankyouAutoHours : undefined,
+    });
+    logActivity(
+      db,
+      ev.id,
+      req.organiser!.email,
+      'settings_updated',
+      `Walk-in registration ${next.walkinOpen ? 'ON' : 'OFF'}; automatic Thank-you ${next.thankyouAutoHours > 0 ? `${next.thankyouAutoHours} hours after check-in` : 'OFF'}.`,
+    );
+    notifyCloudDirty(db);
+    res.json(next);
   });
 
   app.post('/api/scan/:slug/login', scannerLimiter, (req: Request, res: Response) => {
