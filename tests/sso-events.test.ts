@@ -65,6 +65,7 @@ import {
   refreshServerSheetsAccess,
 } from '../src/server/sheets.ts';
 import { processAutoThankyou } from '../src/server/workers.ts';
+import { buildWorkspaceBackupSnapshot, restoreWorkspaceBackupSnapshot } from '../src/server/cloudBackup.ts';
 import { getEventExtras, saveEventExtras } from '../src/server/db.ts';
 import { importPreviousToolCsv } from '../src/server/legacyImport.ts';
 import { formatIst, parseIstTimestampToUtcIso } from '../src/server/time.ts';
@@ -4360,6 +4361,73 @@ describe('Walk-in registration form and automatic Thank-you', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       db.close();
+    }
+  });
+});
+
+describe('Organiser access stays safe after a restart of the live tool', () => {
+  it('never lets a stranger become owner by signing in first, and brings back the saved access list', async () => {
+    const hadKService = process.env['K_SERVICE'];
+    process.env['K_SERVICE'] = 'sso-events';
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    const tokenUsers: Record<string, { uid: string; email: string; email_verified: boolean }> = {
+      'tok-stranger': { uid: 'u1', email: 'stranger@gmail.com', email_verified: true },
+      'tok-owner': { uid: 'u2', email: 'shuklaswati20031@gmail.com', email_verified: true },
+      'tok-team': { uid: 'u3', email: 'team.member@gmail.com', email_verified: true },
+    };
+    registerAppRoutes(app, db, {
+      passIdSecret: 'test-access-secret',
+      webhookToken: 'test-access-webhook',
+      requireFirebaseAuth: true,
+      enforceAllowlist: true,
+      verifyIdTokenOverride: async (tok) => {
+        const found = tokenUsers[tok];
+        if (!found) throw new Error('Invalid token');
+        return found;
+      },
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+    const me = (tok: string) => fetch(`${apiBase}/api/organiser/me`, { headers: { Authorization: `Bearer ${tok}` } });
+
+    try {
+      ensureDefaultEvent(db);
+
+      // Fresh restart, empty access list: a stranger who signs in first is refused and does not become owner
+      expect((await me('tok-stranger')).status).toBe(403);
+      expect((db.prepare('SELECT COUNT(*) AS c FROM allowlist').get() as { c: number }).c).toBe(0);
+
+      // The owner gets in with full rights
+      const ownerRes = await me('tok-owner');
+      expect(ownerRes.status).toBe(200);
+      expect(((await ownerRes.json()) as { role: string }).role).toBe('owner');
+
+      // The owner gives access to a team member; it is part of the cloud copy
+      const addRes = await fetch(`${apiBase}/api/organiser/allowlist`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer tok-owner', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'team.member@gmail.com', role: 'organiser' }),
+      });
+      expect(addRes.status).toBeLessThan(300);
+      expect((await me('tok-team')).status).toBe(200);
+      const snapshot = buildWorkspaceBackupSnapshot(db);
+      expect(JSON.stringify(snapshot.allowlist)).toContain('team.member@gmail.com');
+
+      // After a restart (empty list) the saved access list comes back from the cloud copy
+      db.prepare('DELETE FROM allowlist').run();
+      expect((await me('tok-team')).status).toBe(403);
+      restoreWorkspaceBackupSnapshot(db, snapshot, { replacePristineDefault: true });
+      expect((await me('tok-team')).status).toBe(200);
+      expect((await me('tok-stranger')).status).toBe(403);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+      if (hadKService === undefined) delete process.env['K_SERVICE'];
+      else process.env['K_SERVICE'] = hadKService;
     }
   });
 });
