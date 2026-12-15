@@ -1471,6 +1471,21 @@ export async function processWebhookEvent(
          (phone, phone_last10, reply_text, intent, kind, candidate_event_ids_json, resolved, created_at)
          VALUES (?, ?, ?, ?, 'unmatched', '[]', 0, ?)`,
       ).run(phone10.length === 10 ? `91${phone10}` : phone10, phone10, signals.replyTexts[0] ?? '', intentGuess, now);
+      // Say exactly why, so the organiser knows what to fix
+      let whyNoMatch = 'this number is not in the guest list of any event (a Test message does not add a guest)';
+      for (const last10 of signals.senderPhonesLast10) {
+        const elsewhere = db
+          .prepare(
+            `SELECT e.name AS event_name, e.status AS event_status FROM guests g JOIN events e ON e.id = g.event_id
+             WHERE g.phone_last10 = ? LIMIT 1`,
+          )
+          .get(last10) as { event_name: string; event_status: string } | undefined;
+        if (elsewhere) {
+          whyNoMatch = `the number is a guest in "${elsewhere.event_name}", but that event is ${elsewhere.event_status}, not Live. Set it to Live`;
+          break;
+        }
+      }
+      if (liveEvents.length === 0) whyNoMatch = 'no event is set to Live. Set your event to Live';
       notes.push(`No live-event guest matched phone ${signals.senderPhonesLast10.join(', ')} — listed under Needs attention`);
       actions.push('Added to Needs attention (unmatched)');
       logActivity(
@@ -1478,7 +1493,7 @@ export async function processWebhookEvent(
         null,
         'webhook',
         'webhook_unmatched',
-        `Incoming reply "${signals.replyTexts[0]?.slice(0, 60)}" did not match any live guest (${signals.senderPhonesLast10.join(', ')}) — added to Needs attention.`,
+        `Incoming reply "${signals.replyTexts[0]?.slice(0, 60)}" did not match any live guest (${signals.senderPhonesLast10.join(', ')}) — added to Needs attention. Reason: ${whyNoMatch}.`,
       );
       notifyCloudDirty(db);
     } else if (!resolvedMatch) {
