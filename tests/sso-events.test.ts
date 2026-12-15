@@ -59,6 +59,10 @@ import {
   processSheetWriteQueueForEvent,
   pushUpdatesToAppsScript,
   syncGoogleSheetForEvent,
+  getEventSheetStatus,
+  clearInMemorySheetsToken,
+  getInMemorySheetsToken,
+  refreshServerSheetsAccess,
 } from '../src/server/sheets.ts';
 import { importPreviousToolCsv } from '../src/server/legacyImport.ts';
 import { formatIst, parseIstTimestampToUtcIso } from '../src/server/time.ts';
@@ -4207,4 +4211,69 @@ describe('Production hardening: allowlist RBAC, cloud restart restore, multi-liv
   });
 });
 
+describe('Permanent Google Sheet access through the tool\'s own Google account', () => {
+  it('uses the tool\'s own account only for sheets shared with it, and never outside Google Cloud Run', async () => {
+    const db = createDatabase(':memory:');
+    const realFetch = globalThis.fetch;
+    const hadKService = process.env['K_SERVICE'];
+    let sheetShared = false;
+    const calls: string[] = [];
+    try {
+      const ev = ensureDefaultEvent(db);
+      expect(ev.sheet_id).not.toBe('');
+      clearInMemorySheetsToken(ev.id); // forget any sign-in access left by earlier tests
 
+      globalThis.fetch = (async (input: unknown, init?: { headers?: Record<string, string> }) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.includes('metadata.google.internal')) {
+          expect(init?.headers?.['Metadata-Flavor']).toBe('Google');
+          if (url.endsWith('/email')) return new Response('tool-account@example.iam.gserviceaccount.com');
+          return new Response(JSON.stringify({ access_token: 'server-token-1', expires_in: 3600 }), {
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.startsWith('https://sheets.googleapis.com/')) {
+          return sheetShared
+            ? new Response(JSON.stringify({ properties: { title: 'Andheri' } }), { status: 200 })
+            : new Response(JSON.stringify({ error: { message: 'The caller does not have permission' } }), { status: 403 });
+        }
+        throw new Error(`Unexpected fetch ${url}`);
+      }) as typeof fetch;
+
+      // Not on Cloud Run: nothing is looked up, nothing changes
+      delete process.env['K_SERVICE'];
+      await refreshServerSheetsAccess(db);
+      expect(calls.length).toBe(0);
+      expect(getInMemorySheetsToken(ev.id)).toBeNull();
+
+      // On Cloud Run, sheet not shared yet: the address is shown, but no access is used
+      process.env['K_SERVICE'] = 'sso-events';
+      await refreshServerSheetsAccess(db);
+      expect(getInMemorySheetsToken(ev.id)).toBeNull();
+      let status = getEventSheetStatus(db, db.prepare('SELECT * FROM events WHERE id = ?').get(ev.id) as EventRow);
+      expect(status.permanentAccountEmail).toBe('tool-account@example.iam.gserviceaccount.com');
+      expect(status.permanentAccessActive).toBe(false);
+
+      // Sheet shared with the tool's account: permanent access switches on and the old warning clears
+      db.prepare("UPDATE events SET sheet_permission_lost = 1, sheet_last_error = 'old' WHERE id = ?").run(ev.id);
+      sheetShared = true;
+      await refreshServerSheetsAccess(db);
+      expect(getInMemorySheetsToken(ev.id)).toBe('server-token-1');
+      const after = db.prepare('SELECT * FROM events WHERE id = ?').get(ev.id) as EventRow;
+      expect(after.sheet_permission_lost).toBe(0);
+      status = getEventSheetStatus(db, after);
+      expect(status.permanentAccessActive).toBe(true);
+
+      // Sharing removed again: access stops being used
+      sheetShared = false;
+      await refreshServerSheetsAccess(db);
+      expect(getInMemorySheetsToken(ev.id)).toBeNull();
+    } finally {
+      globalThis.fetch = realFetch;
+      if (hadKService === undefined) delete process.env['K_SERVICE'];
+      else process.env['K_SERVICE'] = hadKService;
+      db.close();
+    }
+  });
+});
