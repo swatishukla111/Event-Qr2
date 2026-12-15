@@ -661,6 +661,7 @@ export function registerAppRoutes(
             await loadSavedCopyByItself(baseUrl).catch(() => false);
             return; // handled by loadSavedCopyByItself, or later when the dashboard loads the saved copy
           }
+          if (heldWebhookIds.size > 0) await processHeldWebhooks(baseUrl);
           await processWebhookEvent(db, webhookId, baseUrl);
         })().catch((err) => console.error('[webhook] failed:', err instanceof Error ? err.message : err));
       });
@@ -5249,6 +5250,10 @@ export function registerAppRoutes(
   app.post('/api/organiser/cloud-restore-checked', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
     if (req.body?.outcome === 'error') noteCloudRestoreError(db);
     else markCloudRestoreChecked(db);
+    if (!isCloudRestorePending(db)) {
+      // replies that were waiting for the saved guest list can be handled now
+      void processHeldWebhooks(getPublicBaseUrl(`${req.protocol}://${req.get('host')}`)).catch(() => {});
+    }
     res.json({ ok: true, needsCloudRestore: isCloudRestorePending(db) });
   });
 
