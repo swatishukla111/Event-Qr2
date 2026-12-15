@@ -1324,6 +1324,7 @@ export function registerAppRoutes(
 
     db.prepare('UPDATE allowlist SET role = ? WHERE email = ?').run(rawRole, email);
     logActivity(db, null, req.organiser!.email, 'allowlist_updated', `Updated role for ${email} to "${rawRole}".`);
+    notifyCloudDirty(db);
     res.json({ ok: true, email, role: rawRole });
   });
 
@@ -1350,6 +1351,7 @@ export function registerAppRoutes(
 
     db.prepare('DELETE FROM allowlist WHERE email = ?').run(email);
     logActivity(db, null, req.organiser!.email, 'allowlist_removed', `Removed ${email} from the allowlist.`);
+    notifyCloudDirty(db);
     res.json({ ok: true });
   });
 
