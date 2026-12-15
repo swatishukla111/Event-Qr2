@@ -37,6 +37,7 @@ import {
   auth,
   authorizeGoogleSheets,
   clearCachedSheetsAccessToken,
+  forceSheetsConsentNextTime,
   getCachedSheetsAccessToken,
 } from '../lib/firebase.ts';
 import { backupSnapshotToFirestore, deleteEventBackupFromFirestore } from '../lib/firestoreBackup.ts';
@@ -2133,7 +2134,10 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
 
       const hasSavedAppsScript = Boolean(draftAppsScriptUrl || savedAppsScriptUrl);
       let token = getCachedSheetsAccessToken();
-      if (!token && (!hasSavedAppsScript || (promptAuthIfMissing && nextSheetId))) {
+      // Permanent saving is on for this same sheet: no Google sign-in window is needed at all
+      const permanentReady =
+        Boolean(currentEvent.sheetStatus?.permanentAccessActive) && nextSheetId === currentEvent.sheetId;
+      if (!token && !permanentReady && (!hasSavedAppsScript || (promptAuthIfMissing && nextSheetId))) {
         try {
           token = await authorizeGoogleSheets();
           setSheetsTokenReady(true);
@@ -2142,7 +2146,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         }
       }
 
-      if (!token && !hasSavedAppsScript) {
+      if (!token && !hasSavedAppsScript && !permanentReady) {
         const msg = 'Click "Connect Google Sheet" to sign in and grant spreadsheet access.';
         setSheetsStatusMsg(msg);
         setSheetModalError(msg);
@@ -2186,6 +2190,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             throw new Error(`Google sign-in token was rejected (${googleMsg}). Please sign in again.`);
           }
           if (probeRes.status === 403 && googleMsg.toLowerCase().includes('insufficient')) {
+            forceSheetsConsentNextTime();
             clearCachedSheetsAccessToken();
             setSheetsTokenReady(false);
             throw new Error(
@@ -2216,6 +2221,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
 
       const data = await res.json().catch(() => ({} as Record<string, unknown>));
       if (res.status === 401) {
+        forceSheetsConsentNextTime();
         clearCachedSheetsAccessToken();
         setSheetsTokenReady(false);
         const serverErr = typeof data.error === 'string' && data.error.trim() ? data.error : '';
