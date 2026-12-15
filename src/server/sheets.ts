@@ -441,7 +441,51 @@ function pickMonotonicReminderCell(existingCell: string, expectedCell: string): 
   return expectedCell;
 }
 
-export async function syncGoogleSheetForEvent(
+type SheetSyncResult = Awaited<ReturnType<typeof runGoogleSheetSyncForEvent>>;
+
+// One sheet sync at a time per event. Overlapping syncs (button press + background writer + a new reply)
+// used to run side by side, each re-reading and re-writing the whole sheet, which made connecting and
+// syncing very slow. Now a sync that arrives while one is running waits for it and shares one follow-up run.
+const sheetSyncRunning = new Map<number, Promise<unknown>>();
+const sheetSyncWaiting = new Map<number, Promise<SheetSyncResult>>();
+
+export function syncGoogleSheetForEvent(
+  db: Database.Database,
+  event: EventRow,
+  accessToken: string,
+  passIdSecret: string,
+  actor: string,
+  options?: { assumeAllInvited?: boolean },
+): Promise<SheetSyncResult> {
+  const running = sheetSyncRunning.get(event.id);
+  const start = (): Promise<SheetSyncResult> => {
+    // Always work from the newest saved event details
+    const fresh = (db.prepare('SELECT * FROM events WHERE id = ?').get(event.id) as EventRow | undefined) ?? event;
+    const run = runGoogleSheetSyncForEvent(db, fresh, accessToken, passIdSecret, actor, options);
+    const tracked = run.finally(() => {
+      if (sheetSyncRunning.get(event.id) === tracked) sheetSyncRunning.delete(event.id);
+    });
+    sheetSyncRunning.set(event.id, tracked);
+    tracked.catch(() => {});
+    return run;
+  };
+  if (!running) return start();
+
+  // A plain background sync can share the follow-up run that is already waiting
+  const waiting = sheetSyncWaiting.get(event.id);
+  if (waiting && !options?.assumeAllInvited) return waiting;
+  const next = running
+    .catch(() => {})
+    .then(() => {
+      if (sheetSyncWaiting.get(event.id) === next) sheetSyncWaiting.delete(event.id);
+      return start();
+    });
+  if (!options?.assumeAllInvited) sheetSyncWaiting.set(event.id, next);
+  next.catch(() => {});
+  return next;
+}
+
+async function runGoogleSheetSyncForEvent(
   db: Database.Database,
   event: EventRow,
   accessToken: string,
@@ -602,6 +646,11 @@ export async function syncGoogleSheetForEvent(
   const matchedGuestIds = new Set<number>();
   const rowMapping = new Map<number, GuestRow>();
 
+  // All guest-list changes of this pass are saved in one go (much faster than one save per row)
+  const removedOrExcludedIds = new Set<number>();
+  const ownsTransaction = !db.inTransaction;
+  if (ownsTransaction) db.exec('BEGIN');
+  try {
   for (let r = 1; r < rows.length; r++) {
     const rowArr = rows[r] ?? [];
     const rawName = cleanGuestName(rowArr[nameColIdx] ?? '');
@@ -796,7 +845,6 @@ export async function syncGoogleSheetForEvent(
 
   // Safety rule: row removed from sheet removes guest from tool if untouched,
   // or excludes them from re-appearing in the sheet if invites/passes were already sent.
-  const removedOrExcludedIds = new Set<number>();
   const lastSyncIso = event.sheet_last_sync_at || '';
   const sheetHasExistingRows = matchedGuestIds.size > 0 || rows.length > 1;
   for (const g of existingGuests) {
@@ -820,6 +868,11 @@ export async function syncGoogleSheetForEvent(
         g.id,
       );
     }
+  }
+    if (ownsTransaction) db.exec('COMMIT');
+  } catch (err) {
+    if (ownsTransaction && db.inTransaction) db.exec('ROLLBACK');
+    throw err;
   }
 
   // Flow 2: Update matching rows in sheet whenever ANY mirrored cell differs or needs_sheet_sync is set
@@ -900,9 +953,11 @@ export async function syncGoogleSheetForEvent(
     mirrored++;
   }
 
-  // Batch writes in chunks of 500 cell updates to remain reliable on 20k+ rows
-  for (let i = 0; i < batchData.length; i += 500) {
-    const chunk = batchData.slice(i, i + 500);
+  // Write in large batches: 1,400 guests go in 2-3 requests instead of 30 (each request costs seconds
+  // and counts against Google's per-minute limit)
+  const CELL_BATCH = 8000;
+  for (let i = 0; i < batchData.length; i += CELL_BATCH) {
+    const chunk = batchData.slice(i, i + CELL_BATCH);
     const batchRes = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values:batchUpdate`,
       {
@@ -915,7 +970,7 @@ export async function syncGoogleSheetForEvent(
           valueInputOption: 'USER_ENTERED',
           data: chunk,
         }),
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(90000),
       },
     );
     if (!batchRes.ok) {
@@ -953,9 +1008,10 @@ export async function syncGoogleSheetForEvent(
     });
 
     let nextSheetRow = rows.length + 1;
-    for (let i = 0; i < rowsToAppend.length; i += 500) {
-      const chunkRows = rowsToAppend.slice(i, i + 500);
-      const chunkGuests = toolOnlyGuests.slice(i, i + 500);
+    const ROW_BATCH = 5000;
+    for (let i = 0; i < rowsToAppend.length; i += ROW_BATCH) {
+      const chunkRows = rowsToAppend.slice(i, i + ROW_BATCH);
+      const chunkGuests = toolOnlyGuests.slice(i, i + ROW_BATCH);
       const appendRes = await fetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(`'${tab}'!A1`)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
         {
@@ -965,7 +1021,7 @@ export async function syncGoogleSheetForEvent(
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ values: chunkRows }),
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(90000),
         },
       );
       if (!appendRes.ok) {
