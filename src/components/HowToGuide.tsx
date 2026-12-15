@@ -138,7 +138,12 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
     {
       num: '10',
       title: 'Track live arrivals & send Thank-you messages',
-      body: 'Monitor real-time conversion funnels and arrival velocity on the Analytics Dashboard, then send post-event Thank-you messages to checked-in doctors (recorded in the "Thank-you Sent" sheet column).',
+      body: 'Monitor real-time conversion funnels and arrival velocity on the Analytics Dashboard. The Thank-you message goes by itself 8 hours after each guest checks in, once the Thank-you template name is added in Settings (you can change the hours or switch it off there).',
+    },
+    {
+      num: '11',
+      title: 'Guests who are not on the list (walk-in registration)',
+      body: 'In Settings, open "Walk-in registration & automatic messages" and switch the form on. Print the QR shown there and keep it at reception. A guest scans it, types name, WhatsApp number and hospital / organisation, is added to the guest list and Google Sheet (marked "Walk-in"), and gets a QR pass on WhatsApp by itself. Then check them in at the door like everyone else. Switch the form off after the event.',
     },
   ];
 
@@ -191,7 +196,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
         <p className="font-label text-xs text-[#4e0e96] mb-2">Organiser guide</p>
         <h1 className="text-3xl text-[#2e2145] mb-2">How to run an event</h1>
         <p className="text-[16px] text-[#4a3a68]">
-          Specialised cancer care, shaped around you. Follow these ten calm steps from sign-in to reception check-in for <strong className="text-[#2e2145]">{eventName}</strong>. The Google Apps Script at the bottom is optional.
+          Specialised cancer care, shaped around you. Follow these eleven calm steps from sign-in to reception check-in for <strong className="text-[#2e2145]">{eventName}</strong>. The Google Apps Script at the bottom is optional.
         </p>
       </div>
 

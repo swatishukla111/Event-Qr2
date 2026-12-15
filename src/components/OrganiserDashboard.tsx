@@ -57,6 +57,7 @@ import type {
 } from '../types.ts';
 import { AnalyticsDashboard } from './AnalyticsDashboard.tsx';
 import { FirstRunSetup } from './FirstRunSetup.tsx';
+import { EventExtrasPanel } from './EventExtrasPanel.tsx';
 import { HowToGuide } from './HowToGuide.tsx';
 import { PassLayoutEditor } from './PassLayoutEditor.tsx';
 import { SsoLogo } from './SsoLogo.tsx';
@@ -5771,6 +5772,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             </div>
 
             <div className="space-y-6">
+              {currentEvent && <EventExtrasPanel eventId={currentEvent.id} isViewer={isViewer} />}
+
               <div className="sso-panel p-6 sm:p-8 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="space-y-1">
