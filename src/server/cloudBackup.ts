@@ -67,6 +67,7 @@ const EXCLUDED_SETTING_KEYS = new Set([
   'cloud_unsaved_count',
   'cloud_restore_checked',
   'cloud_restore_error_count',
+  'cloud_restore_first_error_ms',
 ]);
 
 function setSetting(db: Database.Database, key: string, value: string): void {

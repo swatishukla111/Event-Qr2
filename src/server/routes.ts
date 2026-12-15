@@ -1056,7 +1056,12 @@ export function registerAppRoutes(
         if (guestRow) {
           const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
           setImmediate(() => {
-            void sendCheckinMessageToGuest(db, ev, guestRow, baseUrl);
+            sendCheckinMessageToGuest(db, ev, guestRow, baseUrl).catch((err) => {
+              // never leave the guest stuck half-way: mark it failed so it can be sent again
+              db.prepare(
+                "UPDATE guests SET checkin_msg_status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND checkin_msg_status = 'claiming'",
+              ).run(String(err instanceof Error ? err.message : err).slice(0, 300), nowUtcIso(), guestRow.id);
+            });
           });
         }
       }
@@ -1426,6 +1431,14 @@ export function registerAppRoutes(
   });
 
   app.patch('/api/organiser/events/:id', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
+    if (isCloudRestorePending(db)) {
+      // Saving now could hide the saved copy. Ask the page to load the saved copy first.
+      res.status(409).json({
+        error: 'Your saved data is still loading. Refresh this page, wait a few seconds, then save again.',
+        needsCloudRestore: true,
+      });
+      return;
+    }
     const id = Number(req.params.id);
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as EventRow | undefined;
     if (!ev) {
@@ -3639,7 +3652,7 @@ export function registerAppRoutes(
     }
 
     db.prepare(
-      'UPDATE guests SET checked_in_at = NULL, checked_in_by = NULL, needs_sheet_sync = 1, updated_at = ? WHERE id = ?',
+      "UPDATE guests SET checked_in_at = NULL, checked_in_by = NULL, checkin_msg_status = CASE WHEN checkin_msg_status = 'claiming' THEN 'not_sent' ELSE checkin_msg_status END, needs_sheet_sync = 1, updated_at = ? WHERE id = ?",
     ).run(nowUtcIso(), guestId);
     logActivity(
       db,
@@ -3686,7 +3699,12 @@ export function registerAppRoutes(
         if (guestRow) {
           const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
           setImmediate(() => {
-            void sendCheckinMessageToGuest(db, ev, guestRow, baseUrl);
+            sendCheckinMessageToGuest(db, ev, guestRow, baseUrl).catch((err) => {
+              // never leave the guest stuck half-way: mark it failed so it can be sent again
+              db.prepare(
+                "UPDATE guests SET checkin_msg_status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND checkin_msg_status = 'claiming'",
+              ).run(String(err instanceof Error ? err.message : err).slice(0, 300), nowUtcIso(), guestRow.id);
+            });
           });
         }
       }
@@ -4091,7 +4109,18 @@ export function registerAppRoutes(
       templateName = (ev.template_thankyou || '').trim();
       bodyVarsMode = normalizeBodyVars(ev.template_thankyou_body_vars, 'guest_name');
       headerUrl = buildEventInviteImageUrl(baseUrl, ev);
+    } else if (kind === 'reminder_4') {
+      const r4 = getEventExtras(db, ev.slug);
+      templateName = (r4.reminder4Template || '').trim();
+      bodyVarsMode = normalizeBodyVars(ev.template_reminder_body_vars, 'guest_name');
+      headerUrl = r4.reminder4WithQr ? samplePassUrl : buildEventInviteImageUrl(baseUrl, ev);
+    } else if (kind !== 'invite') {
+      res.status(400).json({ error: 'This kind of test message is not known.' });
+      return;
     }
+    // The organiser may be testing a name they have typed but not saved yet
+    const typedName = typeof req.body?.templateName === 'string' ? req.body.templateName.trim() : '';
+    if (typedName && kind !== 'invite_personal') templateName = typedName;
 
     if (!templateName) {
       res.status(400).json({ error: `Template name for "${kind}" is empty. Set it first.` });
@@ -4104,6 +4133,7 @@ export function registerAppRoutes(
       templateName,
       language: templateLanguage,
       headerImageUrl: headerUrl,
+      headerOptional: kind === 'checkin_msg' || kind === 'thankyou',
       practiceMode: ev.practice_mode === 1,
       bodyVarsMode,
       personalNote,
@@ -5040,11 +5070,9 @@ export function registerAppRoutes(
       ev.sheet_id = normalizedSheetId;
     }
 
-    const googleAccessToken =
-      String(req.body?.googleAccessToken ?? '').trim() ||
-      String(req.headers['x-google-access-token'] ?? '').trim() ||
-      getInMemorySheetsToken(eventId) ||
-      '';
+    const browserSheetsToken =
+      String(req.body?.googleAccessToken ?? '').trim() || String(req.headers['x-google-access-token'] ?? '').trim();
+    const googleAccessToken = browserSheetsToken || getInMemorySheetsToken(eventId) || '';
     if (!googleAccessToken) {
       if ((ev.apps_script_url ?? '').trim() && (ev.bridge_token ?? '').trim()) {
         try {
@@ -5078,7 +5106,8 @@ export function registerAppRoutes(
       return;
     }
 
-    setInMemorySheetsToken(eventId, googleAccessToken);
+    // Only a fresh token from the browser is remembered; the server's own token looks after itself
+    if (browserSheetsToken) setInMemorySheetsToken(eventId, browserSheetsToken);
     if (req.body?.autoEnableSync && ev.sheet_auto_sync !== 1) {
       db.prepare('UPDATE events SET sheet_auto_sync = 1, updated_at = ? WHERE id = ?').run(nowUtcIso(), eventId);
       ev.sheet_auto_sync = 1;

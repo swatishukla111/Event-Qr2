@@ -943,6 +943,14 @@ export async function sendReminderToGuest(
   );
 
   if (result.ok) {
+    if (wave === 4 && result.practice) {
+      db.prepare("UPDATE guests SET last_error = '', last_result = ?, updated_at = ? WHERE id = ?").run(
+        result.rawSnippet.slice(0, 300),
+        now,
+        guest.id,
+      );
+      return { ok: true };
+    }
     const waveCol =
       wave === 4 ? 'reminder_4_at' : wave === 3 ? 'reminder_3_at' : wave === 2 ? 'reminder_2_at' : 'reminder_1_at';
     db.prepare(
@@ -990,6 +998,7 @@ export async function sendCheckinMessageToGuest(
     templateName: event.template_checkin,
     language: event.template_language,
     headerImageUrl: headerUrl,
+    headerOptional: true,
     practiceMode: event.practice_mode === 1,
     bodyVarsMode: event.template_checkin_body_vars ?? 'guest_name',
   });
@@ -1057,6 +1066,7 @@ export async function sendThankyouToGuest(
     templateName: event.template_thankyou,
     language: event.template_language,
     headerImageUrl: headerUrl,
+    headerOptional: true,
     practiceMode: event.practice_mode === 1,
     bodyVarsMode: event.template_thankyou_body_vars ?? 'guest_name',
   });
@@ -1659,6 +1669,11 @@ export async function processNextRunningBatch(
       return sendReminderToGuest(db, event, guest, baseUrl, 3);
     }
     if (batch.kind === 'reminder_4') {
+      // never send Reminder 4 twice to the same guest
+      const fresh = db.prepare('SELECT reminder_4_at FROM guests WHERE id = ?').get(guest.id) as
+        | { reminder_4_at: string | null }
+        | undefined;
+      if (fresh?.reminder_4_at) return { ok: true };
       return sendReminderToGuest(db, event, guest, baseUrl, 4);
     }
     if (batch.kind === 'checkin_msg') {

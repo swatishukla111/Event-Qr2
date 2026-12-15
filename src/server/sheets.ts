@@ -1609,6 +1609,8 @@ export function startSheetsBackgroundPoller(db: Database.Database, passIdSecret:
           }
         }
       }
+    } catch (err) {
+      console.error('[sheets] background pass failed:', err instanceof Error ? err.message : err);
     } finally {
       sheetsBusy = false;
     }

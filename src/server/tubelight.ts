@@ -159,6 +159,8 @@ export interface SendTemplateParams {
   bodyVarsMode?: TemplateBodyVarsMode;
   personalNote?: string;
   bodyParamsOverride?: string[];
+  /** Check-in / Thank-you: attach the picture only when the template is known to have a picture at the top. */
+  headerOptional?: boolean;
 }
 
 export interface SendTemplateResult {
@@ -370,6 +372,8 @@ export interface TubelightTemplateItem {
   category: string;
   bodyParamCount: number | null;
   headerFormat: string;
+  /** True when Tubelight's list really stated the language (not our 'en' default). */
+  languageExplicit?: boolean;
 }
 
 function parseComponentsValue(val: unknown): unknown[] | null {
@@ -572,7 +576,7 @@ export async function sendWhatsAppTemplate(
     spec = null;
   }
 
-  let bodyParams = Array.isArray(params.bodyParamsOverride)
+  let bodyParams: string[] = Array.isArray(params.bodyParamsOverride)
     ? params.bodyParamsOverride
     : resolveTemplateBodyParams(params.bodyVarsMode, params.guestName, spec?.bodyParamCount, params.personalNote);
 
@@ -581,16 +585,24 @@ export async function sendWhatsAppTemplate(
       bodyParams = [];
     } else if (spec.bodyParamCount === 1 && bodyParams.length !== 1) {
       bodyParams = [params.guestName || 'Guest'];
+    } else if (spec.bodyParamCount > 1 && bodyParams.length !== spec.bodyParamCount) {
+      // The template needs more (or fewer) blanks filled than we have: fill every blank with the guest name
+      const wanted = spec.bodyParamCount;
+      const have = bodyParams;
+      bodyParams = Array.from({ length: wanted }, (_, i) => have[i] ?? (params.guestName || 'Guest'));
     }
   }
 
   const headerDisabled = spec?.headerFormat === 'NONE' || spec?.headerFormat === 'TEXT';
-  let headerParams = !headerDisabled && params.headerImageUrl ? [params.headerImageUrl] : [];
+  let headerParams: string[] = !headerDisabled && params.headerImageUrl ? [params.headerImageUrl] : [];
+  // Check-in and Thank-you templates are usually plain text: send them without a picture unless the
+  // template is known to have a picture at the top.
+  if (params.headerOptional && spec?.headerFormat !== 'IMAGE') headerParams = [];
   // A template saved in Tubelight under another language code (for example en_US) is sent with that code,
   // otherwise WhatsApp says the template does not exist.
   const wantedLanguage = params.language.trim() || 'en';
   const sendLanguage =
-    spec?.language && spec.language.trim() && spec.language.trim().toLowerCase() !== wantedLanguage.toLowerCase()
+    spec?.languageExplicit && spec.language.trim() && spec.language.trim().toLowerCase() !== wantedLanguage.toLowerCase()
       ? spec.language.trim()
       : wantedLanguage;
 
@@ -655,20 +667,39 @@ export async function sendWhatsAppTemplate(
 
     let check = parseTubelightFailure(attempt.status, attempt.rawText, attempt.parsed);
 
-    // A text-only template (no picture at the top) is refused when a picture is sent with it.
-    // If the template is not known to need a picture, try once more without the picture.
-    if (
-      check.failed &&
-      headerParams.length > 0 &&
-      spec?.headerFormat !== 'IMAGE' &&
-      !isLimitOrQuotaError(check.errorCode, ` ${attempt.rawText.slice(0, 400)}`)
-    ) {
-      headerParams = [];
-      const retry = await doPost(auth.accessToken);
-      const retryCheck = parseTubelightFailure(retry.status, retry.rawText, retry.parsed);
-      if (!retryCheck.failed) {
-        attempt = retry;
-        check = retryCheck;
+    // When the template's details are not known for sure, a refusal is usually a mismatch in the picture or
+    // in the number of blanks. Try the other sensible combinations once each before giving up.
+    if (check.failed && !isLimitOrQuotaError(check.errorCode, `${check.message} ${attempt.rawText.slice(0, 400)}`)) {
+      const firstHeader = headerParams;
+      const firstBody = bodyParams;
+      const headerAlt: string[] | null =
+        firstHeader.length > 0
+          ? spec?.headerFormat !== 'IMAGE'
+            ? []
+            : null
+          : params.headerImageUrl && !headerDisabled
+            ? [params.headerImageUrl]
+            : null;
+      const bodyAlt: string[] | null =
+        !Array.isArray(params.bodyParamsOverride) && spec?.bodyParamCount == null
+          ? firstBody.length > 0
+            ? []
+            : [params.guestName || 'Guest']
+          : null;
+      const combos: Array<[string[], string[]]> = [];
+      if (headerAlt) combos.push([headerAlt, firstBody]);
+      if (bodyAlt) combos.push([firstHeader, bodyAlt]);
+      if (headerAlt && bodyAlt) combos.push([headerAlt, bodyAlt]);
+      for (const [h, b] of combos) {
+        headerParams = h;
+        bodyParams = b;
+        const retry = await doPost(auth.accessToken);
+        const retryCheck = parseTubelightFailure(retry.status, retry.rawText, retry.parsed);
+        if (!retryCheck.failed) {
+          attempt = retry;
+          check = retryCheck;
+          break;
+        }
       }
     }
     const snippet = attempt.rawText.slice(0, 400);
@@ -781,6 +812,7 @@ export async function fetchTubelightTemplates(
       templates.push({
         name,
         language,
+        languageExplicit: obj.language != null || obj.lang != null,
         status,
         category,
         bodyParamCount: meta.bodyParamCount,

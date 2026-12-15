@@ -1119,5 +1119,12 @@ export function markCloudRestoreChecked(db: Database.Database): void {
 export function noteCloudRestoreError(db: Database.Database): void {
   const count = (Number.parseInt(readSettingValue(db, 'cloud_restore_error_count') ?? '0', 10) || 0) + 1;
   writeSettingValue(db, 'cloud_restore_error_count', String(count));
-  if (count >= 3) markCloudRestoreChecked(db);
+  // Give up waiting only after repeated failures spread over at least 5 minutes, so a short network
+  // hiccup can never let an empty copy overwrite the saved one.
+  const firstAt = Number.parseInt(readSettingValue(db, 'cloud_restore_first_error_ms') ?? '0', 10) || 0;
+  if (!firstAt) {
+    writeSettingValue(db, 'cloud_restore_first_error_ms', String(Date.now()));
+    return;
+  }
+  if (count >= 3 && Date.now() - firstAt >= 5 * 60 * 1000) markCloudRestoreChecked(db);
 }
