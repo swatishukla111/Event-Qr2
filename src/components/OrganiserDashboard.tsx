@@ -4409,10 +4409,28 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                               : sheetStatus.lastError}
                         </p>
                       )}
+                      {sheetStatus.permanentAccessActive ? (
+                        <p className="text-[#297a31] font-semibold">
+                          Permanent saving is ON — the sheet updates by itself at all times. Nobody needs to stay signed in or reconnect.
+                        </p>
+                      ) : sheetStatus.permanentAccountEmail ? (
+                        <div className="mt-1 p-2.5 rounded-lg bg-[#fff8e6] border border-[#f0dca0] text-[#4a3a68] space-y-1">
+                          <p className="font-semibold text-[#2e2145]">Make saving permanent (one time only)</p>
+                          <p>
+                            Open the Google Sheet, press Share, add this address as <strong>Editor</strong> and press Send:
+                          </p>
+                          <p className="font-mono-num text-[#4e0e96] break-all select-all">{sheetStatus.permanentAccountEmail}</p>
+                          <p>
+                            Within 2 minutes this box turns green. After that the sheet updates by itself, also when the dashboard is closed.
+                          </p>
+                          {sheetStatus.permanentAccessError && (
+                            <p className="text-[#ce0035]">{sheetStatus.permanentAccessError}</p>
+                          )}
+                        </div>
+                      ) : null}
                     </>
                   ) : (
-                    <p className="text-[#656c78]">No Google Sheet connected yet.</p>
-                  )}
+                    <p className="text-[#656c78]">No Google Sheet connected yet.</p>                  )}
                 </div>
 
                 {!isViewer && (
