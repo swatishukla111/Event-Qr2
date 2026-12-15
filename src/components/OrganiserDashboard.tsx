@@ -233,6 +233,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [navTab, setNavTab] = useState<NavTab>('flow');
   const [flowSection, setFlowSection] = useState<FlowSection>('guests');
   const [needsAttentionOpen, setNeedsAttentionOpen] = useState(false);
+  const [recheckInfo, setRecheckInfo] = useState<{ yes: number; no: number; qrToSend: number; names: string[] } | null>(null);
+  const [recheckBusy, setRecheckBusy] = useState(false);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
   const [selectedEventId, setSelectedEventId] = useState<number>(events[0]?.id ?? 0);
 
@@ -2139,6 +2141,30 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     setTestFeedback({ kind, ok: Boolean(data.ok), text: data.message || data.error || 'Done' });
   };
 
+  const handleRecheckReplies = async (dryRun: boolean) => {
+    if (!currentEvent) return;
+    setRecheckBusy(true);
+    try {
+      const res = await apiFetch(`/api/organiser/events/${currentEvent.id}/recheck-replies`, {
+        method: 'POST',
+        body: JSON.stringify({ dryRun }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not re-check replies.');
+      if (dryRun) {
+        setRecheckInfo({ yes: data.yes ?? 0, no: data.no ?? 0, qrToSend: data.qrToSend ?? 0, names: data.names ?? [] });
+      } else {
+        setRecheckInfo(null);
+        setBannerNotice(`QR passes sent: ${data.qrSent ?? 0}${data.qrFailed ? `, failed: ${data.qrFailed}` : ''}.`);
+        void loadGuests();
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Could not re-check replies.');
+    } finally {
+      setRecheckBusy(false);
+    }
+  };
+
   const handlePatchEventField = async (patch: Record<string, unknown>) => {
     if (!currentEvent) return;
     const res = await apiFetch(`/api/organiser/events/${currentEvent.id}`, {
@@ -2356,22 +2382,6 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             <span className="hidden sm:inline text-xs text-[#656c78] truncate max-w-[200px]" title={organiser.email}>
               {organiser.email}
             </span>
-            {onSignIn && (
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await onSignIn();
-                  } catch (err) {
-                    setBannerError(err instanceof Error ? err.message : 'Google sign-in failed.');
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[#4e0e96]/30 bg-[#f4efff] hover:bg-[#e7dcfb] text-xs font-ui font-semibold text-[#4e0e96] cursor-pointer"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Sign in</span>
-              </button>
-            )}
             {onSignOut && (
               <button
                 type="button"
@@ -2519,23 +2529,6 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 </option>
               ))}
             </select>
-            {onSignIn && (
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await onSignIn();
-                  } catch (err) {
-                    setBannerError(err instanceof Error ? err.message : 'Google sign-in failed.');
-                  }
-                }}
-                title={`Signed in as ${organiser.email}. Click to sign in or switch Google account.`}
-                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border border-[#4e0e96]/30 bg-[#f4efff] hover:bg-[#e7dcfb] text-xs font-ui font-semibold text-[#4e0e96] cursor-pointer whitespace-nowrap"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Sign in</span>
-              </button>
-            )}
             {onSignOut && (
               <button
                 type="button"
@@ -2756,6 +2749,67 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             </div>
           )}
 
+          {currentEvent.status !== 'live' && (
+            <div className="px-4 py-3 rounded-2xl bg-[#fdeef1] border-2 border-[#ce0035] flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <p className="text-base font-semibold text-[#ce0035]">This event is NOT LIVE</p>
+                <p className="text-xs text-[#2e2145]">
+                  While it is not Live, guests who tap Yes get no QR pass and the door scanner does not work.
+                </p>
+              </div>
+              {!isViewer && (
+                <button
+                  type="button"
+                  onClick={() => void handlePatchEventField({ status: 'live' })}
+                  className="px-8 py-3.5 rounded-full bg-[#297a31] hover:bg-[#1f5f26] text-white text-base font-semibold cursor-pointer shadow"
+                >
+                  MAKE EVENT LIVE
+                </button>
+              )}
+            </div>
+          )}
+          {currentEvent.status === 'live' && !isViewer && (
+            <div className="px-4 py-2 rounded-2xl bg-[#edf9ee] border border-[#297a31]/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <span className="text-xs text-[#297a31] font-semibold">Event is LIVE</span>
+              {recheckInfo === null ? (
+                <button
+                  type="button"
+                  disabled={recheckBusy}
+                  onClick={() => void handleRecheckReplies(true)}
+                  className="px-3 py-1.5 rounded-full border border-[#297a31]/50 bg-white hover:bg-[#dff4e1] text-[11px] font-label text-[#297a31] cursor-pointer disabled:opacity-50"
+                >
+                  {recheckBusy ? 'Checking...' : 'Find guests who said Yes earlier but got no QR'}
+                </button>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#2e2145]">
+                  <span>
+                    {recheckInfo.qrToSend === 0
+                      ? `Nothing to send. Earlier replies found for this event: ${recheckInfo.yes} Yes, ${recheckInfo.no} No.`
+                      : `${recheckInfo.qrToSend} guest(s) said Yes earlier and have no QR pass yet${
+                          recheckInfo.names.length ? ` (${recheckInfo.names.join(', ')}${recheckInfo.qrToSend > recheckInfo.names.length ? ', ...' : ''})` : ''
+                        }. Send their QR pass on WhatsApp now?`}
+                  </span>
+                  {recheckInfo.qrToSend > 0 && (
+                    <button
+                      type="button"
+                      disabled={recheckBusy}
+                      onClick={() => void handleRecheckReplies(false)}
+                      className="px-3 py-1.5 rounded-full bg-[#ce0035] text-white text-[11px] font-label cursor-pointer disabled:opacity-50"
+                    >
+                      {recheckBusy ? 'Sending...' : 'Yes, send QR passes'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setRecheckInfo(null)}
+                    className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white text-[11px] font-label cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {/* Compact Single-Row Event Bar + Live Mini-KPIs */}
           <div className="sso-panel px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
             <div className="min-w-0">
@@ -2899,10 +2953,11 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => void loadGuests()}
-                className="px-3 py-1.5 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#4e0e96] inline-flex items-center gap-1 cursor-pointer"
+                title="Refresh"
+                aria-label="Refresh"
+                className="p-2 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f4efff] text-[11px] font-label text-[#4e0e96] inline-flex items-center gap-1 cursor-pointer"
               >
-                <RefreshCw className="w-3 h-3" />
-                <span>Refresh</span>
+                <RefreshCw className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
