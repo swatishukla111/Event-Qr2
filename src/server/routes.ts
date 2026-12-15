@@ -53,6 +53,7 @@ import {
   type EventRow,
   type GuestRow,
 } from './db.ts';
+import { extractWebhookSignals as readReplySignals, matchReplyIntent as readReplyIntent } from './domain.ts';
 import {
   DEFAULT_NO_PHRASES,
   DEFAULT_YES_PHRASES,
@@ -2352,6 +2353,124 @@ export function registerAppRoutes(
       },
     });
   });
+
+  // Replies that arrived while the event was not Live (or before the guest was added) matched nobody.
+  // This reads those replies again for the chosen event. dryRun only counts; otherwise Yes guests get their QR pass.
+  app.post(
+    '/api/organiser/events/:id/recheck-replies',
+    requireOrganiser,
+    requireEditorRole,
+    async (req: OrganiserRequest, res: Response) => {
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(req.params.id)) as EventRow | undefined;
+      if (!ev) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (ev.status !== 'live') {
+        res.status(400).json({ error: 'Set this event to Live first.' });
+        return;
+      }
+      let yesPhrases = DEFAULT_YES_PHRASES;
+      let noPhrases = DEFAULT_NO_PHRASES;
+      try {
+        yesPhrases = JSON.parse(ev.yes_phrases_json) as string[];
+        noPhrases = JSON.parse(ev.no_phrases_json) as string[];
+      } catch {
+        // keep defaults
+      }
+      const rows = db
+        .prepare(
+          `SELECT id, raw_payload, created_at, processed_at FROM webhook_events
+           WHERE action_taken LIKE '%Needs attention (unmatched)%' OR note LIKE 'No live-event guest matched%'
+           ORDER BY id ASC`,
+        )
+        .all() as Array<{ id: number; raw_payload: string; created_at: string; processed_at: string | null }>;
+
+      // The latest reply of each guest wins
+      const byGuest = new Map<
+        number,
+        { intent: 'yes' | 'no'; rowId: number; phones: string[]; createdAt: string; processedAt: string | null }
+      >();
+      for (const row of rows) {
+        let signals;
+        try {
+          signals = readReplySignals(JSON.parse(row.raw_payload));
+        } catch {
+          continue;
+        }
+        const intent = readReplyIntent(signals.replyTexts, yesPhrases, noPhrases);
+        if (!intent) continue;
+        for (const last10 of signals.senderPhonesLast10) {
+          const g = db.prepare('SELECT id FROM guests WHERE event_id = ? AND phone_last10 = ? ORDER BY id ASC LIMIT 1').get(ev.id, last10) as
+            | { id: number }
+            | undefined;
+          if (g) {
+            byGuest.set(g.id, {
+              intent,
+              rowId: row.id,
+              phones: signals.senderPhonesLast10,
+              createdAt: row.created_at,
+              processedAt: row.processed_at,
+            });
+            break;
+          }
+        }
+      }
+
+      const sentStates = new Set(['claiming', 'sent', 'delivered', 'read', 'practice', 'retry_wait']);
+      const plan = [...byGuest.entries()].map(([guestId, info]) => {
+        const guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow;
+        return { guest, info, willSendQr: info.intent === 'yes' && !sentStates.has(guest.pass_status) };
+      });
+      const summary = {
+        yes: plan.filter((p) => p.info.intent === 'yes').length,
+        no: plan.filter((p) => p.info.intent === 'no').length,
+        qrToSend: plan.filter((p) => p.willSendQr).length,
+        names: plan.filter((p) => p.willSendQr).slice(0, 15).map((p) => p.guest.name),
+      };
+      if (req.body?.dryRun !== false) {
+        res.json({ ok: true, dryRun: true, ...summary });
+        return;
+      }
+
+      const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
+      let qrSent = 0;
+      let qrFailed = 0;
+      for (const p of plan) {
+        const fresh = db.prepare('SELECT * FROM guests WHERE id = ?').get(p.guest.id) as GuestRow;
+        const outcome = await applyGuestRsvpDecision(db, ev, fresh, p.info.intent, baseUrl, {
+          actor: req.organiser!.email,
+          sourceLabel: 'Re-read earlier reply',
+        });
+        if (outcome.passClaimed) {
+          if (outcome.passOk) qrSent++;
+          else qrFailed++;
+        }
+        const now = nowUtcIso();
+        db.prepare(
+          `UPDATE webhook_events SET event_id = ?, matched_guest = ?, action_taken = ?, note = ?, processed_at = ? WHERE id = ?`,
+        ).run(ev.id, fresh.name, outcome.actionSummary.slice(0, 300), `Re-read: ${outcome.actionSummary}`.slice(0, 500), now, p.info.rowId);
+        for (const last10 of p.info.phones) {
+          db.prepare(
+            `UPDATE needs_attention_replies
+             SET resolved = 1, resolved_event_id = ?, resolved_by = ?, resolved_at = ?
+             WHERE resolved = 0 AND kind = 'unmatched' AND phone_last10 = ?
+               AND created_at >= ? AND created_at <= ?`,
+          ).run(ev.id, req.organiser!.email, now, last10, p.info.createdAt, p.info.processedAt ?? now);
+        }
+        if (plan.length > 1) await new Promise((r) => setTimeout(r, 250));
+      }
+      logActivity(
+        db,
+        ev.id,
+        req.organiser!.email,
+        'recheck_replies',
+        `Re-read earlier replies: ${summary.yes} Yes, ${summary.no} No; QR passes sent ${qrSent}, failed ${qrFailed}.`,
+      );
+      notifyCloudDirty(db);
+      res.json({ ok: true, dryRun: false, ...summary, qrSent, qrFailed });
+    },
+  );
 
   // Resolve or dismiss Needs Attention replies
   app.post(
