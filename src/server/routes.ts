@@ -33,6 +33,7 @@ import {
   applyDefaultSendOnCheckin,
   markSendOnCheckinChosen,
   isCloudRestorePending,
+  markEventEditedLocally,
   markCloudRestoreChecked,
   noteCloudRestoreError,
   getEventExtras,
@@ -1484,6 +1485,7 @@ export function registerAppRoutes(
         : normalizeBodyVars(ev.template_checkin_body_vars, 'guest_name');
     const nextSendOnCheckin = b.sendOnCheckin !== undefined ? (b.sendOnCheckin ? 1 : 0) : (ev.send_on_checkin ?? 0);
     if (nextSendOnCheckin !== (ev.send_on_checkin ?? 0)) markSendOnCheckinChosen(db, ev.slug);
+    markEventEditedLocally(db, ev.id);
     const nextTplThankyou = b.templateThankyou != null ? String(b.templateThankyou).trim() : (ev.template_thankyou ?? '');
     const nextTplThankyouBodyVars =
       b.templateThankyouBodyVars != null

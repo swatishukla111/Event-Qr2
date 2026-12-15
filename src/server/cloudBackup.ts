@@ -389,7 +389,7 @@ export function buildWorkspaceBackupSnapshot(db: Database.Database): CloudBackup
   const settingRows = db.prepare('SELECT key, value FROM settings').all() as Array<{ key: string; value: string }>;
   const safeSettings: Record<string, string> = {};
   for (const s of settingRows) {
-    if (!EXCLUDED_SETTING_KEYS.has(s.key)) {
+    if (!EXCLUDED_SETTING_KEYS.has(s.key) && !s.key.startsWith('local_edit:')) {
       safeSettings[s.key] = s.value;
     }
   }
@@ -528,7 +528,10 @@ export function restoreWorkspaceBackupSnapshot(
       const sheetPermissionLost = payload.sheetPermissionLost ? 1 : 0;
 
       let eventId: number;
-      if (existing) {
+      if (existing && getSetting(db, `local_edit:event:${existing.id}`) === '1') {
+        // Settings an organiser saved since the tool last started are newer than the saved copy: keep them
+        eventId = existing.id;
+      } else if (existing) {
         eventId = existing.id;
         db.prepare(
           `UPDATE events SET
@@ -955,7 +958,9 @@ export function restoreWorkspaceBackupSnapshot(
     // Restore non-secret settings (e.g. allowlist_bootstrapped)
     if (snapshot.settings && typeof snapshot.settings === 'object') {
       for (const [k, v] of Object.entries(snapshot.settings)) {
-        if (EXCLUDED_SETTING_KEYS.has(k)) continue;
+        if (EXCLUDED_SETTING_KEYS.has(k) || k.startsWith('local_edit:')) continue;
+        // Per-event choices already saved here since the last start are newer than the saved copy
+        if (k.includes(':') && getSetting(db, k) !== '') continue;
         if (typeof v === 'string') {
           setSetting(db, k, v);
         }

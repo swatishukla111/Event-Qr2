@@ -1101,6 +1101,11 @@ export function saveEventExtras(db: Database.Database, eventSlug: string, next: 
 // looked for, the tool must (a) bring it back and (b) never save its empty state
 // over the good copy.
 // ---------------------------------------------------------------------------
+/** An organiser changed this event's settings since the tool last started: the older saved copy must not undo it. */
+export function markEventEditedLocally(db: Database.Database, eventId: number): void {
+  writeSettingValue(db, `local_edit:event:${eventId}`, '1');
+}
+
 export function isCloudRestorePending(db: Database.Database): boolean {
   if (!process.env['K_SERVICE']) return false;
   return readSettingValue(db, 'cloud_restore_checked') !== '1';
