@@ -199,6 +199,7 @@ function buildCompactGuest(g: Record<string, unknown>): Record<string, unknown> 
     reminder1At: g.reminder1At ?? null,
     reminder2At: g.reminder2At ?? null,
     reminder3At: g.reminder3At ?? null,
+    reminder4At: g.reminder4At ?? null,
     checkinMsgStatus: g.checkinMsgStatus ?? 'not_sent',
     checkinMsgAt: g.checkinMsgAt ?? null,
     thankyouStatus: g.thankyouStatus ?? 'not_sent',
@@ -421,7 +422,7 @@ export async function restoreFromFirestoreIfNeeded(
     }),
   });
   if (!res.ok) {
-    return { restoredEvents: 0, restoredGuests: 0 };
+    throw new Error(`Bringing back the saved copy failed (${res.status}).`);
   }
   const result = (await res.json()) as { restoredEvents?: number; restoredGuests?: number };
   return {
