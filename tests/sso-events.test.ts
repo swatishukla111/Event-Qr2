@@ -4698,3 +4698,60 @@ describe('An added person can open the live tool even before the owner has opene
     expect(parseCloudAllowlistRole({}, 'helper@example.com')).toBeNull();
   });
 });
+
+describe('The tool loads its saved copy by itself, and a Yes reply is read even with different punctuation', () => {
+  it('reads Yes / No button text regardless of commas, full stops or an emoji', async () => {
+    const { matchReplyIntent, DEFAULT_YES_PHRASES, DEFAULT_NO_PHRASES } = await import('../src/server/domain.ts');
+    expect(matchReplyIntent(['Yes, I will attend.'], DEFAULT_YES_PHRASES, DEFAULT_NO_PHRASES)).toBe('yes');
+    expect(matchReplyIntent(['✅ Yes - I will attend'], DEFAULT_YES_PHRASES, DEFAULT_NO_PHRASES)).toBe('yes');
+    expect(matchReplyIntent(['No, I will not attend!'], DEFAULT_YES_PHRASES, DEFAULT_NO_PHRASES)).toBe('no');
+    expect(matchReplyIntent(['Yes but maybe late, will confirm'], DEFAULT_YES_PHRASES, DEFAULT_NO_PHRASES)).toBeNull();
+    expect(matchReplyIntent(['Thank you'], DEFAULT_YES_PHRASES, DEFAULT_NO_PHRASES)).toBeNull();
+  });
+
+  it('turns the saved documents into a full restore: event, guests in order, and the access list', async () => {
+    const { buildRestoreSnapshotFromDocs } = await import('../src/server/serverRestore.ts');
+    const source = createDatabase(':memory:');
+    const target = createDatabase(':memory:');
+    try {
+      const ev = ensureDefaultEvent(source);
+      const now = new Date().toISOString();
+      source.prepare("UPDATE events SET status = 'live', template_checkin = 'saved_checkin_tpl' WHERE id = ?").run(ev.id);
+      source.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, created_at, updated_at)
+         VALUES (?, 'Dr. Saved Guest', '919822200011', '9822200011', 'SSO1111abc', 'sent', ?, ?)`,
+      ).run(ev.id, now, now);
+      source.prepare("INSERT INTO allowlist (email, role, added_by, created_at) VALUES ('helper@example.com', 'organiser', 'owner', ?)").run(now);
+      const snap = buildWorkspaceBackupSnapshot(source) as unknown as {
+        events: Array<{ event: Record<string, unknown>; guests: Array<Record<string, unknown>> }>;
+        allowlist: unknown[];
+        settings: Record<string, string>;
+      };
+      const first = snap.events[0];
+      const eventDocs = [
+        { id: 'sso-andheri', data: { slug: 'sso-andheri', name: 'SSO', payload: first.event, chunkCount: 1 } },
+        {
+          id: 'workspace-metadata',
+          data: { slug: 'workspace-metadata', name: 'Workspace Metadata', payload: { allowlist: snap.allowlist, settings: snap.settings }, chunkCount: 0 },
+        },
+      ];
+      const chunks = new Map([['sso-andheri', [{ chunkIndex: 0, guests: first.guests }, { chunkIndex: 5, guests: [{ name: 'stale' }] }]]]);
+      const built = buildRestoreSnapshotFromDocs(eventDocs, chunks);
+      expect(built.eventCount).toBe(1);
+      expect(built.guestCount).toBe(1); // the stale chunk beyond chunkCount is ignored
+
+      ensureDefaultEvent(target);
+      const res = restoreWorkspaceBackupSnapshot(target, built.snapshot as never, { replacePristineDefault: true });
+      expect(res.restoredGuests).toBe(1);
+      const g = target.prepare("SELECT name FROM guests WHERE phone_last10 = '9822200011'").get() as { name: string };
+      expect(g.name).toBe('Dr. Saved Guest');
+      const e = target.prepare("SELECT status, template_checkin FROM events WHERE slug = 'sso-andheri'").get() as { status: string; template_checkin: string };
+      expect(e.status).toBe('live');
+      expect(e.template_checkin).toBe('saved_checkin_tpl');
+      expect(target.prepare("SELECT role FROM allowlist WHERE email = 'helper@example.com'").get()).toEqual({ role: 'organiser' });
+    } finally {
+      source.close();
+      target.close();
+    }
+  });
+});
