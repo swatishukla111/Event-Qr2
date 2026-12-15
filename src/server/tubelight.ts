@@ -585,7 +585,7 @@ export async function sendWhatsAppTemplate(
   }
 
   const headerDisabled = spec?.headerFormat === 'NONE' || spec?.headerFormat === 'TEXT';
-  const headerParams = !headerDisabled && params.headerImageUrl ? [params.headerImageUrl] : [];
+  let headerParams = !headerDisabled && params.headerImageUrl ? [params.headerImageUrl] : [];
 
   const doPost = async (accessToken: string) => {
     const payload = {
@@ -646,7 +646,24 @@ export async function sendWhatsAppTemplate(
       attempt = await doPost(auth.accessToken);
     }
 
-    const check = parseTubelightFailure(attempt.status, attempt.rawText, attempt.parsed);
+    let check = parseTubelightFailure(attempt.status, attempt.rawText, attempt.parsed);
+
+    // A text-only template (no picture at the top) is refused when a picture is sent with it.
+    // If the template is not known to need a picture, try once more without the picture.
+    if (
+      check.failed &&
+      headerParams.length > 0 &&
+      spec?.headerFormat !== 'IMAGE' &&
+      !isLimitOrQuotaError(check.errorCode, ` ${attempt.rawText.slice(0, 400)}`)
+    ) {
+      headerParams = [];
+      const retry = await doPost(auth.accessToken);
+      const retryCheck = parseTubelightFailure(retry.status, retry.rawText, retry.parsed);
+      if (!retryCheck.failed) {
+        attempt = retry;
+        check = retryCheck;
+      }
+    }
     const snippet = attempt.rawText.slice(0, 400);
 
     if (check.failed) {
