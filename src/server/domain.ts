@@ -129,6 +129,13 @@ export function normalizeReplyPhrase(text: string): string {
     .replace(/\s+/g, ' ');
 }
 
+/** Letters and digits only, so "Yes, I will attend!" and "✅ Yes I will attend" read the same. */
+function looseReplyPhrase(text: string): string {
+  return normalizeReplyPhrase(text)
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
 export function matchReplyIntent(
   candidates: string[],
   yesPhrases: string[],
@@ -142,6 +149,16 @@ export function matchReplyIntent(
     if (!normalized) continue;
     if (yesSet.has(normalized)) return 'yes';
     if (noSet.has(normalized)) return 'no';
+  }
+
+  // Second pass: the same button text with different commas, full stops, dashes or an emoji still counts.
+  const yesLoose = new Set(yesPhrases.map(looseReplyPhrase).filter(Boolean));
+  const noLoose = new Set(noPhrases.map(looseReplyPhrase).filter(Boolean));
+  for (const raw of candidates) {
+    const loose = looseReplyPhrase(raw);
+    if (!loose) continue;
+    if (yesLoose.has(loose)) return 'yes';
+    if (noLoose.has(loose)) return 'no';
   }
   return null;
 }

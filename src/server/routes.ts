@@ -1,3 +1,4 @@
+import { ensureServerRestore, getServerRestoreNote } from './serverRestore.ts';
 import type Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
@@ -493,11 +494,43 @@ export function registerAppRoutes(
   const scannerLimiter = createRateLimiter(3000, 60_000);
   const authLimiter = createRateLimiter(60, 60_000);
 
+  // Replies that arrive while the saved guest list is not loaded yet are kept and handled right after it is.
+  const heldWebhookIds = new Set<number>();
+  const processHeldWebhooks = async (baseUrl: string) => {
+    const ids = [...heldWebhookIds];
+    heldWebhookIds.clear();
+    for (const id of ids) {
+      try {
+        await processWebhookEvent(db, id, baseUrl);
+      } catch (err) {
+        console.error('[webhook] held reply failed:', err instanceof Error ? err.message : err);
+      }
+    }
+  };
+  const loadSavedCopyByItself = async (baseUrl: string): Promise<boolean> => {
+    if (!isCloudRestorePending(db)) return true;
+    const ok = await ensureServerRestore(db);
+    if (ok && secrets.passIdSecret) {
+      await reconcileSheetsAfterStartup(db, secrets.passIdSecret).catch(() => {});
+    }
+    if (!isCloudRestorePending(db)) await processHeldWebhooks(baseUrl);
+    return !isCloudRestorePending(db);
+  };
+  // As soon as the live tool wakes up, bring the saved copy back without waiting for anyone to open it.
+  if (process.env['K_SERVICE']) {
+    setTimeout(() => void loadSavedCopyByItself(getPublicBaseUrl()).catch(() => {}), 1500);
+  }
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: missingSecrets.length === 0,
       missingSecrets,
       cloudBackupStatus: getCloudSyncStatus(db),
+      savedCopy: {
+        waitingToLoad: isCloudRestorePending(db),
+        note: getServerRestoreNote(),
+        heldReplies: heldWebhookIds.size,
+      },
     });
   });
 
@@ -621,7 +654,15 @@ export function registerAppRoutes(
       const reqOrigin = `${req.protocol}://${req.get('host')}`;
       const baseUrl = getPublicBaseUrl(reqOrigin);
       setImmediate(() => {
-        void processWebhookEvent(db, webhookId, baseUrl);
+        void (async () => {
+          if (isCloudRestorePending(db)) {
+            // The tool has just woken up: load the saved guest list first, otherwise this reply matches nobody.
+            heldWebhookIds.add(webhookId);
+            await loadSavedCopyByItself(baseUrl).catch(() => false);
+            return; // handled by loadSavedCopyByItself, or later when the dashboard loads the saved copy
+          }
+          await processWebhookEvent(db, webhookId, baseUrl);
+        })().catch((err) => console.error('[webhook] failed:', err instanceof Error ? err.message : err));
       });
     }
   });
@@ -5233,6 +5274,7 @@ export function registerAppRoutes(
     if (secrets.passIdSecret && result.restoredEvents > 0) {
       await reconcileSheetsAfterStartup(db, secrets.passIdSecret);
     }
+    void processHeldWebhooks(getPublicBaseUrl(`${req.protocol}://${req.get('host')}`)).catch(() => {});
     res.json({
       ok: true,
       restoredEvents: result.restoredEvents,
