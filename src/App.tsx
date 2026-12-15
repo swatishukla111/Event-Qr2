@@ -3,6 +3,7 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import { ExternalLink, LogOut } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { DoorScannerPage } from './components/DoorScannerPage.tsx';
+import { RegisterPage } from './components/RegisterPage.tsx';
 import { OrganiserDashboard } from './components/OrganiserDashboard.tsx';
 import { SsoLogo } from './components/SsoLogo.tsx';
 import { apiFetch, auth, signInWithGoogle, signOutOrganiser } from './lib/firebase.ts';
@@ -16,6 +17,11 @@ import type { EventItem, OrganiserInfo } from './types.ts';
 function getScannerSlugFromPath(): string | null {
   const path = window.location.pathname;
   const match = path.match(/^\/scan\/([^/]+)\/?$/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function getRegisterSlugFromPath(): string | null {
+  const match = window.location.pathname.match(/^\/register\/([^/]+)\/?$/);
   return match ? decodeURIComponent(match[1]) : null;
 }
 
@@ -334,6 +340,15 @@ export default function App() {
     window.addEventListener('popstate', syncPath);
     return () => window.removeEventListener('popstate', syncPath);
   }, []);
+
+  const registerSlug = getRegisterSlugFromPath();
+  if (registerSlug) {
+    return (
+      <ErrorBoundary>
+        <RegisterPage slug={registerSlug} />
+      </ErrorBoundary>
+    );
+  }
 
   return (
     <ErrorBoundary>
