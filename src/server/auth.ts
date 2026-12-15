@@ -125,7 +125,10 @@ export function createOrganiserMiddleware(db: Database.Database, options: Organi
             .prepare("SELECT value FROM settings WHERE key = 'allowlist_bootstrapped'")
             .get() as { value: string } | undefined;
 
-          if (totalCount === 0 && bootstrappedRow?.value !== '1') {
+          // On the live tool nobody becomes owner just by signing in first: after a restart the access list
+          // is empty for a moment, and it comes back from the cloud copy as soon as the owner opens the tool.
+          const firstSignInBecomesOwner = !process.env['K_SERVICE'];
+          if (totalCount === 0 && bootstrappedRow?.value !== '1' && firstSignInBecomesOwner) {
             const envOwner = process.env['OWNER_EMAIL']?.trim().toLowerCase() || '';
             const now = nowUtcIso();
             if (envOwner && envOwner !== email) {
