@@ -2230,8 +2230,15 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         data.via === 'apps_script'
           ? `Pushed ${data.mirrored} guest(s) to Google Sheet tab "${data.tab}".`
           : `Connected & synced "${data.tab}": ${data.imported} imported, ${data.mirrored} updated, ${data.appendedToSheet ?? 0} added to sheet${markedCount > 0 ? `, ${markedCount} marked already invited (no WhatsApp sent)` : ''}.`;
-      setSheetsStatusMsg(summary);
-      setBannerNotice(summary);
+      const tm = data.timing as
+        | { totalMs: number; readMs: number; writeMs: number; sheetRows: number; cellsWritten: number }
+        | undefined;
+      const secs = (ms: number) => (ms / 1000).toFixed(1);
+      const timingNote = tm
+        ? ` Took ${secs(tm.totalMs)}s (reading ${tm.sheetRows} sheet rows ${secs(tm.readMs)}s, writing ${tm.cellsWritten} cells ${secs(tm.writeMs)}s).`
+        : '';
+      setSheetsStatusMsg(summary + timingNote);
+      setBannerNotice(summary + timingNote);
       if (overrides?.assumeAllInvited) {
         setSheetAssumeAllInvited(false);
       }
