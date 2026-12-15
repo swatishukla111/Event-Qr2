@@ -227,10 +227,15 @@ export function extractWebhookSignals(payload: unknown): ExtractedWebhookSignals
   const statuses: ExtractedWebhookSignals['statuses'] = [];
   const eventIds = new Set<string>();
 
-  const pushPhoneCandidate = (val: string) => {
+  // The person who replied (from / sender) is listed before the number the reply was sent to (our own
+  // WhatsApp line), so screens show the guest's number and not ours.
+  const recipientPhones = new Set<string>();
+  const RECIPIENT_KEYS = new Set(['to', 'recipient', 'recipient_id']);
+  const pushPhoneCandidate = (val: string, key = '') => {
     const digits = val.replace(/\D/g, '');
     if (digits.length >= 10 && digits.length <= 15) {
-      phones.add(digits.slice(-10));
+      if (RECIPIENT_KEYS.has(key)) recipientPhones.add(digits.slice(-10));
+      else phones.add(digits.slice(-10));
     }
   };
 
@@ -240,7 +245,7 @@ export function extractWebhookSignals(payload: unknown): ExtractedWebhookSignals
     if (typeof node === 'string') {
       const k = parentKey.toLowerCase();
       if (PHONE_KEYS.has(k)) {
-        pushPhoneCandidate(node);
+        pushPhoneCandidate(node, k);
       }
       if (TEXT_KEYS.has(k)) {
         const trimmed = node.trim();
@@ -257,7 +262,7 @@ export function extractWebhookSignals(payload: unknown): ExtractedWebhookSignals
     if (typeof node === 'number') {
       const k = parentKey.toLowerCase();
       if (PHONE_KEYS.has(k)) {
-        pushPhoneCandidate(String(node));
+        pushPhoneCandidate(String(node), k);
       }
       return;
     }
@@ -382,7 +387,7 @@ export function extractWebhookSignals(payload: unknown): ExtractedWebhookSignals
   walk(payload);
 
   return {
-    senderPhonesLast10: Array.from(phones),
+    senderPhonesLast10: [...phones, ...[...recipientPhones].filter((p) => !phones.has(p))],
     replyTexts: texts,
     statuses,
     eventIds: Array.from(eventIds),
