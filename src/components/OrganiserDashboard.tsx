@@ -833,7 +833,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not add team member.');
-      setAllowlistMembers(Array.isArray(data.members) ? data.members : []);
+      if (Array.isArray(data.members)) setAllowlistMembers(data.members);
+      else await loadAllowlist();
       setAllowEmail('');
       setAllowNotice(`Added ${data.member?.email || 'account'} as ${allowRole}.`);
       flushBackup();
@@ -850,13 +851,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     setAllowError('');
     setAllowNotice('');
     try {
-      const res = await apiFetch('/api/organiser/allowlist', {
+      const res = await apiFetch(`/api/organiser/allowlist/${encodeURIComponent(email)}`, {
         method: 'PATCH',
         body: JSON.stringify({ email, role: nextRole }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not change role.');
-      setAllowlistMembers(Array.isArray(data.members) ? data.members : []);
+      if (Array.isArray(data.members)) setAllowlistMembers(data.members);
+      else await loadAllowlist();
       setAllowNotice(`Updated ${email} to ${nextRole}.`);
       flushBackup();
     } catch (err) {
@@ -872,13 +874,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     setAllowError('');
     setAllowNotice('');
     try {
-      const res = await apiFetch('/api/organiser/allowlist', {
+      const res = await apiFetch(`/api/organiser/allowlist/${encodeURIComponent(email)}`, {
         method: 'DELETE',
         body: JSON.stringify({ email }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not remove account.');
-      setAllowlistMembers(Array.isArray(data.members) ? data.members : []);
+      if (Array.isArray(data.members)) setAllowlistMembers(data.members);
+      else await loadAllowlist();
       setAllowNotice(`Removed ${email} from allowlist.`);
       flushBackup();
     } catch (err) {
