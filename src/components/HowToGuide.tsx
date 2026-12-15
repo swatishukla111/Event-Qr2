@@ -1,6 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Check, Code2, Copy, Download, RefreshCw } from 'lucide-react';
-import { apiFetch } from '../lib/firebase.ts';
+import React from 'react';
 
 interface HowToGuideProps {
   eventId?: number;
@@ -9,186 +7,312 @@ interface HowToGuideProps {
   staffPin?: string;
 }
 
-interface BridgeScriptPayload {
-  code: string;
-  syncUrl: string;
-  bridgeToken: string;
-  sheetTab: string;
+interface GuideStep {
+  title: string;
+  where?: string;
+  points: string[];
 }
 
-const SHEET_HEADER_COLUMNS = [
-  'Name',
-  'Phone Number',
-  'Invite status (RSVP)',
-  'QR sent',
-  'Pass ID',
-  'Checked in',
-  'Check-in time',
-  'Checked in by',
-  'Reminder Sent',
-  'Remarks',
-  'Check-in Welcome',
-  'Thank-you Sent',
-  'Invite Sent',
-];
+interface GuidePart {
+  label: string;
+  heading: string;
+  intro: string;
+  steps: GuideStep[];
+}
 
-export const HowToGuide: React.FC<HowToGuideProps> = ({
-  eventId,
-  eventName = 'Current Event',
-  eventSlug = 'sso-events',
-  staffPin = '344004',
-}) => {
-  const [bridgeData, setBridgeData] = useState<BridgeScriptPayload | null>(null);
-  const [bridgeLoading, setBridgeLoading] = useState(false);
-  const [bridgeError, setBridgeError] = useState('');
-  const [copiedKey, setCopiedKey] = useState('');
-  const [showScriptCode, setShowScriptCode] = useState(true);
-
-  const loadBridgeScript = useCallback(async () => {
-    if (!eventId) return;
-    setBridgeLoading(true);
-    setBridgeError('');
-    try {
-      const res = await apiFetch(`/api/organiser/events/${eventId}/bridge-script`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not load Google Apps Script.');
-      setBridgeData(data as BridgeScriptPayload);
-    } catch (err) {
-      setBridgeError(err instanceof Error ? err.message : 'Could not load Google Apps Script.');
-    } finally {
-      setBridgeLoading(false);
-    }
-  }, [eventId]);
-
-  useEffect(() => {
-    void loadBridgeScript();
-  }, [loadBridgeScript]);
-
-  const handleCopy = async (text: string, key: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      setTimeout(() => {
-        setCopiedKey((prev) => (prev === key ? '' : prev));
-      }, 2000);
-    } catch {
-      // Clipboard fallback not required; preformatted text remains selectable
-    }
-  };
-
-  const handleSaveFile = () => {
-    if (!bridgeData?.code) return;
-    const blob = new Blob([bridgeData.code], { type: 'text/javascript;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${eventSlug || 'sso-events'}-Code.gs`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  };
-
-  const steps = [
+/**
+ * "How to run an event" — written for an organiser with no technical background.
+ * Every step says where to click and what you should see. No code, no scripts.
+ */
+export const HowToGuide: React.FC<HowToGuideProps> = ({ eventName = 'Current Event', staffPin = '344004' }) => {
+  const parts: GuidePart[] = [
     {
-      num: '01',
-      title: 'Sign in with an allowed Google account',
-      body: 'Only Google accounts on the organiser list can open this tool. The owner adds or removes people in Settings. Everyone on the list sees the same events, guests and QR passes.',
+      label: 'Part 1',
+      heading: 'Set up once (about 20 minutes)',
+      intro: 'Do these in order before you send anything. You only do them once per event.',
+      steps: [
+        {
+          title: 'Sign in',
+          points: [
+            'Open the tool and press "Sign in with Google". Use a Google account that the owner has added.',
+            'To let a colleague help: Settings → organiser list → add their Google email. "Organiser" can do everything; "Viewer" can only look.',
+          ],
+        },
+        {
+          title: 'Pick ONE event and make it Live',
+          where: 'Top of the screen (event name) and the Run Event screen',
+          points: [
+            'Choose your event from the list at the top. Use only one event for one function. If you have a copy of the same event, set the copy to "draft".',
+            'If you see a red box "This event is NOT LIVE", press the big green button MAKE EVENT LIVE.',
+            'Why it matters: while an event is not Live, guests who tap Yes get no QR pass and the door scanner does not work.',
+            'You set it Live once. It stays Live until you set it to "closed" after the event.',
+          ],
+        },
+        {
+          title: 'Connect WhatsApp (Tubelight)',
+          where: 'Settings → Tubelight',
+          points: [
+            'Type your Tubelight username and password and press "Test connection". You should see "Tubelight connection succeeded".',
+            'Open Run Event → "Webhook & Simulate Reply". Press Copy next to the address shown there.',
+            'In the Tubelight portal, paste that address as the WhatsApp reply (webhook) address. This is how a guest\'s Yes or No reaches this tool.',
+            'Check: after any guest replies, "Last webhook call received" on that same screen shows the time. If it says "Never", the address in Tubelight is wrong.',
+          ],
+        },
+        {
+          title: 'Fill in the WhatsApp template names',
+          where: 'Settings → WhatsApp templates',
+          points: [
+            'Each kind of message needs the name of a template that is APPROVED in Tubelight: Invite, Personalised invite, QR Entry Pass, Reminder 1 / 2 / 3, Check-in Welcome, Thank-you.',
+            'The name must match Tubelight exactly, letter for letter. The safest way is to load the template list from Tubelight on that screen and pick the name from it.',
+            'The QR Entry Pass template and the reminder templates must have a picture at the top, because the guest\'s QR pass is sent as that picture.',
+            'Press Save. Then press Test beside each one and send it to your own phone.',
+            'Important: a Test message does not add you to the guest list. Tapping Yes on a Test message will not send a QR pass.',
+          ],
+        },
+        {
+          title: 'Connect the Google Sheet',
+          where: 'Run Event → "Door Scanner & Google Sheet"',
+          points: [
+            'Paste your Google Sheet link and the tab name, then press Connect / Sync.',
+            'Look for the yellow box "Make saving permanent". It shows an email address. Open your Google Sheet → Share → paste that address → choose Editor → Send.',
+            'Do this once. After that the sheet keeps updating by itself, even when nobody has the tool open.',
+            'The sheet is a readable copy for your team. Your own Remarks column and any extra columns are never changed by the tool.',
+          ],
+        },
+        {
+          title: 'Upload the pass design and invite picture',
+          where: 'Settings → Pass artwork / Invite image',
+          points: [
+            'Upload the QR pass design and the invite picture, then look at the preview to check the name and QR sit in the right place.',
+            'Check these two pictures again any time the tool has been updated, and upload them again if they are missing.',
+          ],
+        },
+      ],
     },
     {
-      num: '02',
-      title: 'Prepare your event and templates',
-      body: 'Review the date, venue, pass artwork, and WhatsApp template names (Invite, Pass, Reminders 1–3, Check-in Welcome, and Thank-you) in Settings, and test each one on your own phone first.',
+      label: 'Part 2',
+      heading: 'Add your guests',
+      intro: 'A guest must be in the tool\'s guest list before the tool can send them a QR pass.',
+      steps: [
+        {
+          title: 'Three ways to add guests',
+          where: 'Run Event → Guests',
+          points: [
+            'One by one: use the add-guest box and type the name and WhatsApp number.',
+            'Many at once: upload an Excel / CSV file, or paste a list of names and numbers.',
+            'From the Google Sheet: add rows in the sheet (Name, Phone Number), then press Sync in the tool. Rows added in the sheet appear in the tool only after a Sync.',
+            'Names are kept exactly as you type them. The tool never adds or removes "Dr.".',
+          ],
+        },
+        {
+          title: 'Check the list',
+          points: [
+            'Use the search box to find a guest by name or number. If a guest is not found here, the tool does not know them.',
+            'Rows with a wrong or missing number are listed under "Needs attention" so you can correct them.',
+            'Press "Save to cloud now" after adding guests.',
+          ],
+        },
+      ],
     },
     {
-      num: '03',
-      title: 'Connect Tubelight and its reply address',
-      body: 'Save your Tubelight username and password in Settings and press Test connection. In the Tubelight portal (Settings → Webhook settings) the WhatsApp reply address must be this tool’s webhook address, so that every Yes/No reply reaches this tool and the QR pass is sent by itself — no laptop and no Google script needed.',
+      label: 'Part 3',
+      heading: 'Send invitations and QR passes',
+      intro: 'Nothing is sent until you press a Send button and confirm. The tool never sends by itself, except the replies described below.',
+      steps: [
+        {
+          title: 'Send the invitation',
+          where: 'Run Event → "Send WhatsApp & Unreceived"',
+          points: [
+            'Make sure the event is Live and "Practice mode" is off (in practice mode nothing is really sent).',
+            'Press Send invite, read the number of guests, and confirm. The tool sends at a steady pace and skips anyone who already received it.',
+            'If it stops with "Daily limit", it continues the next day; press Resume.',
+          ],
+        },
+        {
+          title: 'Personalised invitations (for selected guests)',
+          where: 'Run Event → Guests → tick the guests → Personalised invite',
+          points: [
+            'Tick the guests, choose your personalised template, and add the personal line if your template has one.',
+            'If the template has a picture at the top, upload it under "Upload personalised image".',
+            'Send from this screen to the ticked guests. Do not use the Test button for real guests.',
+          ],
+        },
+        {
+          title: 'What happens when a guest replies',
+          points: [
+            'Guest taps "Yes, I will attend": the tool marks Yes and sends that guest their own QR pass on WhatsApp, once.',
+            'Guest taps "No": the tool marks No. No pass is sent.',
+            'This happens by itself, day or night. You do not need to press anything.',
+            'You can see every reply and what the tool did with it under Run Event → "Webhook & Simulate Reply".',
+          ],
+        },
+        {
+          title: 'If a guest said Yes but got no QR pass',
+          points: [
+            'Look at the red bar "reply(s) need attention" on the Guests screen and press "Review & Send QR". Each line says why the reply was not matched.',
+            'Most common reasons: the event was not Live at that time, or the number was not in the guest list.',
+            'Fix the reason (make the event Live, or add the guest). Then, in the green "Event is LIVE" bar, press "Find guests who said Yes earlier but got no QR". The tool shows how many it found and asks before sending their passes.',
+            'For one guest: open their row and press "Mark Yes + QR".',
+          ],
+        },
+      ],
     },
     {
-      num: '04',
-      title: 'Google Sheet (connected by default for the Andheri event)',
-      body: 'The Andheri event is already connected to its Google Sheet, tab "Sheet1". Sign in here with a Google account that can edit that sheet. Changes are written to the sheet while an organiser has this dashboard open (and for about 50 minutes after); otherwise they wait in a queue and are written the next time someone opens it. For other events, paste the sheet link under Run Event → Google Sheets. The Apps Script below is optional: add it only if the sheet must update at all times with nobody signed in.',
+      label: 'Part 4',
+      heading: 'Reminders',
+      intro: 'Every reminder keeps each guest\'s same Pass ID and QR code. A guest never gets the same reminder twice.',
+      steps: [
+        {
+          title: 'Reminder 1, 2 and 3',
+          where: 'Run Event → "Send WhatsApp & Unreceived" → Reminders',
+          points: [
+            'Choose Reminder 1, 2 or 3, then who should get it: everyone invited, only guests who said Yes, or guests not checked in yet.',
+            'Press Test to send it to your own phone first. Then press Send and confirm.',
+            'These reminders always carry the guest\'s QR pass picture.',
+          ],
+        },
+        {
+          title: 'Reminder 4 (with or without the QR pass)',
+          where: 'Same screen, the box "Reminder 4" under the reminder button',
+          points: [
+            'Type the Reminder 4 template name. Tick "Attach QR pass" if you want each guest\'s QR pass sent with it; leave it unticked for a plain reminder.',
+            'Press Save. A "Test Reminder 4" box and the Send button appear after saving.',
+            'Test it on your own number, choose who should get it, press "Send Reminder 4" and then "Yes, send now".',
+          ],
+        },
+      ],
     },
     {
-      num: '05',
-      title: 'Load the guest list (up to 20,000+ doctors)',
-      body: 'Add guests individually, paste lines, upload CSV/Excel, or let the connected sheet bring in new rows. To bring guests from the previous tool, use "Import from previous tool": it keeps every Pass ID, Yes/No and QR-sent status exactly as it was and sends no messages.',
+      label: 'Part 5',
+      heading: 'On the event day',
+      intro: 'Do the first two steps the evening before.',
+      steps: [
+        {
+          title: 'Give reception the door scanner',
+          where: 'Run Event → "Door Scanner & Google Sheet"',
+          points: [
+            `Copy the Door Scanner link and send it to the reception phones. The PIN for this event is ${staffPin}.`,
+            'Staff open the link, enter the PIN and their name, and point the camera at a guest\'s QR pass. Green means welcome; it also says if the pass was already used.',
+            'A guest without their phone: type their name or number in the scanner\'s search box and check them in from there.',
+            'For a desk with a USB barcode scanner, use the "USB Self Check-in Kiosk" link instead.',
+            'Test one pass the evening before, then undo that test check-in from the guest list.',
+          ],
+        },
+        {
+          title: 'Guests who are not on the list (walk-ins)',
+          where: 'Settings → "Walk-in registration, automatic messages & Reminder 4"',
+          points: [
+            'Switch the walk-in form ON. Download the QR picture shown there, print it and keep it at reception.',
+            'The guest scans it, types name, WhatsApp number and hospital / organisation, and receives a QR pass on WhatsApp. Then check them in like everyone else.',
+            'Switch the form OFF after the event.',
+          ],
+        },
+        {
+          title: 'Welcome message at check-in',
+          where: 'Settings → WhatsApp templates → Check-in Welcome',
+          points: [
+            'If a Check-in Welcome template is saved and "Send on check-in" is on, each guest gets the welcome message the moment they are checked in.',
+            'A text-only template works; no picture is needed.',
+          ],
+        },
+        {
+          title: 'During the event',
+          points: [
+            'Keep the tool open on one laptop at the organiser desk for the whole event.',
+            'The numbers at the top (Guests, Invited, Yes, QR sent, Checked in) update by themselves. The Analytics screen shows arrivals over time.',
+            'When the doors close, press "Save to cloud now" once.',
+          ],
+        },
+      ],
     },
     {
-      num: '06',
-      title: 'Send invitations and automatic QR passes',
-      body: 'Keep the event status Live (and Practice Mode off) before sending. Invitations go out at your configured pace. Whenever a guest taps Yes, exactly one QR pass is sent, also for guests who were invited from the previous tool.',
-    },
-    {
-      num: '07',
-      title: 'Personalised invites',
-      body: 'Choose your personalised Tubelight template. If the template has a picture at the top, a picture must be sent with it: upload it under "Upload personalised image". The tool never falls back to the common invite template or common invite picture, and it tells you plainly if a picture is missing.',
-    },
-    {
-      num: '08',
-      title: 'Send Reminder 1, Reminder 2, and Reminder 3',
-      body: 'Send up to three reminder waves (to all invited, Yes guests only, or guests not yet checked in). Every wave keeps each doctor’s exact same Pass ID and QR code.',
-    },
-    {
-      num: '09',
-      title: 'Check guests in at the door (with optional WhatsApp welcome)',
-      body: `Share the Door Scanner link and fixed 6-digit PIN (${staffPin}) with reception staff. Each event has its own scanner link and PIN, so a pass is only accepted for its own event. Each scan marks check-in once, triggers the Check-in Welcome message if enabled, and updates "Checked in" in your Google Sheet.`,
-    },
-    {
-      num: '10',
-      title: 'Track live arrivals & send Thank-you messages',
-      body: 'Monitor real-time conversion funnels and arrival velocity on the Analytics Dashboard. The Thank-you message goes by itself 8 hours after each guest checks in, once the Thank-you template name is added in Settings (you can change the hours or switch it off there).',
-    },
-    {
-      num: '11',
-      title: 'Guests who are not on the list (walk-in registration)',
-      body: 'In Settings, open "Walk-in registration & automatic messages" and switch the form on. Print the QR shown there and keep it at reception. A guest scans it, types name, WhatsApp number and hospital / organisation, is added to the guest list and Google Sheet (marked "Walk-in"), and gets a QR pass on WhatsApp by itself. Then check them in at the door like everyone else. Switch the form off after the event.',
-    },
-  ];
-
-  const savedPlaces = [
-    {
-      title: 'Cloud copy',
-      body: 'The safe, permanent copy of every event, guest, reply, QR pass and check-in. The bar at the top of the dashboard shows "Last saved to cloud" with the time. Everyone on the organiser list sees the same saved data.',
-    },
-    {
-      title: 'Google Sheet',
-      body: 'A readable copy for the team: name, phone, Invite status (RSVP), QR sent, Pass ID, check-in and reminder columns. The Remarks column and any other columns are never changed by this tool.',
+      label: 'Part 6',
+      heading: 'After the event',
+      intro: '',
+      steps: [
+        {
+          title: 'Thank-you message',
+          points: [
+            'If a Thank-you template is saved, each guest who checked in gets it by itself 8 hours after their check-in. Nothing to press.',
+            'To change the hours or switch it off: Settings → "Walk-in registration, automatic messages & Reminder 4" → Thank-you message.',
+          ],
+        },
+        {
+          title: 'Close the event',
+          points: [
+            'Once the thank-you messages have gone, set the event to "closed" (Run Event → "Door Scanner & Google Sheet" → draft · live · closed).',
+            'A closed event keeps all its records but no longer answers replies or scans.',
+          ],
+        },
+      ],
     },
   ];
 
   const saveMoments = [
     {
-      when: 'When you open the dashboard',
+      when: 'When you open the tool',
       what: 'Look at the bar at the top. "Last saved to cloud" should show a recent time with no red warning, and "Sheet" should say connected.',
     },
     {
-      when: 'After adding or importing guests',
-      what: 'Press "Save to cloud now" and wait for the time to change. Then press "Write everything to sheet now" so the Google Sheet gets every guest.',
+      when: 'After adding guests or changing Settings',
+      what: 'Press "Save to cloud now" and wait for the time to change. Then press "Write everything to sheet now".',
     },
     {
       when: 'After sending invitations or a reminder',
-      what: 'Wait until sending finishes, then press "Save to cloud now". The sheet updates by itself; if it shows "changes waiting" for more than 5 minutes, press "Write everything to sheet now".',
+      what: 'Wait until sending finishes, then press "Save to cloud now".',
     },
     {
-      when: 'Before you close the dashboard',
-      what: 'Press "Save to cloud now" and check the sheet shows "0 change(s) waiting". Replies still come in and QR passes still go out while the dashboard is closed.',
+      when: 'Before you close the tool for the day',
+      what: 'Press "Save to cloud now" and check the sheet shows "0 change(s) waiting".',
     },
     {
-      when: 'The evening before the event',
-      what: 'Press both buttons. Then open the Door Scanner on the reception phone, enter the PIN and test one pass (or type a Pass ID in the scanner search box). Undo that test check-in from the guest list afterwards.',
-    },
-    {
-      when: 'On event day',
-      what: 'Keep one dashboard open on a laptop the whole day so saving and sheet updates keep running. Press "Save to cloud now" once when the doors close.',
+      when: 'If you see "Your saved data is still loading"',
+      what: 'Refresh the page, wait about 10 seconds, and try again. Do not re-type everything.',
     },
     {
       when: 'If you see a red warning',
-      what: 'Press the same button once more. If the warning stays, do not close the dashboard — tell the event owner straight away.',
+      what: 'Press the same button once more. If it stays red, keep the tool open and tell the event owner.',
     },
   ];
-  const headerRowTabDelimited = SHEET_HEADER_COLUMNS.join('\t');
+
+  const troubles = [
+    {
+      problem: 'A guest tapped Yes but got no QR pass',
+      fix: 'Check the event is Live and the guest\'s number is in the Guests list. Then press "Find guests who said Yes earlier but got no QR" in the green bar. The Needs attention list states the exact reason for each reply.',
+    },
+    {
+      problem: 'I tapped Yes on a Test message and nothing came',
+      fix: 'That is expected. A Test message does not add you as a guest. Add your number as a guest and send the invite from the guest list.',
+    },
+    {
+      problem: 'A message shows "Failed"',
+      fix: 'Open Delivery report to read the reason. Usual causes: the template name does not match Tubelight exactly, the template is not approved yet, or a template with a picture was sent without one.',
+    },
+    {
+      problem: '"Template name is empty. Set it first."',
+      fix: 'Type or pick the template name in Settings → WhatsApp templates and press Save. Refresh the page and check the name is still there.',
+    },
+    {
+      problem: 'The Google Sheet is not updating',
+      fix: 'Check the sheet is shared as Editor with the address in the yellow "Make saving permanent" box. Then press "Write everything to sheet now".',
+    },
+    {
+      problem: 'A new guest in the sheet does not appear in the tool',
+      fix: 'Press Sync. Check the row has both a name and a phone number.',
+    },
+    {
+      problem: 'A colleague sees "Not authorised"',
+      fix: 'Add their exact Google email in Settings → organiser list, press "Save to cloud now", and ask them to sign in again.',
+    },
+    {
+      problem: 'The scanner says the pass is not valid',
+      fix: 'The pass belongs to a different event, or the event is not Live. Search the guest by name in the scanner and check them in from there.',
+    },
+    {
+      problem: 'Nothing is being sent at all',
+      fix: 'Check "Practice mode" is off, the event is Live, and "Test connection" for Tubelight succeeds.',
+    },
+  ];
 
   return (
     <div className="max-w-[960px] mx-auto px-4 sm:px-6 py-8 space-y-6">
@@ -196,48 +320,52 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
         <p className="font-label text-xs text-[#4e0e96] mb-2">Organiser guide</p>
         <h1 className="text-3xl text-[#2e2145] mb-2">How to run an event</h1>
         <p className="text-[16px] text-[#4a3a68]">
-          Specialised cancer care, shaped around you. Follow these eleven calm steps from sign-in to reception check-in for <strong className="text-[#2e2145]">{eventName}</strong>. The Google Apps Script at the bottom is optional.
+          Everything you need to run <strong className="text-[#2e2145]">{eventName}</strong> yourself, from setting up to
+          the thank-you message. Follow the parts in order. Each step says where to click and what you should see.
         </p>
+        <div className="mt-4 p-4 rounded-2xl bg-[#f4efff] border border-[#cdb4f4] text-sm text-[#2e2145] space-y-1">
+          <p className="font-semibold">The short version</p>
+          <p>
+            1. Make the event Live. 2. Connect WhatsApp and the Google Sheet. 3. Save the template names and test them.
+            4. Add guests. 5. Send invites. 6. QR passes go out by themselves when guests tap Yes. 7. Send reminders. 8.
+            Scan passes at the door. 9. Thank-you goes by itself.
+          </p>
+        </div>
       </div>
 
-      <div className="space-y-4">
-        {steps.map((s) => (
-          <div key={s.num} className="sso-card p-6 flex gap-5 items-start">
-            <span className="font-mono-num text-xl font-medium text-[#4e0e96] shrink-0 pt-0.5">{s.num}</span>
-            <div>
-              <h2 className="text-xl text-[#2e2145] mb-1.5">{s.title}</h2>
-              <p className="text-[15px] text-[#4a3a68] leading-relaxed">{s.body}</p>
-            </div>
+      {parts.map((part) => (
+        <section key={part.label} className="space-y-3">
+          <div className="sso-panel p-5 sm:p-6">
+            <p className="font-label text-xs text-[#4e0e96] mb-1">{part.label}</p>
+            <h2 className="text-2xl text-[#2e2145]">{part.heading}</h2>
+            {part.intro && <p className="text-sm text-[#4a3a68] mt-1">{part.intro}</p>}
           </div>
-        ))}
-      </div>
+          {part.steps.map((s, i) => (
+            <div key={s.title} className="sso-card p-5 sm:p-6 flex gap-4 items-start">
+              <span className="font-mono-num text-lg font-medium text-[#4e0e96] shrink-0 pt-0.5">{i + 1}</span>
+              <div className="min-w-0">
+                <h3 className="text-lg text-[#2e2145]">{s.title}</h3>
+                {s.where && (
+                  <p className="text-xs text-[#4e0e96] font-medium mt-0.5">Where: {s.where}</p>
+                )}
+                <ul className="mt-2 space-y-1.5 list-disc list-outside pl-5 text-[14px] text-[#4a3a68] leading-relaxed">
+                  {s.points.map((p) => (
+                    <li key={p}>{p}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          ))}
+        </section>
+      ))}
 
-      {/* Where the data is saved */}
       <section className="sso-panel p-6 sm:p-8 space-y-4">
         <div>
           <p className="font-label text-xs text-[#4e0e96] mb-1">Saving</p>
-          <h2 className="text-2xl text-[#2e2145]">Where your data is saved</h2>
+          <h2 className="text-2xl text-[#2e2145]">Keeping your work safe</h2>
           <p className="text-sm text-[#4a3a68] mt-1">
-            Your work is saved in two places. Saving happens by itself while the dashboard is open; the checklist below says when to press the buttons yourself.
-          </p>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {savedPlaces.map((place) => (
-            <div key={place.title} className="p-4 rounded-2xl bg-[#f6f7f9] border border-[#e0e4ea]">
-              <h3 className="text-sm font-semibold text-[#2e2145] mb-1.5">{place.title}</h3>
-              <p className="text-xs text-[#4a3a68] leading-relaxed">{place.body}</p>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* When to press the save buttons */}
-      <section className="sso-panel p-6 sm:p-8 space-y-4">
-        <div>
-          <p className="font-label text-xs text-[#4e0e96] mb-1">Checklist</p>
-          <h2 className="text-2xl text-[#2e2145]">When to press &ldquo;Save to cloud now&rdquo; and &ldquo;Write everything to sheet now&rdquo;</h2>
-          <p className="text-sm text-[#4a3a68] mt-1">
-            Both buttons are in the bar at the top of the dashboard. Pressing them more often never does any harm and never sends a message.
+            Your work is saved by itself while the tool is open. Both buttons below are in the bar at the top. Pressing
+            them never sends a message and never does harm.
           </p>
         </div>
         <ol className="space-y-2">
@@ -253,160 +381,19 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({
         </ol>
       </section>
 
-      {/* Embedded Google Apps Script Bridge inside "How to run an event" */}
-      <section className="sso-panel p-6 sm:p-8 space-y-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <p className="font-label text-xs text-[#4e0e96] mb-1 flex items-center gap-1.5">
-              <Code2 className="w-3.5 h-3.5" />
-              <span>Google Sheet Bridge Script ({eventName})</span>
-            </p>
-            <h2 className="text-2xl text-[#2e2145]">Optional: Google Apps Script (`Code.gs`) — Save &amp; Setup Steps</h2>
-            <p className="text-sm text-[#4a3a68] mt-1">
-              Pre-configured for your event with all 13 columns (including <strong>Check-in Welcome</strong>, <strong>Thank-you Sent</strong>, and <strong>Invite Sent</strong>).
-            </p>
-          </div>
-          {eventId && (
-            <button
-              type="button"
-              onClick={() => void loadBridgeScript()}
-              disabled={bridgeLoading}
-              className="px-3.5 py-2 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f6f7f9] text-xs font-label text-[#2e2145] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${bridgeLoading ? 'animate-spin' : ''}`} />
-              <span>Refresh script</span>
-            </button>
-          )}
+      <section className="sso-panel p-6 sm:p-8 space-y-4">
+        <div>
+          <p className="font-label text-xs text-[#4e0e96] mb-1">Help</p>
+          <h2 className="text-2xl text-[#2e2145]">If something does not work</h2>
         </div>
-
-        {/* Sheet Columns & Setup Steps */}
-        <div className="p-4 sm:p-5 rounded-2xl bg-[#f4efff] border border-[#cdb4f4] text-xs text-[#2e2145] space-y-3">
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="font-semibold text-[#2e2145]">
-                Step A — Sheet tab <code className="font-mono-num text-[#4e0e96]">{bridgeData?.sheetTab || 'qr_invite'}</code> Row 1 columns (13 columns):
-              </p>
-              <button
-                type="button"
-                onClick={() => void handleCopy(headerRowTabDelimited, 'guide_headers')}
-                className="px-3 py-1 rounded-full bg-white border border-[#cdb4f4] text-[11px] font-label text-[#4e0e96] inline-flex items-center gap-1 cursor-pointer"
-              >
-                {copiedKey === 'guide_headers' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                <span>{copiedKey === 'guide_headers' ? 'Copied row 1 headers' : 'Copy row 1 headers'}</span>
-              </button>
+        <div className="space-y-2">
+          {troubles.map((t) => (
+            <div key={t.problem} className="p-4 rounded-2xl bg-[#f6f7f9] border border-[#e0e4ea]">
+              <h3 className="text-sm font-semibold text-[#2e2145]">{t.problem}</h3>
+              <p className="text-xs text-[#4a3a68] leading-relaxed mt-0.5">{t.fix}</p>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {SHEET_HEADER_COLUMNS.map((col, idx) => (
-                <span
-                  key={col}
-                  className="px-2 py-0.5 rounded-md bg-white border border-[#e0e4ea] font-mono-num text-[11px] text-[#2e2145]"
-                >
-                  {String.fromCharCode(65 + idx)}: {col}
-                </span>
-              ))}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <p className="font-semibold text-[#2e2145]">Step B — Save &amp; deploy the script in Google Sheets:</p>
-            <ol className="list-decimal list-inside space-y-1 text-[#4a3a68] leading-relaxed">
-              <li>
-                Open your Google Sheet → <strong>Extensions → Apps Script</strong>, paste the code below into{' '}
-                <code className="font-mono-num text-[#2e2145]">Code.gs</code>, and press <strong>Save</strong>.
-              </li>
-              <li>
-                Open <strong>Project Settings → Script Properties → Add script property</strong> and save these 4 values:{' '}
-                <code className="font-mono-num text-[#2e2145]">BRIDGE_TOKEN</code> (shown below),{' '}
-                <code className="font-mono-num text-[#2e2145]">WEBHOOK_SECRET</code> (any random secret for Tubelight webhook),{' '}
-                <code className="font-mono-num text-[#2e2145]">TUBELIGHT_USERNAME</code>, and{' '}
-                <code className="font-mono-num text-[#2e2145]">TUBELIGHT_PASSWORD</code>.
-              </li>
-              <li>
-                Click <strong>Deploy → New deployment → Web app</strong> (Execute as <em>Me</em>, Who has access: <em>Anyone</em>), authorize permissions, and paste the Web App <code className="font-mono-num text-[#2e2145]">/exec</code> URL into <strong>Run Event → Google Sheets → Advanced → Apps Script Web App URL → Save URL</strong>.
-              </li>
-              <li>
-                Open <strong>Triggers (alarm icon) → Add Trigger</strong> and set <code className="font-mono-num text-[#2e2145]">syncWithTool</code> to run <strong>Time-driven → Minutes timer → Every minute</strong>.
-              </li>
-            </ol>
-          </div>
+          ))}
         </div>
-
-        {bridgeError && (
-          <p className="text-xs text-[#ce0035] bg-[#fdeef1] px-4 py-3 rounded-xl">{bridgeError}</p>
-        )}
-
-        {bridgeLoading && !bridgeData ? (
-          <p className="text-sm text-[#4a3a68]">Loading event script...</p>
-        ) : bridgeData ? (
-          <>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="p-3.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-1">
-                <p className="text-[#656c78]">SYNC_URL (already embedded in Code.gs)</p>
-                <div className="flex items-center justify-between gap-2">
-                  <code className="font-mono-num break-all text-[#2e2145]">{bridgeData.syncUrl}</code>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopy(bridgeData.syncUrl, 'guide_sync_url')}
-                    className="shrink-0 px-2.5 py-1 rounded-full bg-white border border-[#e0e4ea] text-[11px] cursor-pointer"
-                  >
-                    {copiedKey === 'guide_sync_url' ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-              </div>
-              <div className="p-3.5 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea] space-y-1">
-                <p className="text-[#656c78]">BRIDGE_TOKEN (add in Script Properties)</p>
-                <div className="flex items-center justify-between gap-2">
-                  <code className="font-mono-num break-all text-[#2e2145]">{bridgeData.bridgeToken}</code>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopy(bridgeData.bridgeToken, 'guide_bridge_tok')}
-                    className="shrink-0 px-2.5 py-1 rounded-full bg-white border border-[#e0e4ea] text-[11px] cursor-pointer"
-                  >
-                    {copiedKey === 'guide_bridge_tok' ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowScriptCode((v) => !v)}
-                  className="text-xs font-label text-[#4e0e96] hover:underline cursor-pointer"
-                >
-                  {showScriptCode ? 'Hide Code.gs preview' : 'Show Code.gs preview'}
-                </button>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleSaveFile}
-                    className="px-4 py-2 rounded-full border border-[#e0e4ea] bg-white hover:bg-[#f6f7f9] text-[#2e2145] text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Save Code.gs</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopy(bridgeData.code, 'guide_code')}
-                    className="sso-primary-gradient text-white px-4 py-2 rounded-full text-xs font-label inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {copiedKey === 'guide_code' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedKey === 'guide_code' ? 'Copied Code.gs' : 'Copy Code.gs'}</span>
-                  </button>
-                </div>
-              </div>
-
-              {showScriptCode && (
-                <pre className="p-4 rounded-2xl bg-[#150e24] text-[#e7dcfb] text-[11px] font-mono-num overflow-x-auto max-h-96 leading-relaxed">
-                  {bridgeData.code}
-                </pre>
-              )}
-            </div>
-          </>
-        ) : (
-          <p className="text-sm text-[#4a3a68]">Select or create an event to load its pre-configured Apps Script.</p>
-        )}
       </section>
     </div>
   );
