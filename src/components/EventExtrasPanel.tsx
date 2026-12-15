@@ -8,12 +8,20 @@ interface ExtrasInfo {
   registerQrUrl: string;
   thankyouTemplateSet: boolean;
   checkinMessageOn: boolean;
+  reminder4Template: string;
+  reminder4WithQr: boolean;
+  reminder4Pending: number;
+  reminder4Sent: number;
 }
 
 /** Walk-in registration switch + QR, and the automatic Check-in / Thank-you message status. */
 export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isViewer: boolean }) {
   const [info, setInfo] = useState<ExtrasInfo | null>(null);
   const [hours, setHours] = useState('8');
+  const [r4Template, setR4Template] = useState('');
+  const [r4WithQr, setR4WithQr] = useState(false);
+  const [r4Audience, setR4Audience] = useState<'all' | 'yes_only' | 'not_checked_in'>('all');
+  const [r4Confirm, setR4Confirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -25,6 +33,8 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
       if (res.ok) {
         setInfo(data as ExtrasInfo);
         setHours(String((data as ExtrasInfo).thankyouAutoHours));
+        setR4Template((data as ExtrasInfo).reminder4Template ?? '');
+        setR4WithQr(Boolean((data as ExtrasInfo).reminder4WithQr));
       }
     } catch {
       // shown as "Loading..." until the next try
@@ -36,7 +46,32 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
     void load();
   }, [load]);
 
-  const save = async (body: { walkinOpen?: boolean; thankyouAutoHours?: number }, okText: string) => {
+  const sendReminder4 = async () => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch(`/api/organiser/events/${eventId}/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'reminder_4', audience: r4Audience === 'all' ? '' : r4Audience }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not start Reminder 4.');
+      setNotice(`Reminder 4 started for ${data.totalCount} guest(s). Progress shows in Run Event.`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start Reminder 4.');
+    } finally {
+      setBusy(false);
+      setR4Confirm(false);
+    }
+  };
+
+  const save = async (
+    body: { walkinOpen?: boolean; thankyouAutoHours?: number; reminder4Template?: string; reminder4WithQr?: boolean },
+    okText: string,
+  ) => {
     setBusy(true);
     setError('');
     setNotice('');
@@ -160,6 +195,90 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
               Save
             </button>
           </div>
+        )}
+      </div>
+
+      <div className="space-y-2 border-t border-[#e0e4ea] pt-4">
+        <h3 className="text-base font-semibold text-[#2e2145]">Reminder 4 (with or without QR pass)</h3>
+        <p className="text-xs text-[#656c78]">
+          An extra reminder with its own template. Tick the box to attach each guest&apos;s own QR pass picture (the
+          template must have a picture at the top). Sent so far: {info.reminder4Sent}. Not yet received:{' '}
+          {info.reminder4Pending}.
+        </p>
+        {!isViewer && (
+          <>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={r4Template}
+                onChange={(e) => setR4Template(e.target.value)}
+                placeholder="Reminder 4 template name"
+                className="flex-1 min-w-[220px] px-3 py-1.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+              />
+              <label className="flex items-center gap-1.5 text-xs text-[#4a3a68] cursor-pointer">
+                <input type="checkbox" checked={r4WithQr} onChange={(e) => setR4WithQr(e.target.checked)} />
+                Attach QR pass
+              </label>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void save({ reminder4Template: r4Template.trim(), reminder4WithQr: r4WithQr }, 'Reminder 4 saved.')
+                }
+                className="px-4 py-1.5 rounded-full border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] text-xs font-label cursor-pointer disabled:opacity-50"
+              >
+                Save
+              </button>
+            </div>
+            {info.reminder4Template && (
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={r4Audience}
+                  onChange={(e) => {
+                    setR4Audience(e.target.value as 'all' | 'yes_only' | 'not_checked_in');
+                    setR4Confirm(false);
+                  }}
+                  className="px-3 py-1.5 rounded-xl border border-[#e0e4ea] text-xs"
+                >
+                  <option value="all">Everyone invited</option>
+                  <option value="yes_only">Only guests who said Yes</option>
+                  <option value="not_checked_in">Invited, not checked in yet</option>
+                </select>
+                {!r4Confirm ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setR4Confirm(true)}
+                    className="px-4 py-1.5 rounded-full bg-[#4e0e96] text-white text-xs font-label cursor-pointer disabled:opacity-50"
+                  >
+                    Send Reminder 4
+                  </button>
+                ) : (
+                  <>
+                    <span className="text-xs text-[#d24a00]">
+                      This sends real WhatsApp messages using {info.reminder4Template}
+                      {info.reminder4WithQr ? ' with QR pass' : ''}. Each guest gets it only once.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void sendReminder4()}
+                      className="px-4 py-1.5 rounded-full bg-[#ce0035] text-white text-xs font-label cursor-pointer disabled:opacity-50"
+                    >
+                      Yes, send now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setR4Confirm(false)}
+                      className="px-4 py-1.5 rounded-full border border-[#e0e4ea] text-xs font-label cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </>
         )}
       </div>
 
