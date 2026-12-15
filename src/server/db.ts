@@ -941,7 +941,8 @@ export function applyDefaultAndheriSheet(db: Database.Database): void {
   db.prepare(
     `UPDATE events
      SET sheet_id = ?, sheet_tab = ?
-     WHERE slug = 'sso-andheri' AND (sheet_id IS NULL OR TRIM(sheet_id) = '')`,
+     WHERE (sheet_id IS NULL OR TRIM(sheet_id) = '')
+       AND (slug LIKE 'sso-andheri%' OR (SELECT COUNT(*) FROM events) = 1)`,
   ).run(sheetId, sheetTab);
 }
 
