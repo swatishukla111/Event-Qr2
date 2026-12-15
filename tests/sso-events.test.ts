@@ -66,7 +66,7 @@ import {
 } from '../src/server/sheets.ts';
 import { processAutoThankyou } from '../src/server/workers.ts';
 import { buildWorkspaceBackupSnapshot, restoreWorkspaceBackupSnapshot } from '../src/server/cloudBackup.ts';
-import { getEventExtras, saveEventExtras } from '../src/server/db.ts';
+import { getEventExtras, saveEventExtras, applyDefaultSendOnCheckin, markSendOnCheckinChosen } from '../src/server/db.ts';
 import { importPreviousToolCsv } from '../src/server/legacyImport.ts';
 import { formatIst, parseIstTimestampToUtcIso } from '../src/server/time.ts';
 import {
@@ -4500,6 +4500,30 @@ describe('Google Sheet sync speed', () => {
       expect(sheetRows.length).toBe(1401); // header + 1,400 guests, no duplicates
     } finally {
       globalThis.fetch = realFetch;
+      db.close();
+    }
+  });
+});
+
+describe('Check-in message switch is ON by default', () => {
+  it('is on for a new event, comes back on after a restore of an older copy, and respects an organiser who switched it off', async () => {
+    const db = createDatabase(':memory:');
+    try {
+      const ev = ensureDefaultEvent(db);
+      expect(ev.send_on_checkin).toBe(1);
+
+      // An older saved copy had it off and the organiser never chose: it is switched on
+      db.prepare('UPDATE events SET send_on_checkin = 0 WHERE id = ?').run(ev.id);
+      applyDefaultSendOnCheckin(db);
+      expect((db.prepare('SELECT send_on_checkin AS v FROM events WHERE id = ?').get(ev.id) as { v: number }).v).toBe(1);
+
+      // The organiser switches it off themselves: it stays off
+      markSendOnCheckinChosen(db, ev.slug);
+      db.prepare('UPDATE events SET send_on_checkin = 0 WHERE id = ?').run(ev.id);
+      applyDefaultSendOnCheckin(db);
+      ensureDefaultEvent(db);
+      expect((db.prepare('SELECT send_on_checkin AS v FROM events WHERE id = ?').get(ev.id) as { v: number }).v).toBe(0);
+    } finally {
       db.close();
     }
   });
