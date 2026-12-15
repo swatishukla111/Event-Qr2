@@ -4676,3 +4676,25 @@ describe('A template saved just after a restart is not undone by the older saved
     }
   });
 });
+
+describe('An added person can open the live tool even before the owner has opened it', () => {
+  it('finds the person and their role in the saved copy, and nobody else', async () => {
+    const { parseCloudAllowlistRole } = await import('../src/server/auth.ts');
+    const row = (email: string, role: string) => ({
+      mapValue: { fields: { email: { stringValue: email }, role: { stringValue: role } } },
+    });
+    const doc = {
+      fields: {
+        payload: {
+          mapValue: {
+            fields: { allowlist: { arrayValue: { values: [row('Helper@Example.com', 'organiser'), row('look@example.com', 'viewer')] } } },
+          },
+        },
+      },
+    };
+    expect(parseCloudAllowlistRole(doc, 'helper@example.com')).toBe('organiser');
+    expect(parseCloudAllowlistRole(doc, 'look@example.com')).toBe('viewer');
+    expect(parseCloudAllowlistRole(doc, 'stranger@example.com')).toBeNull();
+    expect(parseCloudAllowlistRole({}, 'helper@example.com')).toBeNull();
+  });
+});
