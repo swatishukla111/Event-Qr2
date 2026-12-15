@@ -4431,3 +4431,76 @@ describe('Organiser access stays safe after a restart of the live tool', () => {
     }
   });
 });
+
+describe('Google Sheet sync speed', () => {
+  it('writes 1,400 guests in one request and never runs two syncs of the same event side by side', async () => {
+    const db = createDatabase(':memory:');
+    const realFetch = globalThis.fetch;
+    let sheetRows: unknown[][] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let appendCalls = 0;
+    let readCalls = 0;
+    try {
+      const ev = ensureDefaultEvent(db);
+      const now = new Date().toISOString();
+      const insert = db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (let i = 0; i < 1400; i++) {
+        const last10 = String(9000000000 + i);
+        insert.run(ev.id, `Dr. Guest ${i}`, `91${last10}`, last10, `SSO${String(i).padStart(4, '0')}abc`, now, now);
+      }
+
+      globalThis.fetch = (async (input: unknown, init?: { method?: string; body?: string }) => {
+        const url = String(input);
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          if (url.includes(':append')) {
+            appendCalls++;
+            const body = JSON.parse(String(init?.body ?? '{}')) as { values: unknown[][] };
+            const startRow = sheetRows.length + 1;
+            sheetRows = sheetRows.concat(body.values);
+            return new Response(JSON.stringify({ updates: { updatedRange: `'Sheet1'!A${startRow}:M${sheetRows.length}` } }));
+          }
+          if (url.includes('values:batchUpdate')) return new Response('{}');
+          if (url.includes('/values/') && (init?.method ?? 'GET') === 'GET') {
+            readCalls++;
+            return new Response(JSON.stringify({ values: sheetRows }));
+          }
+          if (url.includes('/values/')) {
+            const body = JSON.parse(String(init?.body ?? '{}')) as { values: unknown[][] };
+            if (sheetRows.length === 0) sheetRows = [body.values[0]];
+            else sheetRows[0] = body.values[0];
+            return new Response('{}');
+          }
+          return new Response(
+            JSON.stringify({ properties: { title: 'Andheri' }, sheets: [{ properties: { title: 'Sheet1' } }] }),
+          );
+        } finally {
+          inFlight--;
+        }
+      }) as typeof fetch;
+
+      // Three syncs asked for at the same moment (button + background writer + a new reply)
+      const results = await Promise.all([
+        syncGoogleSheetForEvent(db, ev, 'tok', 'test-speed-secret', 'a'),
+        syncGoogleSheetForEvent(db, ev, 'tok', 'test-speed-secret', 'b'),
+        syncGoogleSheetForEvent(db, ev, 'tok', 'test-speed-secret', 'c'),
+      ]);
+
+      expect(maxInFlight).toBe(1); // never side by side
+      expect(readCalls).toBe(2); // the first run, then one shared follow-up run
+      expect(appendCalls).toBe(1); // 1,400 guests in a single request
+      expect(results[0].appendedToSheet).toBe(1400);
+      expect(results[1].appendedToSheet).toBe(0); // nothing is written twice
+      expect(sheetRows.length).toBe(1401); // header + 1,400 guests, no duplicates
+    } finally {
+      globalThis.fetch = realFetch;
+      db.close();
+    }
+  });
+});
