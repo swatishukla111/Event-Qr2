@@ -1063,6 +1063,63 @@ export function registerAppRoutes(
     });
   });
 
+  // Automatic WhatsApp message when a guest is checked in. Never delays the scanner screen,
+  // and always writes one line in the activity list saying what happened and why.
+  let lastCheckinOffNoteMs = 0;
+  const autoCheckinMessage = (ev: EventRow, guestId: number, guestName: string, baseUrl: string): void => {
+    const template = (ev.template_checkin || '').trim();
+    const quietNote = (text: string) => {
+      // the same "switched off" note at most once in 10 minutes, so a busy door does not flood the list
+      if (Date.now() - lastCheckinOffNoteMs < 10 * 60 * 1000) return;
+      lastCheckinOffNoteMs = Date.now();
+      logActivity(db, ev.id, 'system', 'checkin_msg_skipped', text);
+    };
+    if (ev.send_on_checkin !== 1) {
+      quietNote(`Check-in message not sent to "${guestName}": the automatic check-in message is switched OFF for this event.`);
+      return;
+    }
+    if (!template) {
+      quietNote(`Check-in message not sent to "${guestName}": no check-in template name is saved for this event.`);
+      return;
+    }
+    if (!claimCheckinMsgForGuest(db, guestId)) {
+      const st = db.prepare('SELECT checkin_msg_status FROM guests WHERE id = ?').get(guestId) as
+        | { checkin_msg_status: string }
+        | undefined;
+      logActivity(
+        db,
+        ev.id,
+        'system',
+        'checkin_msg_skipped',
+        `Check-in message not sent again to "${guestName}": this guest already has it (status: ${st?.checkin_msg_status || 'unknown'}).`,
+      );
+      return;
+    }
+    const guestRow = db.prepare('SELECT * FROM guests WHERE id = ?').get(guestId) as GuestRow | undefined;
+    if (!guestRow) return;
+    setImmediate(() => {
+      sendCheckinMessageToGuest(db, ev, guestRow, baseUrl)
+        .then((r) => {
+          logActivity(
+            db,
+            ev.id,
+            'system',
+            r.ok ? 'checkin_msg_sent' : 'checkin_msg_failed',
+            r.ok
+              ? `Automatic check-in message (${template}) sent to "${guestName}" (${guestRow.phone})${ev.practice_mode === 1 ? ' - PRACTICE MODE, nothing really went out' : ''}.`
+              : `Automatic check-in message (${template}) to "${guestName}" (${guestRow.phone}) FAILED. Reason: ${r.error || 'not stated'}`,
+          );
+        })
+        .catch((err) => {
+          // never leave the guest stuck half-way: mark it failed so it can be sent again
+          const reason = String(err instanceof Error ? err.message : err).slice(0, 300);
+          db.prepare(
+            "UPDATE guests SET checkin_msg_status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND checkin_msg_status = 'claiming'",
+          ).run(reason, nowUtcIso(), guestRow.id);
+          logActivity(db, ev.id, 'system', 'checkin_msg_failed', `Automatic check-in message (${template}) to "${guestName}" FAILED. Reason: ${reason}`);
+        });
+    });
+  };
   app.post('/api/scan/:slug/checkin', scannerLimiter, requireStaff, (req: StaffRequest, res: Response) => {
     const slug = String(req.params.slug ?? '').trim();
     const ev = db.prepare('SELECT * FROM events WHERE slug = ?').get(slug) as EventRow | undefined;
@@ -1094,20 +1151,8 @@ export function registerAppRoutes(
         : null;
 
       // Asynchronous Check-in WhatsApp message (never delays the scanner screen)
-      if (ev.send_on_checkin === 1 && ev.template_checkin.trim() && claimCheckinMsgForGuest(db, outcome.guestId)) {
-        const guestRow = db.prepare('SELECT * FROM guests WHERE id = ?').get(outcome.guestId) as GuestRow | undefined;
-        if (guestRow) {
-          const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
-          setImmediate(() => {
-            sendCheckinMessageToGuest(db, ev, guestRow, baseUrl).catch((err) => {
-              // never leave the guest stuck half-way: mark it failed so it can be sent again
-              db.prepare(
-                "UPDATE guests SET checkin_msg_status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND checkin_msg_status = 'claiming'",
-              ).run(String(err instanceof Error ? err.message : err).slice(0, 300), nowUtcIso(), guestRow.id);
-            });
-          });
-        }
-      }
+      autoCheckinMessage(ev, outcome.guestId, outcome.name, getPublicBaseUrl(`${req.protocol}://${req.get('host')}`));
+
 
       scheduleImmediateSheetSync(db, ev.id, secrets.passIdSecret, outcome.guestId, 'scanner_checkin');
 
@@ -3857,20 +3902,8 @@ export function registerAppRoutes(
         'manual_checkin',
         `Manually checked in "${outcome.name}" (${outcome.passId}).`,
       );
-      if (ev.send_on_checkin === 1 && ev.template_checkin.trim() && claimCheckinMsgForGuest(db, outcome.guestId)) {
-        const guestRow = db.prepare('SELECT * FROM guests WHERE id = ?').get(outcome.guestId) as GuestRow | undefined;
-        if (guestRow) {
-          const baseUrl = getPublicBaseUrl(`${req.protocol}://${req.get('host')}`);
-          setImmediate(() => {
-            sendCheckinMessageToGuest(db, ev, guestRow, baseUrl).catch((err) => {
-              // never leave the guest stuck half-way: mark it failed so it can be sent again
-              db.prepare(
-                "UPDATE guests SET checkin_msg_status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND checkin_msg_status = 'claiming'",
-              ).run(String(err instanceof Error ? err.message : err).slice(0, 300), nowUtcIso(), guestRow.id);
-            });
-          });
-        }
-      }
+      autoCheckinMessage(ev, outcome.guestId, outcome.name, getPublicBaseUrl(`${req.protocol}://${req.get('host')}`));
+
       scheduleImmediateSheetSync(db, eventId, secrets.passIdSecret, outcome.guestId, 'manual_checkin');
     }
 
