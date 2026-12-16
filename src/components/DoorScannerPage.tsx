@@ -54,6 +54,7 @@ type ScanResultState =
   | {
       outcome: 'invalid';
       detail?: string;
+      code?: string;
     };
 
 interface SearchGuestHit {
@@ -412,7 +413,7 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
           return;
         }
         playFeedbackTone('invalid', soundEnabled);
-        showOverlay({ outcome: 'invalid' });
+        showOverlay({ outcome: 'invalid', code: payload.passId ? String(payload.passId).slice(0, 60) : undefined });
       } catch {
         // Network lost — do NOT show false Welcome
         setIsOnline(false);
@@ -939,6 +940,11 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
                 ? 'Please see the registration desk volunteer for quick assistance.'
                 : 'Use Guest Search below to verify by name or phone.'}
             </p>
+            {scanResult.code && (
+              <p className="text-sm opacity-90 font-mono-num break-all">
+                Code read by the scanner: {scanResult.code}
+              </p>
+            )}
           </>
         )}
       </div>
@@ -1095,6 +1101,7 @@ export const DoorScannerPage: React.FC<DoorScannerPageProps> = ({ slug }) => {
                   autoFocus
                   autoComplete="off"
                   autoCapitalize="off"
+                  autoCorrect="off"
                   spellCheck={false}
                   disabled={isClosed || !isOnline}
                   value={usbCode}
