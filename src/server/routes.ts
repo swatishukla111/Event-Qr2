@@ -3713,7 +3713,9 @@ export function registerAppRoutes(
     let nextPassId = guest.pass_id;
     let nextAttempt = guest.pass_attempt;
 
-    if (identityChanged) {
+    // A guest who already holds a pass keeps the same Pass ID, so the pass in their phone still opens the door
+    const passAlreadyOut = Boolean(guest.pass_at) || ['sent', 'delivered', 'read'].includes(String(guest.pass_status || ''));
+    if (identityChanged && !passAlreadyOut) {
       if (!secrets.passIdSecret) {
         res.status(503).json({
           error: 'Configuration error: PASS_ID_SECRET is missing from server environment settings.',
@@ -3746,7 +3748,7 @@ export function registerAppRoutes(
       req.organiser!.email,
       'guest_edited',
       identityChanged
-        ? `Edited "${guest.name}" -> "${nextName}" (${cleaned.phone}); Pass ID updated to ${nextPassId}.`
+        ? `Edited "${guest.name}" -> "${nextName}" (${cleaned.phone}); ${nextPassId !== guest.pass_id ? `Pass ID updated to ${nextPassId}` : `Pass ID kept as ${nextPassId} because the pass was already sent`}.`
         : `Updated details for "${nextName}".`,
     );
 
