@@ -880,7 +880,7 @@ export function claimCheckinMsgForGuest(db: Database.Database, guestId: number):
            updated_at = ?
        WHERE id = ?
          AND checked_in_at IS NOT NULL
-         AND checkin_msg_status = 'not_sent'`,
+         AND checkin_msg_status IN ('not_sent', 'failed')`,
     )
     .run(nowUtcIso(), guestId);
   return res.changes === 1;

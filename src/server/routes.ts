@@ -3815,7 +3815,7 @@ export function registerAppRoutes(
     }
 
     db.prepare(
-      "UPDATE guests SET checked_in_at = NULL, checked_in_by = NULL, checkin_msg_status = CASE WHEN checkin_msg_status = 'claiming' THEN 'not_sent' ELSE checkin_msg_status END, needs_sheet_sync = 1, updated_at = ? WHERE id = ?",
+      "UPDATE guests SET checked_in_at = NULL, checked_in_by = NULL, checkin_msg_status = 'not_sent', needs_sheet_sync = 1, updated_at = ? WHERE id = ?",
     ).run(nowUtcIso(), guestId);
     logActivity(
       db,
