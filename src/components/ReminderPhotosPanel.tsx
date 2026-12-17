@@ -53,8 +53,8 @@ async function blobToBase64(blob: Blob): Promise<string> {
 }
 
 /**
- * Your own photo for Reminder 1, 2 and 3. With a photo, that reminder carries the photo;
- * without one, it carries the guest's QR pass as before. "Reminder + QR" always carries the QR pass.
+ * Your own photo for Reminder 1, 2 and 3. These reminders never carry the QR pass;
+ * only "Reminder + QR" does.
  */
 export function ReminderPhotosPanel({ eventSlug, isViewer }: { eventSlug: string; isViewer: boolean }) {
   const [rows, setRows] = useState<PhotoRow[] | null>(null);
@@ -109,7 +109,7 @@ export function ReminderPhotosPanel({ eventSlug, isViewer }: { eventSlug: string
       }
       setNotice(
         keptSafe
-          ? `Photo saved for Reminder ${wave}. It will be sent in place of the QR pass.`
+          ? `Photo saved for Reminder ${wave}. This reminder will be sent with it.`
           : `Photo set for Reminder ${wave}, but it could not be kept in the saved copy. Press "Save to cloud now" and then upload this photo once more, and check it is still shown here before you send.`,
       );
     } catch (err) {
@@ -137,7 +137,7 @@ export function ReminderPhotosPanel({ eventSlug, isViewer }: { eventSlug: string
       } catch {
         // the photo is already gone from the app; nothing more to do
       }
-      setNotice(`Photo removed. Reminder ${wave} will carry the guest's QR pass again.`);
+      setNotice(`Photo removed. Reminder ${wave} now has no photo (no QR is sent either).`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not remove the photo.');
     } finally {
@@ -149,8 +149,9 @@ export function ReminderPhotosPanel({ eventSlug, isViewer }: { eventSlug: string
     <div className="p-3 rounded-xl border border-[#e0e4ea] bg-white space-y-2">
       <h3 className="text-xs font-semibold text-[#2e2145]">Your own photo for Reminder 1, 2, 3</h3>
       <p className="text-xs text-[#656c78]">
-        Upload a photo and that reminder is sent with your photo. With no photo, it is sent with the guest&apos;s QR pass.
-        To send the QR pass, use &quot;Reminder + QR&quot; below. Always check the photo is shown here before you send.
+        Upload a photo and that reminder is sent with your photo. These reminders never send the QR pass. If the
+        template has a picture at the top and no photo is uploaded, the app will not send and will ask you for the
+        photo. To send the QR pass, use &quot;Reminder + QR&quot; below.
       </p>
       {!rows ? (
         <p className="text-xs text-[#656c78]">Loading...</p>
@@ -166,7 +167,7 @@ export function ReminderPhotosPanel({ eventSlug, isViewer }: { eventSlug: string
                   className="w-14 h-14 object-cover rounded-lg border border-[#e0e4ea]"
                 />
               ) : (
-                <span className="text-[11px] text-[#656c78] flex-1 min-w-[120px]">No photo - sends the QR pass</span>
+                <span className="text-[11px] text-[#656c78] flex-1 min-w-[120px]">No photo - no QR is sent</span>
               )}
               {row.hasPhoto && <span className="text-[11px] text-[#297a31] flex-1 min-w-[80px]">Sends this photo</span>}
               {!isViewer && (

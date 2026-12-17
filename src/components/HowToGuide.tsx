@@ -160,7 +160,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({ eventName = 'Current Eve
     {
       label: 'Part 4',
       heading: 'Reminders',
-      intro: 'Every reminder keeps each guest\'s same Pass ID and QR code. A guest never gets the same reminder twice.',
+      intro: 'A guest never gets the same reminder twice. The QR pass is sent only by "Reminder + QR".',
       steps: [
         {
           title: 'Reminder 1, 2 and 3',
@@ -169,7 +169,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({ eventName = 'Current Eve
             'Choose Reminder 1, 2 or 3, then who should get it: everyone invited, only guests who said Yes, or guests not checked in yet.',
             'Press Test to send it to your own phone first. Then press Send and confirm.',
             'To send your own photo with a reminder: in the box "Your own photo for Reminder 1, 2, 3" press "Upload photo" next to that reminder. Check the small photo is shown there before you send.',
-            'A reminder with no photo uploaded carries the guest\'s QR pass picture.',
+            'Reminder 1, 2 and 3 never send the QR pass. If the template has a picture at the top and no photo is uploaded, the app will not send and will ask for the photo.',
           ],
         },
         {
