@@ -1040,6 +1040,59 @@ export function ensureGuestNameExact(name: string): string {
 // ---------------------------------------------------------------------------
 // Per-event extras kept in the settings table (so they are part of the cloud copy)
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// The organiser's own photo for Reminder 1, 2 and 3 (sent at the top of that reminder in place of the QR pass)
+// ---------------------------------------------------------------------------
+const reminderPhotoTableReady = new WeakSet<Database.Database>();
+
+function ensureReminderPhotoTable(db: Database.Database): void {
+  if (reminderPhotoTableReady.has(db)) return;
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS reminder_photos (
+       event_slug TEXT NOT NULL,
+       wave INTEGER NOT NULL,
+       mime TEXT NOT NULL,
+       data BLOB NOT NULL,
+       updated_at TEXT NOT NULL,
+       PRIMARY KEY (event_slug, wave)
+     )`,
+  );
+  reminderPhotoTableReady.add(db);
+}
+
+export function getReminderPhoto(
+  db: Database.Database,
+  eventSlug: string,
+  wave: number,
+): { mime: string; data: Buffer; updatedAt: string } | undefined {
+  ensureReminderPhotoTable(db);
+  const row = db
+    .prepare('SELECT mime, data, updated_at FROM reminder_photos WHERE event_slug = ? AND wave = ?')
+    .get(eventSlug, wave) as { mime: string; data: Buffer; updated_at: string } | undefined;
+  if (!row || !row.data || row.data.length === 0) return undefined;
+  return { mime: row.mime, data: row.data, updatedAt: row.updated_at };
+}
+
+export function saveReminderPhoto(db: Database.Database, eventSlug: string, wave: number, mime: string, data: Buffer): void {
+  ensureReminderPhotoTable(db);
+  db.prepare(
+    `INSERT INTO reminder_photos (event_slug, wave, mime, data, updated_at) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(event_slug, wave) DO UPDATE SET mime = excluded.mime, data = excluded.data, updated_at = excluded.updated_at`,
+  ).run(eventSlug, wave, mime, data, nowUtcIso());
+}
+
+export function deleteReminderPhoto(db: Database.Database, eventSlug: string, wave: number): void {
+  ensureReminderPhotoTable(db);
+  db.prepare('DELETE FROM reminder_photos WHERE event_slug = ? AND wave = ?').run(eventSlug, wave);
+}
+
+export function listReminderPhotos(db: Database.Database, eventSlug: string): Array<{ wave: number; updatedAt: string }> {
+  ensureReminderPhotoTable(db);
+  const rows = db
+    .prepare('SELECT wave, updated_at FROM reminder_photos WHERE event_slug = ? ORDER BY wave ASC')
+    .all(eventSlug) as Array<{ wave: number; updated_at: string }>;
+  return rows.map((x) => ({ wave: x.wave, updatedAt: x.updated_at }));
+}
 export const DEFAULT_THANKYOU_AUTO_HOURS = 8;
 
 export interface EventExtras {

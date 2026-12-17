@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import {
   claimPassForYes,
   getEventExtras,
+  getReminderPhoto,
   logActivity,
   notifyCloudDirty,
   parseEventPassLayout,
@@ -171,6 +172,15 @@ export function buildEventInviteImageUrl(baseUrl: string, event: EventRow): stri
     return event.invite_image_url.trim();
   }
   return `${baseUrl}/api/public/events/${encodeURIComponent(event.slug)}/invite-image.png`;
+}
+
+/** Link to the organiser's own photo for Reminder 1, 2 or 3, or '' when none has been uploaded. */
+export function buildReminderPhotoUrl(db: Database.Database, baseUrl: string, event: EventRow, wave: number): string {
+  if (wave < 1 || wave > 3) return '';
+  const photo = getReminderPhoto(db, event.slug, wave);
+  if (!photo) return '';
+  const ext = photo.mime === 'image/png' ? 'png' : 'jpg';
+  return `${baseUrl}/api/public/events/${encodeURIComponent(event.slug)}/reminder-photo/${wave}.${ext}?v=${encodeURIComponent(photo.updatedAt)}`;
 }
 
 export function buildPersonalInviteImageUrl(baseUrl: string, event: EventRow): string {
@@ -893,9 +903,11 @@ export async function sendReminderToGuest(
   const now = nowUtcIso();
   // Reminder 4 has its own template and a tick-box for attaching the guest's QR pass
   const r4 = wave === 4 ? getEventExtras(db, event.slug) : null;
-  const attachQr = wave !== 4 || Boolean(r4?.reminder4WithQr);
-  if (attachQr) await ensureGuestPassPngReady(event, guest);
-  const passUrl = attachQr ? buildGuestPassImageUrl(baseUrl, guest.pass_id) : buildEventInviteImageUrl(baseUrl, event);
+  // Reminder 1, 2, 3: the organiser's own photo when one is uploaded, otherwise the guest's QR pass.
+  // Reminder + QR (the 4th one) always carries the guest's QR pass.
+  const ownPhotoUrl = wave === 4 ? '' : buildReminderPhotoUrl(db, baseUrl, event, wave);
+  if (!ownPhotoUrl) await ensureGuestPassPngReady(event, guest);
+  const passUrl = ownPhotoUrl || buildGuestPassImageUrl(baseUrl, guest.pass_id);
   const templateName =
     wave === 4
       ? r4?.reminder4Template || ''

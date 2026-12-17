@@ -39,6 +39,10 @@ import {
   noteCloudRestoreError,
   getEventExtras,
   saveEventExtras,
+  getReminderPhoto,
+  saveReminderPhoto,
+  deleteReminderPhoto,
+  listReminderPhotos,
   isDefaultAndheriSheetId,
   claimCheckinMsgForGuest,
   generateBridgeToken,
@@ -112,6 +116,7 @@ import {
   buildEventInviteImageUrl,
   buildGuestPassImageUrl,
   buildPersonalInviteImageUrl,
+  buildReminderPhotoUrl,
   computeWebhookEventHash,
   getPublicBaseUrl,
   getTodaySendCount,
@@ -865,6 +870,90 @@ export function registerAppRoutes(
   });
 
   // Organiser switches for the walk-in form and the automatic Thank-you
+  // The organiser's own photo for Reminder 1, 2, 3 (WhatsApp fetches it from here when the reminder goes out)
+  app.get('/api/public/events/:slug/reminder-photo/:file', publicPassLimiter, (req: Request, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const m = String(req.params.file ?? '').match(/^([123])\.(?:jpg|jpeg|png)$/i);
+    const photo = m ? getReminderPhoto(db, slug, Number(m[1])) : undefined;
+    if (!photo) {
+      res.status(404).send('Not found');
+      return;
+    }
+    res.setHeader('Content-Type', photo.mime);
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).send(photo.data);
+  });
+
+  const reminderPhotoList = (slug: string) => {
+    const have = listReminderPhotos(db, slug);
+    return [1, 2, 3].map((wave) => {
+      const hit = have.find((h) => h.wave === wave);
+      return {
+        wave,
+        hasPhoto: Boolean(hit),
+        url: hit
+          ? `/api/public/events/${encodeURIComponent(slug)}/reminder-photo/${wave}.jpg?v=${encodeURIComponent(hit.updatedAt)}`
+          : '',
+      };
+    });
+  };
+
+  app.get('/api/organiser/reminder-photos/:slug', requireOrganiser, (req: OrganiserRequest, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    res.json({ photos: reminderPhotoList(slug) });
+  });
+
+  app.post(
+    '/api/organiser/reminder-photos/:slug/:wave',
+    requireOrganiser,
+    requireEditorRole,
+    upload.single('file'),
+    (req: OrganiserRequest, res: Response) => {
+      const slug = String(req.params.slug ?? '').trim();
+      const wave = Number(req.params.wave);
+      const ev = db.prepare('SELECT id, slug FROM events WHERE slug = ?').get(slug) as { id: number; slug: string } | undefined;
+      if (!ev) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (![1, 2, 3].includes(wave)) {
+        res.status(400).json({ error: 'A photo can be set for Reminder 1, 2 or 3 only.' });
+        return;
+      }
+      if (!req.file?.buffer) {
+        res.status(400).json({ error: 'No photo received.' });
+        return;
+      }
+      const mime = isValidImageBuffer(req.file.buffer);
+      if (!mime) {
+        res.status(400).json({ error: 'The photo must be a JPG or PNG picture.' });
+        return;
+      }
+      if (req.file.buffer.length > 4 * 1024 * 1024) {
+        res.status(400).json({ error: 'This photo is too large. Please use one under 4 MB.' });
+        return;
+      }
+      saveReminderPhoto(db, ev.slug, wave, mime, req.file.buffer);
+      // "quiet" is used when the saved copy is being loaded back, so the activity list is not filled with repeats
+      if (String(req.body?.quiet ?? '') !== '1') {
+        logActivity(db, ev.id, req.organiser!.email, 'reminder_photo_uploaded', `Uploaded your own photo for Reminder ${wave}.`);
+      }
+      res.json({ ok: true, photos: reminderPhotoList(ev.slug) });
+    },
+  );
+
+  app.delete('/api/organiser/reminder-photos/:slug/:wave', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
+    const slug = String(req.params.slug ?? '').trim();
+    const wave = Number(req.params.wave);
+    const ev = db.prepare('SELECT id, slug FROM events WHERE slug = ?').get(slug) as { id: number; slug: string } | undefined;
+    if (!ev || ![1, 2, 3].includes(wave)) {
+      res.status(404).json({ error: 'Event or reminder not found.' });
+      return;
+    }
+    deleteReminderPhoto(db, ev.slug, wave);
+    logActivity(db, ev.id, req.organiser!.email, 'reminder_photo_removed', `Removed your own photo for Reminder ${wave}; it will carry the guest's QR pass again.`);
+    res.json({ ok: true, photos: reminderPhotoList(ev.slug) });
+  });
   app.get('/api/organiser/events/:id/extras', requireOrganiser, (req: OrganiserRequest, res: Response) => {
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(req.params.id)) as EventRow | undefined;
     if (!ev) {
@@ -908,7 +997,7 @@ export function registerAppRoutes(
       ev.id,
       req.organiser!.email,
       'settings_updated',
-      `Walk-in registration ${next.walkinOpen ? 'ON' : 'OFF'}; automatic Thank-you ${next.thankyouAutoHours > 0 ? `${next.thankyouAutoHours} hours after check-in` : 'OFF'}; Reminder 4 template ${next.reminder4Template || 'not set'}${next.reminder4WithQr ? ' with QR pass' : ''}.`,
+      `Walk-in registration ${next.walkinOpen ? 'ON' : 'OFF'}; automatic Thank-you ${next.thankyouAutoHours > 0 ? `${next.thankyouAutoHours} hours after check-in` : 'OFF'}; Reminder + QR template ${next.reminder4Template || 'not set'}.`,
     );
     notifyCloudDirty(db);
     res.json(next);
@@ -4284,21 +4373,21 @@ export function registerAppRoutes(
     } else if (kind === 'reminder' || kind === 'reminder_1') {
       templateName = ev.template_reminder;
       bodyVarsMode = normalizeBodyVars(ev.template_reminder_body_vars, 'guest_name');
-      headerUrl = samplePassUrl;
+      headerUrl = buildReminderPhotoUrl(db, baseUrl, ev, 1) || samplePassUrl;
     } else if (kind === 'reminder_2') {
       templateName = (ev.template_reminder_2 || '').trim() || ev.template_reminder;
       bodyVarsMode = normalizeBodyVars(
         (ev.template_reminder_2 || '').trim() ? ev.template_reminder_2_body_vars : ev.template_reminder_body_vars,
         'guest_name',
       );
-      headerUrl = samplePassUrl;
+      headerUrl = buildReminderPhotoUrl(db, baseUrl, ev, 2) || samplePassUrl;
     } else if (kind === 'reminder_3') {
       templateName = (ev.template_reminder_3 || '').trim() || ev.template_reminder;
       bodyVarsMode = normalizeBodyVars(
         (ev.template_reminder_3 || '').trim() ? ev.template_reminder_3_body_vars : ev.template_reminder_body_vars,
         'guest_name',
       );
-      headerUrl = samplePassUrl;
+      headerUrl = buildReminderPhotoUrl(db, baseUrl, ev, 3) || samplePassUrl;
     } else if (kind === 'checkin_msg') {
       templateName = (ev.template_checkin || '').trim();
       bodyVarsMode = normalizeBodyVars(ev.template_checkin_body_vars, 'guest_name');
@@ -4311,7 +4400,7 @@ export function registerAppRoutes(
       const r4 = getEventExtras(db, ev.slug);
       templateName = (r4.reminder4Template || '').trim();
       bodyVarsMode = normalizeBodyVars(ev.template_reminder_body_vars, 'guest_name');
-      headerUrl = r4.reminder4WithQr ? samplePassUrl : buildEventInviteImageUrl(baseUrl, ev);
+      headerUrl = samplePassUrl;
     } else if (kind !== 'invite') {
       res.status(400).json({ error: 'This kind of test message is not known.' });
       return;
@@ -4902,7 +4991,7 @@ export function registerAppRoutes(
       return;
     }
     if (kind === 'reminder_4' && !getEventExtras(db, ev.slug).reminder4Template) {
-      refuseBatch(400, 'Reminder 4 template name is empty. Add it in Settings first.');
+      refuseBatch(400, 'Reminder + QR template name is empty. Type it and press Save first.');
       return;
     }
 

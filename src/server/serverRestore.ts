@@ -6,6 +6,7 @@ import { restoreWorkspaceBackupSnapshot } from './cloudBackup.ts';
 import {
   applyDefaultAndheriSheet,
   applyDefaultSendOnCheckin,
+  saveReminderPhoto,
   isCloudRestorePending,
   markCloudRestoreChecked,
 } from './db.ts';
@@ -125,11 +126,12 @@ async function runServerRestore(db: Database.Database): Promise<boolean> {
   const eventSnap = await withTimeout(fsdb.collection('shared_events').limit(60).get(), 20_000, 'Reading the saved copy');
   const eventDocs = eventSnap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, unknown> }));
   const chunksByEvent = new Map<string, Array<Record<string, unknown>>>();
+  const savedPhotos: Array<{ slug: string; wave: number; mime: string; data: Buffer }> = [];
   for (const doc of eventDocs) {
     if (doc.id === WORKSPACE_DOC_ID) continue;
     if (Number(doc.data['chunkCount'] ?? 0) <= 0) continue;
     const chunkSnap = await withTimeout(
-      fsdb.collection('shared_events').doc(doc.id).collection('chunks').limit(MAX_CHUNKS).get(),
+      fsdb.collection('shared_events').doc(doc.id).collection('chunks').limit(MAX_CHUNKS + 10).get(),
       20_000,
       'Reading the saved guest list',
     );
@@ -137,6 +139,20 @@ async function runServerRestore(db: Database.Database): Promise<boolean> {
       doc.id,
       chunkSnap.docs.map((d) => d.data() as Record<string, unknown>),
     );
+    // The organiser's own reminder photos are kept beside the guest list
+    for (const d of chunkSnap.docs) {
+      const first = (d.data() as { guests?: Array<Record<string, unknown>> }).guests?.[0];
+      if (!first || first['kind'] !== 'reminder_photo') continue;
+      const wave = Number(first['wave']);
+      const base64 = String(first['data'] ?? '');
+      if (![1, 2, 3].includes(wave) || !base64) continue;
+      savedPhotos.push({
+        slug: String(doc.data['slug'] ?? doc.id),
+        wave,
+        mime: first['mime'] === 'image/png' ? 'image/png' : 'image/jpeg',
+        data: Buffer.from(base64, 'base64'),
+      });
+    }
   }
 
   const built = buildRestoreSnapshotFromDocs(eventDocs, chunksByEvent);
@@ -152,6 +168,13 @@ async function runServerRestore(db: Database.Database): Promise<boolean> {
   const result = restoreWorkspaceBackupSnapshot(db, built.snapshot as never, { replacePristineDefault: true });
   applyDefaultAndheriSheet(db);
   applyDefaultSendOnCheckin(db);
+  for (const ph of savedPhotos) {
+    try {
+      saveReminderPhoto(db, ph.slug, ph.wave, ph.mime, ph.data);
+    } catch {
+      // a photo that cannot be brought back must never stop the guest list from loading
+    }
+  }
   markCloudRestoreChecked(db);
   lastNote = `loaded by itself at ${new Date().toISOString()}: ${result.restoredEvents} event(s), ${result.restoredGuests} guest(s)`;
   return true;
