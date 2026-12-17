@@ -168,16 +168,17 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({ eventName = 'Current Eve
           points: [
             'Choose Reminder 1, 2 or 3, then who should get it: everyone invited, only guests who said Yes, or guests not checked in yet.',
             'Press Test to send it to your own phone first. Then press Send and confirm.',
-            'These reminders always carry the guest\'s QR pass picture.',
+            'To send your own photo with a reminder: in the box "Your own photo for Reminder 1, 2, 3" press "Upload photo" next to that reminder. Check the small photo is shown there before you send.',
+            'A reminder with no photo uploaded carries the guest\'s QR pass picture.',
           ],
         },
         {
-          title: 'Reminder 4 (with or without the QR pass)',
-          where: 'Same screen, the box "Reminder 4" under the reminder button',
+          title: 'Reminder + QR (sends each guest\'s QR pass)',
+          where: 'Same screen, the box "Reminder + QR" under the reminder button',
           points: [
-            'Type the Reminder 4 template name. Tick "Attach QR pass" if you want each guest\'s QR pass sent with it; leave it unticked for a plain reminder.',
-            'Press Save. A "Test Reminder 4" box and the Send button appear after saving.',
-            'Test it on your own number, choose who should get it, press "Send Reminder 4" and then "Yes, send now".',
+            'Type the template name. This reminder always carries each guest\'s own QR pass picture.',
+            'Press Save. A "Test Reminder + QR" box and the Send button appear after saving.',
+            'Test it on your own number, choose who should get it, press "Send Reminder + QR" and then "Yes, send now".',
           ],
         },
       ],
@@ -200,7 +201,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({ eventName = 'Current Eve
         },
         {
           title: 'Guests who are not on the list (walk-ins)',
-          where: 'Settings → "Walk-in registration, automatic messages & Reminder 4"',
+          where: 'Settings → "Walk-in registration, automatic messages & Reminder + QR"',
           points: [
             'Switch the walk-in form ON. Download the QR picture shown there, print it and keep it at reception.',
             'The guest scans it, types name, WhatsApp number and hospital / organisation, and receives a QR pass on WhatsApp. Then check them in like everyone else.',
@@ -234,7 +235,7 @@ export const HowToGuide: React.FC<HowToGuideProps> = ({ eventName = 'Current Eve
           title: 'Thank-you message',
           points: [
             'If a Thank-you template is saved, each guest who checked in gets it by itself 8 hours after their check-in. Nothing to press.',
-            'To change the hours or switch it off: Settings → "Walk-in registration, automatic messages & Reminder 4" → Thank-you message.',
+            'To change the hours or switch it off: Settings → "Walk-in registration, automatic messages & Reminder + QR" → Thank-you message.',
           ],
         },
         {

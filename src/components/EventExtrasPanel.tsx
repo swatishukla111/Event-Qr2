@@ -65,7 +65,7 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
   if (!info) {
     return (
       <div className="sso-panel p-6 sm:p-8 space-y-3">
-        <h2 className="text-2xl text-[#2e2145]">Walk-in registration, automatic messages &amp; Reminder 4</h2>
+        <h2 className="text-2xl text-[#2e2145]">Walk-in registration, automatic messages &amp; Reminder + QR</h2>
         <p className="text-sm text-[#656c78]">
           {loadFailed ? 'Could not load this box. ' : 'Loading... '}
           {loadFailed && (
@@ -80,7 +80,7 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
 
   return (
     <div className="sso-panel p-6 sm:p-8 space-y-5">
-      <h2 className="text-2xl text-[#2e2145]">Walk-in registration, automatic messages &amp; Reminder 4</h2>
+      <h2 className="text-2xl text-[#2e2145]">Walk-in registration, automatic messages &amp; Reminder + QR</h2>
 
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-3">

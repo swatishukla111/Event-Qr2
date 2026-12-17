@@ -60,6 +60,7 @@ import { AnalyticsDashboard } from './AnalyticsDashboard.tsx';
 import { FirstRunSetup } from './FirstRunSetup.tsx';
 import { EventExtrasPanel } from './EventExtrasPanel.tsx';
 import { Reminder4Panel } from './Reminder4Panel.tsx';
+import { ReminderPhotosPanel } from './ReminderPhotosPanel.tsx';
 import { HowToGuide } from './HowToGuide.tsx';
 import { PassLayoutEditor } from './PassLayoutEditor.tsx';
 import { SsoLogo } from './SsoLogo.tsx';
@@ -4213,6 +4214,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                         Send {reminderWave.replace('_', ' ')} unreceived ({eligibleReminderCount})
                       </button>
                     )}
+                    {currentEvent && <ReminderPhotosPanel eventSlug={currentEvent.slug} isViewer={isViewer} />}
                     {currentEvent && <Reminder4Panel eventId={currentEvent.id} isViewer={isViewer} compact />}
                   </section>
                 </div>

@@ -25,7 +25,6 @@ export function Reminder4Panel({
 }) {
   const [info, setInfo] = useState<Reminder4Info | null>(null);
   const [template, setTemplate] = useState('');
-  const [withQr, setWithQr] = useState(false);
   const [touched, setTouched] = useState(false);
   const [audience, setAudience] = useState<Audience>('all');
   const [confirm, setConfirm] = useState(false);
@@ -54,7 +53,6 @@ export function Reminder4Panel({
         setInfo(next);
         if (!keepTyped) {
           setTemplate(next.reminder4Template);
-          setWithQr(next.reminder4WithQr);
         }
       } catch {
         setLoadFailed(true);
@@ -77,15 +75,15 @@ export function Reminder4Panel({
       const res = await apiFetch(`/api/organiser/events/${eventId}/extras`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reminder4Template: template.trim(), reminder4WithQr: withQr }),
+        body: JSON.stringify({ reminder4Template: template.trim(), reminder4WithQr: true }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Could not save Reminder 4.');
+      if (!res.ok) throw new Error(data.error || 'Could not save Reminder + QR.');
       setTouched(false);
-      setNotice('Reminder 4 saved.');
+      setNotice('Reminder + QR saved.');
       await load(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save Reminder 4.');
+      setError(err instanceof Error ? err.message : 'Could not save Reminder + QR.');
     } finally {
       setBusy(false);
     }
@@ -102,11 +100,11 @@ export function Reminder4Panel({
         body: JSON.stringify({ kind: 'reminder_4', audience: audience === 'all' ? '' : audience }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Could not start Reminder 4.');
-      setNotice(`Reminder 4 started for ${data.totalCount} guest(s).`);
+      if (!res.ok) throw new Error(data.error || 'Could not start Reminder + QR.');
+      setNotice(`Reminder + QR started for ${data.totalCount} guest(s).`);
       await load(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not start Reminder 4.');
+      setError(err instanceof Error ? err.message : 'Could not start Reminder + QR.');
     } finally {
       setBusy(false);
       setConfirm(false);
@@ -125,7 +123,7 @@ export function Reminder4Panel({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.ok === false) throw new Error(data.error || data.message || 'Test message failed.');
-      setNotice(data.message || 'Test Reminder 4 sent to ' + testPhone.trim() + '.');
+      setNotice(data.message || 'Test Reminder + QR sent to ' + testPhone.trim() + '.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Test message failed.');
     } finally {
@@ -138,11 +136,11 @@ export function Reminder4Panel({
   return (
     <div className={compact ? 'p-3 rounded-xl border border-[#e0e4ea] bg-white space-y-2' : 'space-y-2 border-t border-[#e0e4ea] pt-4'}>
       <h3 className={compact ? 'text-xs font-semibold text-[#2e2145]' : 'text-base font-semibold text-[#2e2145]'}>
-        Reminder 4 (with or without QR pass)
+        Reminder + QR (sends each guest&apos;s QR pass)
       </h3>
       {!info ? (
         <p className="text-xs text-[#656c78]">
-          {loadFailed ? 'Could not load Reminder 4. ' : 'Loading... '}
+          {loadFailed ? 'Could not load Reminder + QR. ' : 'Loading... '}
           {loadFailed && (
             <button type="button" onClick={() => void load(false)} className="text-[#4e0e96] underline cursor-pointer">
               Try again
@@ -152,7 +150,7 @@ export function Reminder4Panel({
       ) : (
         <>
           <p className="text-xs text-[#656c78]">
-            An extra reminder with its own template. Tick the box to attach each guest&apos;s own QR pass picture (that
+            An extra reminder with its own template. It always carries each guest&apos;s own QR pass picture (the
             template needs a picture at the top). Sent so far: {info.reminder4Sent}. Not yet received:{' '}
             {info.reminder4Pending}.
           </p>
@@ -166,20 +164,9 @@ export function Reminder4Panel({
                     setTemplate(e.target.value);
                     setTouched(true);
                   }}
-                  placeholder="Reminder 4 template name"
+                  placeholder="Reminder + QR template name"
                   className="flex-1 min-w-[180px] px-3 py-1.5 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
                 />
-                <label className="flex items-center gap-1.5 text-xs text-[#4a3a68] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={withQr}
-                    onChange={(e) => {
-                      setWithQr(e.target.checked);
-                      setTouched(true);
-                    }}
-                  />
-                  Attach QR pass
-                </label>
                 <button
                   type="button"
                   disabled={busy}
@@ -205,7 +192,7 @@ export function Reminder4Panel({
                     onClick={() => void sendTest()}
                     className="px-4 py-1.5 rounded-full border border-[#4e0e96] text-[#4e0e96] text-xs font-label cursor-pointer disabled:opacity-50"
                   >
-                    Test Reminder 4
+                    Test Reminder + QR
                   </button>
                 </div>
               )}
@@ -230,13 +217,13 @@ export function Reminder4Panel({
                       onClick={() => setConfirm(true)}
                       className="px-4 py-1.5 rounded-full bg-[#4e0e96] text-white text-xs font-label cursor-pointer disabled:opacity-50"
                     >
-                      Send Reminder 4
+                      Send Reminder + QR
                     </button>
                   ) : (
                     <>
                       <span className="text-xs text-[#d24a00]">
                         This sends real WhatsApp messages using {savedTemplate}
-                        {info.reminder4WithQr ? ' with QR pass' : ''}. Each guest gets it only once.
+                        {' '}with each guest&apos;s QR pass. Each guest gets it only once.
                       </span>
                       <button
                         type="button"
