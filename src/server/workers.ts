@@ -20,7 +20,12 @@ import {
 import { renderOrLoadPassPng } from './passRenderer.ts';
 import { enqueueSheetWrite, scheduleImmediateSheetSync } from './sheets.ts';
 import { formatIst, getIstDayUtcBounds, nowUtcIso } from './time.ts';
-import { fetchTubelightDeliveryStatus, sendWhatsAppTemplate, type TemplateBodyVarsMode } from './tubelight.ts';
+import {
+  fetchTubelightDeliveryStatus,
+  sendWhatsAppTemplate,
+  templateNeedsHeaderImage,
+  type TemplateBodyVarsMode,
+} from './tubelight.ts';
 
 export function getPublicBaseUrl(fallbackBaseUrl?: string): string {
   const fromEnv = process.env['APP_URL']?.trim();
@@ -172,6 +177,10 @@ export function buildEventInviteImageUrl(baseUrl: string, event: EventRow): stri
     return event.invite_image_url.trim();
   }
   return `${baseUrl}/api/public/events/${encodeURIComponent(event.slug)}/invite-image.png`;
+}
+
+export function reminderPhotoMissingMessage(wave: number): string {
+  return `The Reminder ${wave} template has a picture at the top, but no photo is uploaded for Reminder ${wave}. Upload your photo in the box "Your own photo for Reminder 1, 2, 3" and send again. (The QR pass is sent only by "Reminder + QR".)`;
 }
 
 /** Link to the organiser's own photo for Reminder 1, 2 or 3, or '' when none has been uploaded. */
@@ -903,11 +912,11 @@ export async function sendReminderToGuest(
   const now = nowUtcIso();
   // Reminder 4 has its own template and a tick-box for attaching the guest's QR pass
   const r4 = wave === 4 ? getEventExtras(db, event.slug) : null;
-  // Reminder 1, 2, 3: the organiser's own photo when one is uploaded, otherwise the guest's QR pass.
-  // Reminder + QR (the 4th one) always carries the guest's QR pass.
-  const ownPhotoUrl = wave === 4 ? '' : buildReminderPhotoUrl(db, baseUrl, event, wave);
-  if (!ownPhotoUrl) await ensureGuestPassPngReady(event, guest);
-  const passUrl = ownPhotoUrl || buildGuestPassImageUrl(baseUrl, guest.pass_id);
+  // Reminder 1, 2, 3: the organiser's own photo when one is uploaded, otherwise no picture at all.
+  // The QR pass is sent ONLY by Reminder + QR (the 4th one).
+  if (wave === 4) await ensureGuestPassPngReady(event, guest);
+  const passUrl: string | undefined =
+    wave === 4 ? buildGuestPassImageUrl(baseUrl, guest.pass_id) : buildReminderPhotoUrl(db, baseUrl, event, wave) || undefined;
   const templateName =
     wave === 4
       ? r4?.reminder4Template || ''
@@ -923,6 +932,11 @@ export async function sendReminderToGuest(
         ? event.template_reminder_2_body_vars ?? event.template_reminder_body_vars ?? 'guest_name'
         : event.template_reminder_body_vars ?? 'guest_name';
   const logKind = wave === 1 ? 'reminder' : `reminder_${wave}`;
+
+  if (!passUrl && event.practice_mode !== 1 && (await templateNeedsHeaderImage(db, templateName, event.template_language))) {
+    // never fall back to the QR pass: stop and say what is missing
+    return { ok: false, error: reminderPhotoMissingMessage(wave) };
+  }
 
   const result = await sendWhatsAppTemplate(db, {
     toPhone: guest.phone,

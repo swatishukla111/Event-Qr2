@@ -117,6 +117,7 @@ import {
   buildGuestPassImageUrl,
   buildPersonalInviteImageUrl,
   buildReminderPhotoUrl,
+  reminderPhotoMissingMessage,
   computeWebhookEventHash,
   getPublicBaseUrl,
   getTodaySendCount,
@@ -951,7 +952,7 @@ export function registerAppRoutes(
       return;
     }
     deleteReminderPhoto(db, ev.slug, wave);
-    logActivity(db, ev.id, req.organiser!.email, 'reminder_photo_removed', `Removed your own photo for Reminder ${wave}; it will carry the guest's QR pass again.`);
+    logActivity(db, ev.id, req.organiser!.email, 'reminder_photo_removed', `Removed your own photo for Reminder ${wave}; it now has no photo.`);
     res.json({ ok: true, photos: reminderPhotoList(ev.slug) });
   });
   app.get('/api/organiser/events/:id/extras', requireOrganiser, (req: OrganiserRequest, res: Response) => {
@@ -4373,21 +4374,21 @@ export function registerAppRoutes(
     } else if (kind === 'reminder' || kind === 'reminder_1') {
       templateName = ev.template_reminder;
       bodyVarsMode = normalizeBodyVars(ev.template_reminder_body_vars, 'guest_name');
-      headerUrl = buildReminderPhotoUrl(db, baseUrl, ev, 1) || samplePassUrl;
+      headerUrl = buildReminderPhotoUrl(db, baseUrl, ev, 1) || undefined;
     } else if (kind === 'reminder_2') {
       templateName = (ev.template_reminder_2 || '').trim() || ev.template_reminder;
       bodyVarsMode = normalizeBodyVars(
         (ev.template_reminder_2 || '').trim() ? ev.template_reminder_2_body_vars : ev.template_reminder_body_vars,
         'guest_name',
       );
-      headerUrl = buildReminderPhotoUrl(db, baseUrl, ev, 2) || samplePassUrl;
+      headerUrl = buildReminderPhotoUrl(db, baseUrl, ev, 2) || undefined;
     } else if (kind === 'reminder_3') {
       templateName = (ev.template_reminder_3 || '').trim() || ev.template_reminder;
       bodyVarsMode = normalizeBodyVars(
         (ev.template_reminder_3 || '').trim() ? ev.template_reminder_3_body_vars : ev.template_reminder_body_vars,
         'guest_name',
       );
-      headerUrl = buildReminderPhotoUrl(db, baseUrl, ev, 3) || samplePassUrl;
+      headerUrl = buildReminderPhotoUrl(db, baseUrl, ev, 3) || undefined;
     } else if (kind === 'checkin_msg') {
       templateName = (ev.template_checkin || '').trim();
       bodyVarsMode = normalizeBodyVars(ev.template_checkin_body_vars, 'guest_name');
@@ -4411,6 +4412,11 @@ export function registerAppRoutes(
 
     if (!templateName) {
       res.status(400).json({ error: `Template name for "${kind}" is empty. Set it first.` });
+      return;
+    }
+    const testReminderWave = kind === 'reminder' || kind === 'reminder_1' ? 1 : kind === 'reminder_2' ? 2 : kind === 'reminder_3' ? 3 : 0;
+    if (testReminderWave && !headerUrl && ev.practice_mode !== 1 && (await templateNeedsHeaderImage(db, templateName, templateLanguage))) {
+      res.status(400).json({ error: reminderPhotoMissingMessage(testReminderWave) });
       return;
     }
 
@@ -4952,7 +4958,7 @@ export function registerAppRoutes(
   });
 
   // Bulk Invite, Reminder 1/2/3, Check-in & Thank-you Batches
-  app.post('/api/organiser/events/:id/batches', requireOrganiser, requireEditorRole, (req: OrganiserRequest, res: Response) => {
+  app.post('/api/organiser/events/:id/batches', requireOrganiser, requireEditorRole, async (req: OrganiserRequest, res: Response) => {
     const eventId = Number(req.params.id);
     const actor = req.organiser!.email;
     const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as EventRow | undefined;
@@ -4995,6 +5001,29 @@ export function registerAppRoutes(
       return;
     }
 
+    {
+      // Reminder 1, 2, 3 never carry the QR pass. If the template wants a picture and no photo is uploaded, stop here
+      // (before anything is sent) and say so.
+      const rw = kind === 'reminder' || kind === 'reminder_1' ? 1 : kind === 'reminder_2' ? 2 : kind === 'reminder_3' ? 3 : 0;
+      if (rw && ev.practice_mode !== 1 && !buildReminderPhotoUrl(db, 'x', ev, rw)) {
+        const rTemplate =
+          rw === 3
+            ? ev.template_reminder_3?.trim() || ev.template_reminder
+            : rw === 2
+              ? ev.template_reminder_2?.trim() || ev.template_reminder
+              : ev.template_reminder;
+        let needsPicture = false;
+        try {
+          needsPicture = await templateNeedsHeaderImage(db, rTemplate, ev.template_language);
+        } catch {
+          needsPicture = false; // could not ask just now: each message is checked again as it goes out
+        }
+        if (needsPicture) {
+          refuseBatch(400, reminderPhotoMissingMessage(rw));
+          return;
+        }
+      }
+    }
     let guestIds: number[] = [];
     if (scope === 'selected' && selectedIds.length > 0) {
       guestIds = selectedIds;
