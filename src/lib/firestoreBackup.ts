@@ -271,6 +271,41 @@ async function reportCloudSyncAck(ok: boolean, error?: string): Promise<void> {
  * Reads from `/shared_events` first so every allowlisted team member shares the same state, falling back
  * to legacy per-user backups if `/shared_events` is empty or unavailable.
  */
+// ---------------------------------------------------------------------------
+// The organiser's own photo for Reminder 1, 2, 3. Kept beside the guest list in the saved copy, under a
+// number (100) that real guest lists never use (they use 0 to 99), so it comes back after a restart.
+// ---------------------------------------------------------------------------
+const REMINDER_PHOTO_INDEX = 100;
+
+function base64ToBlob(base64: string, mime: string): Blob {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+export async function saveReminderPhotoToCloud(
+  user: User,
+  rawSlug: string,
+  wave: number,
+  mime: string,
+  base64: string,
+): Promise<void> {
+  const slug = sanitizeDocId(String(rawSlug ?? '')).slice(0, 80);
+  if (!slug) throw new Error('Event not found.');
+  await setDoc(doc(db, 'shared_events', slug, 'chunks', `reminder-photo-${wave}`), {
+    ownerId: user.uid,
+    chunkIndex: REMINDER_PHOTO_INDEX,
+    guests: [{ kind: 'reminder_photo', wave, mime, data: base64 }],
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function deleteReminderPhotoFromCloud(rawSlug: string, wave: number): Promise<void> {
+  const slug = sanitizeDocId(String(rawSlug ?? '')).slice(0, 80);
+  if (!slug) return;
+  await deleteDoc(doc(db, 'shared_events', slug, 'chunks', `reminder-photo-${wave}`));
+}
 export async function restoreFromFirestoreIfNeeded(
   user: User,
   options: { replacePristineDefault?: boolean } = {},
@@ -323,6 +358,7 @@ export async function restoreFromFirestoreIfNeeded(
   }> = [];
 
   let workspaceExtras: Record<string, unknown> | null = null;
+  const savedReminderPhotos: Array<{ slug: string; wave: number; mime: string; data: string }> = [];
 
   for (const evDoc of eventDocs.docs) {
     const data = evDoc.data() as {
@@ -347,13 +383,28 @@ export async function restoreFromFirestoreIfNeeded(
     if (chunkCount > 0) {
       try {
         const cq = useSharedCollection
-          ? query(collection(db, 'shared_events', evDoc.id, 'chunks'), limit(MAX_CHUNKS))
+          ? query(collection(db, 'shared_events', evDoc.id, 'chunks'), limit(MAX_CHUNKS + 10))
           : query(
               collection(db, 'users', user.uid, 'events', evDoc.id, 'chunks'),
               where('ownerId', '==', user.uid),
               limit(MAX_CHUNKS),
             );
         const chunkSnap = await getDocs(cq);
+        // The organiser's own reminder photos are kept beside the guest list
+        for (const d of chunkSnap.docs) {
+          const first = (d.data() as { guests?: Array<Record<string, unknown>> }).guests?.[0];
+          if (!first || first.kind !== 'reminder_photo') continue;
+          const wave = Number(first.wave);
+          const b64 = String(first.data ?? '');
+          if ([1, 2, 3].includes(wave) && b64) {
+            savedReminderPhotos.push({
+              slug: String(data.slug),
+              wave,
+              mime: first.mime === 'image/png' ? 'image/png' : 'image/jpeg',
+              data: b64,
+            });
+          }
+        }
         const sortedChunks = chunkSnap.docs
           .map((d) => d.data() as { chunkIndex?: number; guests?: Array<Record<string, unknown>> })
           .filter((c) => typeof c.chunkIndex === 'number' && c.chunkIndex < chunkCount)
@@ -431,6 +482,17 @@ export async function restoreFromFirestoreIfNeeded(
     throw new Error(`Bringing back the saved copy failed (${res.status}).`);
   }
   const result = (await res.json()) as { restoredEvents?: number; restoredGuests?: number };
+  // Put the organiser's own reminder photos back as well (a failure here never blocks the guest list)
+  for (const ph of savedReminderPhotos) {
+    try {
+      const form = new FormData();
+      form.append('file', base64ToBlob(ph.data, ph.mime), `reminder-${ph.wave}.jpg`);
+      form.append('quiet', '1');
+      await apiFetch(`/api/organiser/reminder-photos/${encodeURIComponent(ph.slug)}/${ph.wave}`, { method: 'POST', body: form });
+    } catch {
+      // ignore
+    }
+  }
   return {
     restoredEvents: Number(result.restoredEvents ?? 0),
     restoredGuests: Number(result.restoredGuests ?? 0),
