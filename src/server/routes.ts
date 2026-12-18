@@ -93,6 +93,8 @@ import {
   extractSpreadsheetId,
   getEventSheetStatus,
   getInMemorySheetsToken,
+  getServerSheetsAccess,
+  refreshServerSheetsAccess,
   processSheetWriteQueueForEvent,
   pushUpdatesToAppsScript,
   reconcileSheetsAfterStartup,
@@ -5514,7 +5516,12 @@ export function registerAppRoutes(
 
     const browserSheetsToken =
       String(req.body?.googleAccessToken ?? '').trim() || String(req.headers['x-google-access-token'] ?? '').trim();
-    const googleAccessToken = browserSheetsToken || getInMemorySheetsToken(eventId) || '';
+    let googleAccessToken = browserSheetsToken || getInMemorySheetsToken(eventId) || '';
+    if (!googleAccessToken) {
+      // The sheet may have just been shared with the tool's own Google account: check now instead of waiting
+      await refreshServerSheetsAccess(db).catch(() => {});
+      googleAccessToken = getInMemorySheetsToken(eventId) || '';
+    }
     if (!googleAccessToken) {
       if ((ev.apps_script_url ?? '').trim() && (ev.bridge_token ?? '').trim()) {
         try {
@@ -5542,8 +5549,11 @@ export function registerAppRoutes(
           return;
         }
       }
+      const ownAccount = getServerSheetsAccess(eventId);
       res.status(401).json({
-        error: 'Google Sheets permission token was not received by the server. Please click "Connect Google Sheet" to authorize.',
+        error: ownAccount.accountEmail
+          ? `The Google permission for this sheet has run out. To fix it for everyone, one time only: open the Google Sheet, press Share, add ${ownAccount.accountEmail} as Editor and press Send, then press Sync Sheet again. (Or press "Connect Google Sheet" to sign in with your own Google account for now.)${ownAccount.lastError ? ` Note: ${ownAccount.lastError}` : ''}`
+          : 'The Google permission for this sheet has run out. Press "Connect Google Sheet", choose the Google account that can edit the sheet, and tick the Google Sheets box.',
       });
       return;
     }
