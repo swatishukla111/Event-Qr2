@@ -4293,6 +4293,80 @@ describe('Permanent Google Sheet access through the tool\'s own Google account',
 });
 
 describe('Walk-in registration form and automatic Thank-you', () => {
+  it('walk-in registration can send a message only (no QR pass) or nothing, as the organiser chooses', async () => {
+    const db = createDatabase(':memory:');
+    const app = express();
+    app.use(express.json());
+    registerAppRoutes(app, db, { passIdSecret: 'test-walkin-secret', webhookToken: 'test-walkin-webhook' });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evId = seedTestEvent(db, 'live');
+      db.prepare("UPDATE events SET practice_mode = 1, template_thankyou = 'sso_thanks' WHERE id = ?").run(evId);
+      const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(evId) as EventRow;
+      const post = (body: unknown) =>
+        fetch(`${apiBase}/api/public/events/${ev.slug}/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      const count = (guestId: number, kind: string) =>
+        (db.prepare('SELECT COUNT(*) AS c FROM message_logs WHERE guest_id = ? AND kind = ?').get(guestId, kind) as { c: number }).c;
+
+      // The choice starts as "QR pass", exactly as before
+      expect(getEventExtras(db, ev.slug).walkinReplyMode).toBe('qr');
+
+      // 1. Message only: guest is added as Yes, gets the chosen template once, and no QR pass
+      saveEventExtras(db, ev.slug, { walkinOpen: true, walkinReplyMode: 'message', walkinReplyTemplate: 'sso_register_thanks' });
+      const r1 = await post({ name: 'Dr. Asha Message', phone: '9820555222', organisation: 'Oncology' });
+      expect(r1.status).toBe(201);
+      const j1 = (await r1.json()) as { passId: string; passSent: boolean; withQrPass: boolean };
+      expect(j1.passId).toBe('');
+      expect(j1.passSent).toBe(false);
+      const g1 = db.prepare("SELECT * FROM guests WHERE event_id = ? AND phone_last10 = '9820555222'").get(evId) as GuestRow;
+      expect(g1.rsvp).toBe('yes');
+      expect(count(g1.id, 'pass')).toBe(0);
+      expect(count(g1.id, 'walkin_msg')).toBe(1);
+      expect(
+        (db.prepare("SELECT template_name FROM message_logs WHERE guest_id = ? AND kind = 'walkin_msg'").get(g1.id) as { template_name: string })
+          .template_name,
+      ).toBe('sso_register_thanks');
+
+      // The same number again: no second guest, no second message
+      const r1b = await post({ name: 'Asha M', phone: '9820555222', organisation: 'Oncology' });
+      expect(((await r1b.json()) as { alreadyRegistered: boolean }).alreadyRegistered).toBe(true);
+      expect(count(g1.id, 'walkin_msg')).toBe(1);
+
+      // With no template typed, the event's Thank-you template is used
+      saveEventExtras(db, ev.slug, { walkinReplyTemplate: '' });
+      await post({ name: 'Dr. Blank Template', phone: '9820555333', organisation: 'Surgery' });
+      const g2 = db.prepare("SELECT * FROM guests WHERE event_id = ? AND phone_last10 = '9820555333'").get(evId) as GuestRow;
+      expect(
+        (db.prepare("SELECT template_name FROM message_logs WHERE guest_id = ? AND kind = 'walkin_msg'").get(g2.id) as { template_name: string })
+          .template_name,
+      ).toBe('sso_thanks');
+
+      // 2. Nothing: guest is added as Yes and no message of any kind goes out
+      saveEventExtras(db, ev.slug, { walkinReplyMode: 'none' });
+      const r3 = await post({ name: 'Dr. Quiet Guest', phone: '9820555444', organisation: 'Medicine' });
+      expect(r3.status).toBe(201);
+      const g3 = db.prepare("SELECT * FROM guests WHERE event_id = ? AND phone_last10 = '9820555444'").get(evId) as GuestRow;
+      expect(g3.rsvp).toBe('yes');
+      expect((db.prepare('SELECT COUNT(*) AS c FROM message_logs WHERE guest_id = ?').get(g3.id) as { c: number }).c).toBe(0);
+
+      // 3. Back to QR pass: a new guest gets a pass again
+      saveEventExtras(db, ev.slug, { walkinReplyMode: 'qr' });
+      const r4 = await post({ name: 'Dr. Pass Again', phone: '9820555666', organisation: 'Radiology' });
+      const j4 = (await r4.json()) as { passId: string };
+      expect(j4.passId).toMatch(/^[A-Z]{2,6}\d{4}[a-z]{3}$/);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    }
+  });
   it('registers a walk-in guest once, sends one QR pass, and sends Thank-you 8 hours after check-in', async () => {
     const db = createDatabase(':memory:');
     const app = express();
