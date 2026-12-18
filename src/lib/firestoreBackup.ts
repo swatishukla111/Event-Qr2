@@ -541,11 +541,12 @@ async function writeEventToTarget(
     }
   }
 
-  for (let idx = 0; idx < chunks.length; idx++) {
+  // Only the parts of the guest list that changed are written, several at the same time, so a big list saves quickly
+  const writeChunk = async (idx: number): Promise<void> => {
     const chunkGuests = chunks[idx];
     const key = `${target}:${slug}:${idx}`;
     const chHash = fastHash(JSON.stringify(chunkGuests));
-    if (lastChunkHash.get(key) === chHash) continue;
+    if (lastChunkHash.get(key) === chHash) return;
 
     const chunkPath =
       target === 'shared'
@@ -569,7 +570,15 @@ async function writeEventToTarget(
       }
       handleFirestoreError(err, OperationType.WRITE, chunkPath);
     }
-  }
+  };
+  let nextChunk = 0;
+  const chunkWorker = async (): Promise<void> => {
+    while (nextChunk < chunks.length) {
+      const idx = nextChunk++;
+      await writeChunk(idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, chunks.length) }, () => chunkWorker()));
 
   const prevChunkCount = lastChunkCountBySlug.get(`${target}:${slug}`) ?? 0;
   if (prevChunkCount > chunkCount) {
