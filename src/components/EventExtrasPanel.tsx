@@ -11,6 +11,7 @@ interface ExtrasInfo {
   checkinMessageOn: boolean;
   walkinReplyMode: 'qr' | 'message' | 'none';
   walkinReplyTemplate: string;
+  recentWalkins?: Array<{ name: string; phoneTail: string; whenIst: string; ok: boolean; result: string }>;
 }
 
 /** Walk-in registration switch + QR, the automatic Check-in / Thank-you message status, and Reminder 4. */
@@ -172,6 +173,22 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
                 )}
               </span>
             </div>
+          </div>
+        )}
+        {(info.recentWalkins?.length ?? 0) > 0 && (
+          <div className="p-3 rounded-xl bg-white border border-[#e0e4ea] space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#2e2145]">Last registrations and what went out</p>
+              <button type="button" onClick={() => void load()} className="text-[11px] text-[#4e0e96] underline cursor-pointer">
+                Refresh
+              </button>
+            </div>
+            {info.recentWalkins!.map((w, i) => (
+              <p key={`${w.phoneTail}-${i}`} className="text-[11px] text-[#4a3a68]">
+                <span className="font-semibold">{w.name}</span> (…{w.phoneTail}), {w.whenIst}:{' '}
+                <span className={w.ok ? 'text-[#297a31]' : 'text-[#ce0035]'}>{w.result}</span>
+              </p>
+            ))}
           </div>
         )}
         {info.walkinOpen && (

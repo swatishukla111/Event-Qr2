@@ -40,7 +40,12 @@ import {
   forceSheetsConsentNextTime,
   getCachedSheetsAccessToken,
 } from '../lib/firebase.ts';
-import { backupSnapshotToFirestore, deleteEventBackupFromFirestore, getLastBackupSummary } from '../lib/firestoreBackup.ts';
+import {
+  backupSnapshotToFirestore,
+  deleteEventBackupFromFirestore,
+  getLastBackupSummary,
+  restoreFromFirestoreIfNeeded,
+} from '../lib/firestoreBackup.ts';
 import type {
   AllowlistMember,
   EventItem,
@@ -309,6 +314,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [allowNotice, setAllowNotice] = useState('');
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const [cloudSaveBusy, setCloudSaveBusy] = useState(false);
+  const [bringBackConfirm, setBringBackConfirm] = useState(false);
+  const [bringBackBusy, setBringBackBusy] = useState(false);
   const [sheetWriteAllBusy, setSheetWriteAllBusy] = useState(false);
   const [attentionActionId, setAttentionActionId] = useState<number | null>(null);
 
@@ -687,7 +694,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
             setBannerError(
               'Daily Firestore free-tier backup quota reached. Your data stays on the server and backups will resume tomorrow.',
             );
-          } else if (forceNotice) {
+          } else if (forceNotice || msg.includes('The app is showing an empty copy')) {
+            // the empty-copy warning is shown even for the quiet automatic save, because the organiser must act on it
             setBannerError(msg.startsWith('NOTHING WAS SAVED') ? msg : `Cloud save failed - NOTHING WAS SAVED: ${msg}`);
           } else {
             console.warn('Firestore backup skipped:', err);
@@ -701,6 +709,32 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     [isViewer, onReloadOrganiser],
   );
 
+  // Loads the saved copy back into the app, for when the app is showing an empty or old copy
+  const handleBringBackSavedCopy = async () => {
+    const user = auth.currentUser;
+    if (isViewer || !user) return;
+    setBringBackBusy(true);
+    setBannerError('');
+    setBannerNotice('');
+    try {
+      const restored = await restoreFromFirestoreIfNeeded(user, { replacePristineDefault: true });
+      await apiFetch('/api/organiser/cloud-restore-checked', {
+        method: 'POST',
+        body: JSON.stringify({ outcome: 'done' }),
+      }).catch(() => {});
+      await onReloadOrganiser({ silent: true });
+      setBannerNotice(
+        restored.restoredEvents > 0 || restored.restoredGuests > 0
+          ? `Brought back your saved copy: ${restored.restoredEvents} event(s) and ${restored.restoredGuests} guest(s). Check your events and guests now.`
+          : 'No saved copy was found to bring back. Nothing was changed.',
+      );
+    } catch (err) {
+      setBannerError(`Could not bring back the saved copy: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBringBackBusy(false);
+      setBringBackConfirm(false);
+    }
+  };
   // Poll when a batch is running, a pass is pending delivery, or silently every 10s so all signed-in organisers stay in sync
   const wasBatchRunningRef = useRef(false);
   useEffect(() => {
@@ -2714,6 +2748,35 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                 >
                   {cloudSaveBusy ? 'Saving...' : 'Save to cloud now'}
                 </button>
+                {!bringBackConfirm ? (
+                  <button
+                    type="button"
+                    disabled={bringBackBusy}
+                    onClick={() => setBringBackConfirm(true)}
+                    className="px-2.5 py-1 rounded-full border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] font-label cursor-pointer disabled:opacity-50"
+                  >
+                    Bring back saved copy
+                  </button>
+                ) : (
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <span className="text-[#d24a00]">Load your last saved copy into the app? Anything not saved since then is replaced.</span>
+                    <button
+                      type="button"
+                      disabled={bringBackBusy}
+                      onClick={() => void handleBringBackSavedCopy()}
+                      className="px-2.5 py-1 rounded-full bg-[#4e0e96] text-white font-label cursor-pointer disabled:opacity-50"
+                    >
+                      {bringBackBusy ? 'Loading...' : 'Yes, bring it back'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBringBackConfirm(false)}
+                      className="px-2.5 py-1 rounded-full border border-[#e0e4ea] font-label cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </span>
+                )}
                 {sheetStatus?.connected && (
                   <button
                     type="button"
