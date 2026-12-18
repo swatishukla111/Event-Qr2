@@ -167,9 +167,11 @@ export async function verifyPublicPassUrl(
   }
 }
 
-export function buildGuestPassImageUrl(baseUrl: string, passId: string): string {
+export function buildGuestPassImageUrl(baseUrl: string, passId: string, eventId?: number): string {
   const unix = Math.floor(Date.now() / 1000);
-  return `${baseUrl}/pass/${encodeURIComponent(passId)}.png?v=${unix}`;
+  // The event is named in the link, so a guest who is in two events always gets the right event's pass design
+  const eventPart = eventId ? `&e=${eventId}` : '';
+  return `${baseUrl}/pass/${encodeURIComponent(passId)}.png?v=${unix}${eventPart}`;
 }
 
 export function buildEventInviteImageUrl(baseUrl: string, event: EventRow): string {
@@ -340,7 +342,7 @@ export async function sendPassToGuest(
 
   try {
     await ensureGuestPassPngReady(event, guest);
-    const passUrl = options.passImageUrlOverride ?? buildGuestPassImageUrl(baseUrl, guest.pass_id);
+    const passUrl = options.passImageUrlOverride ?? buildGuestPassImageUrl(baseUrl, guest.pass_id, event.id);
 
     if (event.practice_mode !== 1 || options.forcePublicUrlCheck) {
       const check = await verifyPublicPassUrl(passUrl, options.fetchImpl);
@@ -703,7 +705,7 @@ export async function sendInviteToGuest(
       notifyCloudDirty(db);
       return { ok: false, error: reason };
     }
-    headerUrl = buildGuestPassImageUrl(baseUrl, guest.pass_id);
+    headerUrl = buildGuestPassImageUrl(baseUrl, guest.pass_id, event.id);
     if (event.practice_mode !== 1) {
       const check = await verifyPublicPassUrl(headerUrl, options?.fetchImpl);
       if (!check.ok) {
@@ -916,7 +918,7 @@ export async function sendReminderToGuest(
   // The QR pass is sent ONLY by Reminder + QR (the 4th one).
   if (wave === 4) await ensureGuestPassPngReady(event, guest);
   const passUrl: string | undefined =
-    wave === 4 ? buildGuestPassImageUrl(baseUrl, guest.pass_id) : buildReminderPhotoUrl(db, baseUrl, event, wave) || undefined;
+    wave === 4 ? buildGuestPassImageUrl(baseUrl, guest.pass_id, event.id) : buildReminderPhotoUrl(db, baseUrl, event, wave) || undefined;
   const templateName =
     wave === 4
       ? r4?.reminder4Template || ''

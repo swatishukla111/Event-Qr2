@@ -564,10 +564,10 @@ export function registerAppRoutes(
            FROM guests g
            JOIN events e ON e.id = g.event_id
            WHERE LOWER(g.pass_id) = LOWER(?)
-           ORDER BY CASE WHEN e.status = 'live' THEN 0 ELSE 1 END, g.id DESC
+           ORDER BY CASE WHEN g.event_id = ? THEN 0 ELSE 1 END, CASE WHEN e.status = 'live' THEN 0 ELSE 1 END, g.id DESC
            LIMIT 1`,
         )
-        .get(passId) as (GuestRow & { event_status: string }) | undefined;
+        .get(passId, Number(req.query.e) || 0) as (GuestRow & { event_status: string }) | undefined;
 
       if (!row) {
         res.status(404).send('Not found');
@@ -4321,7 +4321,7 @@ export function registerAppRoutes(
 
     const anyGuest = db.prepare('SELECT * FROM guests WHERE event_id = ? LIMIT 1').get(eventId) as GuestRow | undefined;
     const samplePassUrl = anyGuest
-      ? buildGuestPassImageUrl(baseUrl, anyGuest.pass_id)
+      ? buildGuestPassImageUrl(baseUrl, anyGuest.pass_id, ev.id)
       : `${baseUrl}/api/public/events/${encodeURIComponent(ev.slug)}/invite-image.png`;
 
     if (kind === 'invite_personal') {
