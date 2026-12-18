@@ -1104,6 +1104,10 @@ export interface EventExtras {
   reminder4Template: string;
   /** Reminder 4: attach each guest's own QR pass picture */
   reminder4WithQr: boolean;
+  /** What a person gets on WhatsApp after filling the registration form: their QR pass, a message, or nothing */
+  walkinReplyMode: 'qr' | 'message' | 'none';
+  /** Template for the 'message' choice (blank = the event's Thank-you template) */
+  walkinReplyTemplate: string;
 }
 
 function readSettingValue(db: Database.Database, key: string): string | undefined {
@@ -1126,6 +1130,11 @@ export function getEventExtras(db: Database.Database, eventSlug: string): EventE
     thankyouAutoHours: Number.isFinite(hours) && hours >= 0 ? Math.min(72, Math.floor(hours)) : DEFAULT_THANKYOU_AUTO_HOURS,
     reminder4Template: (readSettingValue(db, `reminder4_template:${eventSlug}`) ?? '').trim(),
     reminder4WithQr: readSettingValue(db, `reminder4_with_qr:${eventSlug}`) === '1',
+    walkinReplyMode: ((): 'qr' | 'message' | 'none' => {
+      const m = readSettingValue(db, `walkin_reply_mode:${eventSlug}`);
+      return m === 'message' || m === 'none' ? m : 'qr';
+    })(),
+    walkinReplyTemplate: (readSettingValue(db, `walkin_reply_template:${eventSlug}`) ?? '').trim(),
   };
 }
 
@@ -1145,6 +1154,12 @@ export function saveEventExtras(db: Database.Database, eventSlug: string, next: 
   }
   if (typeof next.reminder4WithQr === 'boolean') {
     writeSettingValue(db, `reminder4_with_qr:${eventSlug}`, next.reminder4WithQr ? '1' : '0');
+  }
+  if (next.walkinReplyMode === 'qr' || next.walkinReplyMode === 'message' || next.walkinReplyMode === 'none') {
+    writeSettingValue(db, `walkin_reply_mode:${eventSlug}`, next.walkinReplyMode);
+  }
+  if (typeof next.walkinReplyTemplate === 'string') {
+    writeSettingValue(db, `walkin_reply_template:${eventSlug}`, next.walkinReplyTemplate.trim().slice(0, 200));
   }
   return getEventExtras(db, eventSlug);
 }

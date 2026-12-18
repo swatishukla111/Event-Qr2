@@ -736,6 +736,7 @@ export function registerAppRoutes(
       eventName: ev.name,
       venueName: ev.venue_name,
       open: getEventExtras(db, ev.slug).walkinOpen && ev.status !== 'closed',
+      withQrPass: getEventExtras(db, ev.slug).walkinReplyMode === 'qr',
     });
   });
 
@@ -837,6 +838,95 @@ export function registerAppRoutes(
       );
     }
 
+    // The organiser chooses what a person gets after registering: their QR pass (default), a WhatsApp message
+    // with no QR, or nothing at all.
+    const walkinExtras = getEventExtras(db, ev.slug);
+    if (walkinExtras.walkinReplyMode !== 'qr') {
+      if (alreadyOnList && guest.rsvp === 'yes') {
+        res.json({
+          ok: true,
+          alreadyRegistered: true,
+          passSent: false,
+          withQrPass: false,
+          name: guest.name,
+          passId: '',
+          message: 'You are already registered. Thank you.',
+        });
+        return;
+      }
+      // Record the Yes without sending any QR pass
+      await applyGuestRsvpDecision(db, { ...ev, qr_on_yes: 0 }, guest, 'yes', baseUrl, {
+        actor: 'walk-in form',
+        sourceLabel: 'Walk-in registration',
+      });
+      let messageOk = false;
+      const replyTemplate = (walkinExtras.walkinReplyTemplate || ev.template_thankyou || '').trim();
+      if (walkinExtras.walkinReplyMode === 'message' && replyTemplate) {
+        try {
+          const sendRes = await sendWhatsAppTemplate(db, {
+            toPhone: guest.phone,
+            guestName: guest.name,
+            templateName: replyTemplate,
+            language: ev.template_language,
+            headerImageUrl: buildEventInviteImageUrl(baseUrl, ev),
+            headerOptional: true,
+            practiceMode: ev.practice_mode === 1,
+            bodyVarsMode: 'guest_name',
+          });
+          messageOk = sendRes.ok;
+          db.prepare(
+            `INSERT INTO message_logs
+             (event_id, guest_id, guest_name, phone, kind, template_name, provider_message_id, status, error_code, error_detail, raw_response, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'walkin_msg', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            ev.id,
+            guest.id,
+            guest.name,
+            guest.phone,
+            replyTemplate,
+            sendRes.providerMessageId ?? '',
+            sendRes.ok ? (sendRes.practice ? 'practice' : 'sent') : 'failed',
+            sendRes.errorCode ?? '',
+            sendRes.friendlyError ?? '',
+            sendRes.rawSnippet,
+            now,
+            now,
+          );
+          logActivity(
+            db,
+            ev.id,
+            'walk-in form',
+            sendRes.ok ? 'walkin_msg_sent' : 'walkin_msg_failed',
+            sendRes.ok
+              ? `Registration message (${replyTemplate}) sent to "${guest.name}" (${guest.phone}).`
+              : `Registration message (${replyTemplate}) to "${guest.name}" (${guest.phone}) FAILED. Reason: ${sendRes.friendlyError || 'not stated'}`,
+          );
+        } catch (err) {
+          logActivity(
+            db,
+            ev.id,
+            'walk-in form',
+            'walkin_msg_failed',
+            `Registration message to "${guest.name}" FAILED. Reason: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,
+          );
+        }
+      } else if (walkinExtras.walkinReplyMode === 'message') {
+        logActivity(db, ev.id, 'walk-in form', 'walkin_msg_failed', `Registration message not sent to "${guest.name}": no template name is set for it.`);
+      }
+      scheduleImmediateSheetSync(db, ev.id, secrets.passIdSecret, guest.id, 'walkin_registered');
+      res.status(alreadyOnList ? 200 : 201).json({
+        ok: true,
+        alreadyRegistered: false,
+        passSent: false,
+        withQrPass: false,
+        name: guest.name,
+        passId: '',
+        message: messageOk
+          ? 'You are registered. A message has been sent to your WhatsApp.'
+          : 'You are registered. Thank you.',
+      });
+      return;
+    }
     const passAlreadySent = ['sent', 'delivered', 'read', 'practice'].includes(String(guest.pass_status ?? ''));
     if (passAlreadySent) {
       scheduleImmediateSheetSync(db, ev.id, secrets.passIdSecret, guest.id, 'walkin_repeat');
@@ -992,13 +1082,18 @@ export function registerAppRoutes(
       thankyouAutoHours: typeof req.body?.thankyouAutoHours === 'number' ? req.body.thankyouAutoHours : undefined,
       reminder4Template: typeof req.body?.reminder4Template === 'string' ? req.body.reminder4Template : undefined,
       reminder4WithQr: typeof req.body?.reminder4WithQr === 'boolean' ? req.body.reminder4WithQr : undefined,
+      walkinReplyMode:
+        req.body?.walkinReplyMode === 'qr' || req.body?.walkinReplyMode === 'message' || req.body?.walkinReplyMode === 'none'
+          ? req.body.walkinReplyMode
+          : undefined,
+      walkinReplyTemplate: typeof req.body?.walkinReplyTemplate === 'string' ? req.body.walkinReplyTemplate : undefined,
     });
     logActivity(
       db,
       ev.id,
       req.organiser!.email,
       'settings_updated',
-      `Walk-in registration ${next.walkinOpen ? 'ON' : 'OFF'}; automatic Thank-you ${next.thankyouAutoHours > 0 ? `${next.thankyouAutoHours} hours after check-in` : 'OFF'}; Reminder + QR template ${next.reminder4Template || 'not set'}.`,
+      `Walk-in registration ${next.walkinOpen ? 'ON' : 'OFF'} (after registering: ${next.walkinReplyMode === 'qr' ? 'QR pass' : next.walkinReplyMode === 'message' ? `message ${next.walkinReplyTemplate || 'Thank-you template'}, no QR` : 'nothing sent'}); automatic Thank-you ${next.thankyouAutoHours > 0 ? `${next.thankyouAutoHours} hours after check-in` : 'OFF'}; Reminder + QR template ${next.reminder4Template || 'not set'}.`,
     );
     notifyCloudDirty(db);
     res.json(next);
