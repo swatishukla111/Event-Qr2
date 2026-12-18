@@ -4336,7 +4336,7 @@ describe('Walk-in registration form and automatic Thank-you', () => {
       expect(okJson.alreadyRegistered).toBe(false);
       const guest = db.prepare('SELECT * FROM guests WHERE event_id = ?').get(evId) as GuestRow;
       expect(guest.rsvp).toBe('yes');
-      expect(guest.remarks).toBe('Walk-in · City Care Hospital');
+      expect(guest.remarks).toBe('Walk-in · Speciality: City Care Hospital');
       expect(guest.pass_id).toBe(okJson.passId);
       const passLogs = () =>
         (db.prepare("SELECT COUNT(*) AS c FROM message_logs WHERE guest_id = ? AND kind = 'pass'").get(guest.id) as { c: number }).c;
