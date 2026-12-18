@@ -9,12 +9,16 @@ interface ExtrasInfo {
   registerQrUrl: string;
   thankyouTemplateSet: boolean;
   checkinMessageOn: boolean;
+  walkinReplyMode: 'qr' | 'message' | 'none';
+  walkinReplyTemplate: string;
 }
 
 /** Walk-in registration switch + QR, the automatic Check-in / Thank-you message status, and Reminder 4. */
 export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isViewer: boolean }) {
   const [info, setInfo] = useState<ExtrasInfo | null>(null);
   const [hours, setHours] = useState('8');
+  const [replyMode, setReplyMode] = useState<'qr' | 'message' | 'none'>('qr');
+  const [replyTemplate, setReplyTemplate] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -28,6 +32,8 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
         setLoadFailed(false);
         setInfo(data as ExtrasInfo);
         setHours(String((data as ExtrasInfo).thankyouAutoHours));
+        setReplyMode((data as ExtrasInfo).walkinReplyMode || 'qr');
+        setReplyTemplate(String((data as ExtrasInfo).walkinReplyTemplate ?? ''));
       } else {
         setLoadFailed(true);
       }
@@ -41,7 +47,10 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
     void load();
   }, [load]);
 
-  const save = async (body: { walkinOpen?: boolean; thankyouAutoHours?: number }, okText: string) => {
+  const save = async (
+    body: { walkinOpen?: boolean; thankyouAutoHours?: number; walkinReplyMode?: string; walkinReplyTemplate?: string },
+    okText: string,
+  ) => {
     setBusy(true);
     setError('');
     setNotice('');
@@ -87,8 +96,8 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
           <div>
             <h3 className="text-base font-semibold text-[#2e2145]">Walk-in registration form</h3>
             <p className="text-xs text-[#656c78]">
-              For guests who are not on the list. They scan this QR, type their name, WhatsApp number and hospital /
-              organisation, are added to the guest list and Google Sheet, and get their QR pass on WhatsApp by itself.
+              For guests who are not on the list. They scan this QR, type their name, WhatsApp number and
+              speciality, and are added to the guest list and Google Sheet. Below, choose what they get on WhatsApp.
             </p>
           </div>
           <span
@@ -116,6 +125,55 @@ export function EventExtrasPanel({ eventId, isViewer }: { eventId: number; isVie
           </button>
         )}
 
+        {!isViewer && (
+          <div className="p-3 rounded-xl bg-[#faf9fd] border border-[#e0e4ea] space-y-2">
+            <p className="text-xs font-semibold text-[#2e2145]">After someone registers, send them:</p>
+            <select
+              value={replyMode}
+              onChange={(e) => setReplyMode(e.target.value as 'qr' | 'message' | 'none')}
+              className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm bg-white"
+            >
+              <option value="qr">Their own QR pass (for door scanning)</option>
+              <option value="message">A WhatsApp message only - no QR pass</option>
+              <option value="none">Nothing - just add them to the list</option>
+            </select>
+            {replyMode === 'message' && (
+              <input
+                type="text"
+                value={replyTemplate}
+                onChange={(e) => setReplyTemplate(e.target.value)}
+                placeholder="Template name (leave blank to use the Thank-you template)"
+                className="w-full px-3 py-2 rounded-xl border border-[#e0e4ea] text-sm font-mono-num"
+              />
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void save(
+                    { walkinReplyMode: replyMode, walkinReplyTemplate: replyTemplate.trim() },
+                    'Saved what is sent after registration.',
+                  )
+                }
+                className="px-4 py-1.5 rounded-full border border-[#e0e4ea] hover:bg-[#f4efff] text-[#4e0e96] text-xs font-label cursor-pointer disabled:opacity-50"
+              >
+                Save
+              </button>
+              <span className="text-[11px] text-[#656c78]">
+                Saved now:{' '}
+                {info.walkinReplyMode === 'qr'
+                  ? 'QR pass'
+                  : info.walkinReplyMode === 'message'
+                    ? `message only (${info.walkinReplyTemplate || 'Thank-you template'}), no QR`
+                    : 'nothing is sent'}
+                {(replyMode !== info.walkinReplyMode || replyTemplate.trim() !== (info.walkinReplyTemplate || '')) && (
+                  <span className="text-[#d24a00]"> - not saved yet, press Save</span>
+                )}
+              </span>
+            </div>
+          </div>
+        )}
         {info.walkinOpen && (
           <div className="flex flex-wrap items-start gap-4 p-3 rounded-xl bg-[#f6f7f9] border border-[#e0e4ea]">
             <img src={info.registerQrUrl} alt="Walk-in registration QR code" className="w-40 h-40 bg-white rounded-lg" />

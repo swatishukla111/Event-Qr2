@@ -84,11 +84,15 @@ export function RegisterPage({ slug }: { slug: string }) {
           <div className="text-center space-y-3">
             <h1 className="text-2xl text-[#297a31]">Thank you, {result.name}</h1>
             <p className="text-[#4a3a68]">{result.message}</p>
-            <div className="p-4 rounded-2xl bg-[#f4efff] border border-[#e0d4f7]">
-              <p className="text-xs text-[#656c78]">Your Pass ID</p>
-              <p className="font-mono-num text-2xl font-semibold text-[#4e0e96]">{result.passId}</p>
-            </div>
-            <p className="text-sm text-[#656c78]">Please show the QR pass from WhatsApp at the reception desk.</p>
+            {result.passId && (
+              <>
+                <div className="p-4 rounded-2xl bg-[#f4efff] border border-[#e0d4f7]">
+                  <p className="text-xs text-[#656c78]">Your Pass ID</p>
+                  <p className="font-mono-num text-2xl font-semibold text-[#4e0e96]">{result.passId}</p>
+                </div>
+                <p className="text-sm text-[#656c78]">Please show the QR pass from WhatsApp at the reception desk.</p>
+              </>
+            )}
           </div>
         ) : !info.open ? (
           <div className="text-center space-y-2">
