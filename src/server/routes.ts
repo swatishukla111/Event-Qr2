@@ -784,7 +784,7 @@ export function registerAppRoutes(
       return;
     }
     if (!organisation) {
-      res.status(400).json({ error: 'Please type your hospital or organisation.' });
+      res.status(400).json({ error: 'Please type your speciality.' });
       return;
     }
     const cleaned = cleanPhoneNumber(String(req.body?.phone ?? ''));
@@ -826,14 +826,14 @@ export function registerAppRoutes(
            (event_id, name, phone, phone_last10, pass_id, pass_attempt, remarks, needs_sheet_sync, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         )
-        .run(ev.id, name, cleaned.phone, cleaned.last10, passId, attempt, `Walk-in · ${organisation}`, now, now);
+        .run(ev.id, name, cleaned.phone, cleaned.last10, passId, attempt, `Walk-in · Speciality: ${organisation}`, now, now);
       guest = db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(info.lastInsertRowid)) as GuestRow;
       logActivity(
         db,
         ev.id,
         'walk-in form',
         'guest_added',
-        `Walk-in registration: added "${name}" (${cleaned.phone}), ${organisation}.`,
+        `Walk-in registration: added "${name}" (${cleaned.phone}), speciality: ${organisation}.`,
       );
     }
 
