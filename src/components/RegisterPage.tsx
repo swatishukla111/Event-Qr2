@@ -104,11 +104,10 @@ export function RegisterPage({ slug }: { slug: string }) {
             <div className="text-center space-y-1">
               <p className="font-label text-xs text-[#4e0e96]">Guest registration</p>
               <h1 className="text-2xl text-[#2e2145]">{info.eventName}</h1>
-              {info.venueName && <p className="text-sm text-[#656c78]">{info.venueName}</p>}
             </div>
 
             <div>
-              <label className="block text-sm text-[#4a3a68] mb-1">Full name</label>
+              <label className="block text-sm text-[#4a3a68] mb-1">Full name <span className="text-[#ce0035]" aria-hidden="true">*</span></label>
               <input
                 type="text"
                 required
@@ -122,7 +121,7 @@ export function RegisterPage({ slug }: { slug: string }) {
             </div>
 
             <div>
-              <label className="block text-sm text-[#4a3a68] mb-1">WhatsApp number</label>
+              <label className="block text-sm text-[#4a3a68] mb-1">WhatsApp number <span className="text-[#ce0035]" aria-hidden="true">*</span></label>
               <input
                 type="tel"
                 required
@@ -138,7 +137,7 @@ export function RegisterPage({ slug }: { slug: string }) {
             </div>
 
             <div>
-              <label className="block text-sm text-[#4a3a68] mb-1">Speciality</label>
+              <label className="block text-sm text-[#4a3a68] mb-1">Speciality <span className="text-[#ce0035]" aria-hidden="true">*</span></label>
               <input
                 type="text"
                 required
