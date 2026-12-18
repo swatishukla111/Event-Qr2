@@ -595,12 +595,33 @@ async function writeEventToTarget(
   lastChunkCountBySlug.set(`${target}:${slug}`, chunkCount);
 }
 
+/** What the last finished save really wrote, so the screen can say it instead of a bare "Saved". */
+let lastBackupSummary: { events: number; guests: number; at: number } | null = null;
+export function getLastBackupSummary(): { events: number; guests: number; at: number } | null {
+  return lastBackupSummary;
+}
+
 async function runBackupPass(user: User): Promise<void> {
   const res = await apiFetch('/api/organiser/backup-snapshot');
-  if (!res.ok) return;
+  if (!res.ok) {
+    // Never pretend: if the app would not hand over its data, nothing was saved.
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(
+      res.status === 409
+        ? 'NOTHING WAS SAVED. The app has just woken up and is still loading your last saved copy. Wait one minute, press the refresh icon, check your events and guests are back, then press Save to cloud now again.'
+        : `NOTHING WAS SAVED. ${body.error || `The app answered with error ${res.status}`}`,
+    );
+  }
   const data = (await res.json()) as WorkspaceSnapshotResponse;
   const entries = Array.isArray(data.events) ? data.events : [];
-  if (entries.length === 0) return;
+  if (entries.length === 0) {
+    throw new Error('NOTHING WAS SAVED. The app has no events to save right now.');
+  }
+  lastBackupSummary = {
+    events: entries.length,
+    guests: entries.reduce((sum, e) => sum + (Array.isArray(e.guests) ? e.guests.length : 0), 0),
+    at: Date.now(),
+  };
 
   if (!ensuredProfileUids.has(user.uid)) {
     await syncOrganiserProfile(user);
