@@ -1068,6 +1068,37 @@ export function registerAppRoutes(
       registerQrUrl: `${baseUrl}/api/public/events/${encodeURIComponent(ev.slug)}/register-qr.png`,
       thankyouTemplateSet: Boolean((ev.template_thankyou || '').trim()),
       checkinMessageOn: ev.send_on_checkin === 1 && Boolean((ev.template_checkin || '').trim()),
+      // The last few registrations and what really went out to each, so the organiser can see it at a glance
+      recentWalkins: (
+        db
+          .prepare(
+            `SELECT g.name, g.phone_last10, g.created_at, g.last_error,
+                    (SELECT m.status || '|' || m.template_name || '|' || m.error_detail || '|' || m.kind
+                       FROM message_logs m
+                      WHERE m.guest_id = g.id AND m.kind IN ('pass', 'walkin_msg')
+                      ORDER BY m.id DESC LIMIT 1) AS last_msg
+               FROM guests g
+              WHERE g.event_id = ? AND g.remarks LIKE 'Walk-in%'
+              ORDER BY g.id DESC LIMIT 5`,
+          )
+          .all(ev.id) as Array<{ name: string; phone_last10: string; created_at: string; last_error: string; last_msg: string | null }>
+      ).map((w) => {
+        const [status = '', template = '', errorDetail = '', kind = ''] = String(w.last_msg ?? '').split('|');
+        const what = kind === 'pass' ? 'QR pass' : 'Message';
+        return {
+          name: w.name,
+          phoneTail: String(w.phone_last10 || '').slice(-4),
+          whenIst: formatIst(w.created_at),
+          ok: ['sent', 'delivered', 'read', 'practice'].includes(status),
+          result: !w.last_msg
+            ? 'Nothing was sent'
+            : status === 'failed'
+              ? `${what} FAILED (${template || 'no template name'}): ${errorDetail || w.last_error || 'reason not stated'}`
+              : status === 'practice'
+                ? `${what} not really sent - the event is in PRACTICE MODE`
+                : `${what} sent (${template})`,
+        };
+      }),
     });
   });
 
