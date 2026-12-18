@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
   query,
@@ -623,6 +624,40 @@ async function runBackupPass(user: User): Promise<void> {
     at: Date.now(),
   };
 
+  // SAFETY: after the app has been asleep it can briefly show an empty "basic" copy. That empty copy must never
+  // be written over a saved copy that has guests in it. Check before writing anything at all.
+  if (sharedBackupAvailable) {
+    const emptied: string[] = [];
+    try {
+      for (const entry of entries) {
+        const guestCount = Array.isArray(entry.guests) ? entry.guests.length : 0;
+        const deletedCount = Array.isArray(entry.deletedGuests) ? entry.deletedGuests.length : 0;
+        if (guestCount > 0 || deletedCount > 0) continue; // has guests, or the organiser removed them on purpose
+        const slug = sanitizeDocId(String(entry.event.slug ?? '')).slice(0, 80);
+        if (!slug) continue;
+        const saved = await getDoc(doc(db, 'shared_events', slug));
+        if (saved.exists() && Number((saved.data() as { chunkCount?: number }).chunkCount ?? 0) > 0) {
+          emptied.push(String(entry.event.name ?? slug));
+        }
+      }
+      const onlyBasicEvent =
+        entries.length === 1 &&
+        String(entries[0].event.slug ?? '') === 'sso-andheri' &&
+        (Array.isArray(entries[0].guests) ? entries[0].guests.length : 0) === 0;
+      if (onlyBasicEvent && emptied.length === 0) {
+        const savedDocs = await getDocs(query(collection(db, 'shared_events'), limit(10)));
+        const otherSaved = savedDocs.docs.filter((d) => d.id !== WORKSPACE_DOC_ID && d.id !== 'sso-andheri');
+        if (otherSaved.length > 0) emptied.push('the basic starting event');
+      }
+    } catch (err) {
+      if (!isPermissionDeniedError(err)) throw err;
+    }
+    if (emptied.length > 0) {
+      throw new Error(
+        `NOTHING WAS SAVED. The app is showing an empty copy (${emptied.join(', ')}) but your saved copy has your guests and settings. To protect it, the saved copy was NOT overwritten. Press "Bring back saved copy" next to this button.`,
+      );
+    }
+  }
   if (!ensuredProfileUids.has(user.uid)) {
     await syncOrganiserProfile(user);
     ensuredProfileUids.add(user.uid);
