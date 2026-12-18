@@ -134,15 +134,15 @@ export function RegisterPage({ slug }: { slug: string }) {
             </div>
 
             <div>
-              <label className="block text-sm text-[#4a3a68] mb-1">Hospital / Organisation</label>
+              <label className="block text-sm text-[#4a3a68] mb-1">Speciality</label>
               <input
                 type="text"
                 required
                 maxLength={120}
-                autoComplete="organization"
+                autoComplete="off"
                 value={organisation}
                 onChange={(e) => setOrganisation(e.target.value)}
-                placeholder="Where you work"
+                placeholder="For example: Oncology, Surgery, General Medicine"
                 className={inputClass}
               />
             </div>
