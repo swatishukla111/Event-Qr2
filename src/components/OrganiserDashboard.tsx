@@ -40,7 +40,7 @@ import {
   forceSheetsConsentNextTime,
   getCachedSheetsAccessToken,
 } from '../lib/firebase.ts';
-import { backupSnapshotToFirestore, deleteEventBackupFromFirestore } from '../lib/firestoreBackup.ts';
+import { backupSnapshotToFirestore, deleteEventBackupFromFirestore, getLastBackupSummary } from '../lib/firestoreBackup.ts';
 import type {
   AllowlistMember,
   EventItem,
@@ -672,7 +672,14 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       void backupSnapshotToFirestore(auth.currentUser)
         .then(async () => {
           await onReloadOrganiser({ silent: true });
-          if (forceNotice) setBannerNotice('Saved full workspace backup to cloud.');
+          if (forceNotice) {
+            const sum = getLastBackupSummary();
+            setBannerNotice(
+              sum
+                ? `Saved to cloud: ${sum.events} event(s) and ${sum.guests} guest(s), at ${new Date(sum.at).toLocaleTimeString()}.`
+                : 'Saved full workspace backup to cloud.',
+            );
+          }
         })
         .catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -681,7 +688,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               'Daily Firestore free-tier backup quota reached. Your data stays on the server and backups will resume tomorrow.',
             );
           } else if (forceNotice) {
-            setBannerError(`Cloud save failed: ${msg}`);
+            setBannerError(msg.startsWith('NOTHING WAS SAVED') ? msg : `Cloud save failed - NOTHING WAS SAVED: ${msg}`);
           } else {
             console.warn('Firestore backup skipped:', err);
           }
