@@ -6,9 +6,10 @@ interface Reminder4Info {
   reminder4WithQr: boolean;
   reminder4Pending: number;
   reminder4Sent: number;
+  reminder4Counts: Partial<Record<Audience, number>>;
 }
 
-type Audience = 'all' | 'yes_only' | 'not_checked_in';
+type Audience = 'all_guests' | 'all' | 'yes_only' | 'not_checked_in';
 
 /**
  * Reminder 4: its own template, a tick-box for attaching each guest's QR pass, and its own Send button.
@@ -26,7 +27,7 @@ export function Reminder4Panel({
   const [info, setInfo] = useState<Reminder4Info | null>(null);
   const [template, setTemplate] = useState('');
   const [touched, setTouched] = useState(false);
-  const [audience, setAudience] = useState<Audience>('all');
+  const [audience, setAudience] = useState<Audience>('all_guests');
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -49,6 +50,7 @@ export function Reminder4Panel({
           reminder4WithQr: Boolean(data.reminder4WithQr),
           reminder4Pending: Number(data.reminder4Pending ?? 0),
           reminder4Sent: Number(data.reminder4Sent ?? 0),
+          reminder4Counts: (data.reminder4Counts ?? {}) as Partial<Record<Audience, number>>,
         };
         setInfo(next);
         if (!keepTyped) {
@@ -97,7 +99,7 @@ export function Reminder4Panel({
       const res = await apiFetch(`/api/organiser/events/${eventId}/batches`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kind: 'reminder_4', audience: audience === 'all' ? '' : audience }),
+        body: JSON.stringify({ kind: 'reminder_4', audience }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not start Reminder + QR.');
@@ -132,6 +134,11 @@ export function Reminder4Panel({
   };
 
   const savedTemplate = info?.reminder4Template ?? '';
+  const countFor = (a: Audience): string => {
+    const n = info?.reminder4Counts?.[a];
+    return typeof n === 'number' ? ` (${n})` : '';
+  };
+  const audienceCount = info?.reminder4Counts?.[audience];
 
   return (
     <div className={compact ? 'p-3 rounded-xl border border-[#e0e4ea] bg-white space-y-2' : 'space-y-2 border-t border-[#e0e4ea] pt-4'}>
@@ -206,14 +213,15 @@ export function Reminder4Panel({
                     }}
                     className="px-3 py-1.5 rounded-xl border border-[#e0e4ea] text-xs bg-white"
                   >
-                    <option value="all">Everyone invited</option>
-                    <option value="yes_only">Only guests who said Yes</option>
-                    <option value="not_checked_in">Invited, not checked in yet</option>
+                    <option value="all_guests">Everyone in the guest list{countFor('all_guests')}</option>
+                    <option value="all">Everyone invited{countFor('all')}</option>
+                    <option value="yes_only">Only guests who said Yes{countFor('yes_only')}</option>
+                    <option value="not_checked_in">Invited, not checked in yet{countFor('not_checked_in')}</option>
                   </select>
                   {!confirm ? (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || audienceCount === 0}
                       onClick={() => setConfirm(true)}
                       className="px-4 py-1.5 rounded-full bg-[#4e0e96] text-white text-xs font-label cursor-pointer disabled:opacity-50"
                     >
@@ -222,8 +230,8 @@ export function Reminder4Panel({
                   ) : (
                     <>
                       <span className="text-xs text-[#d24a00]">
-                        This sends real WhatsApp messages using {savedTemplate}
-                        {' '}with each guest&apos;s QR pass. Each guest gets it only once.
+                        This sends real WhatsApp messages{typeof audienceCount === 'number' ? ` to ${audienceCount} guest(s)` : ''} using{' '}
+                        {savedTemplate} with each guest&apos;s QR pass. Each guest gets it only once.
                       </span>
                       <button
                         type="button"

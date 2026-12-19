@@ -432,7 +432,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [reminderAudience, setReminderAudience] = useState<'all_invited' | 'yes_only' | 'not_checked_in'>('all_invited');
   const [thankyouAudience, setThankyouAudience] = useState<'checked_in' | 'yes_only' | 'all_invited'>('checked_in');
   const [bulkConfirm, setBulkConfirm] = useState<{
-    kind: 'invite' | 'pass' | 'reminder' | 'reminder_1' | 'reminder_2' | 'reminder_3' | 'checkin_msg' | 'thankyou';
+    kind: 'invite' | 'pass' | 'reminder' | 'reminder_1' | 'reminder_2' | 'reminder_3' | 'reminder_4' | 'checkin_msg' | 'thankyou';
     scope: 'pending' | 'selected';
     audience?: string;
     recipientCount: number;
@@ -474,7 +474,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
   const [simFeedback, setSimFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [passConfirmAction, setPassConfirmAction] = useState<{
     guest: GuestItem;
-    mode: 'simulate_reply' | 'test_webhook' | 'mark_yes_send_qr' | 'resend_qr';
+    mode: 'simulate_reply' | 'test_webhook' | 'mark_yes_send_qr' | 'resend_qr' | 'reminder_qr';
     intent?: 'yes' | 'no';
   } | null>(null);
 
@@ -2003,7 +2003,7 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
     if (!res.ok || !data.ok) {
       setBannerError(data.error || `Failed to send ${kind} to ${guest.name}.`);
     } else {
-      setBannerNotice(`Sent ${kind.replace('_', ' ')} to ${guest.name}.`);
+      setBannerNotice(`Sent ${kind === 'reminder_4' ? 'Reminder + QR' : kind.replace('_', ' ')} to ${guest.name}.`);
     }
     await loadGuests();
     flushBackup();
@@ -2124,6 +2124,8 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       }
     } else if (action.mode === 'resend_qr') {
       await handleSingleSend(action.guest, 'pass');
+    } else if (action.mode === 'reminder_qr') {
+      await handleSingleSend(action.guest, 'reminder_4');
     }
   };
 
@@ -3374,6 +3376,21 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                     </button>
                     <button
                       type="button"
+                      title="Sends the Reminder + QR message, with each guest's own QR pass, to the selected guests who have not had it yet"
+                      onClick={() =>
+                        setBulkConfirm({
+                          kind: 'reminder_4',
+                          scope: 'selected',
+                          recipientCount: selectedGuestIds.size,
+                          guestIds: Array.from(selectedGuestIds),
+                        })
+                      }
+                      className="px-3 py-1 rounded-full bg-[#d24a00] text-white font-label text-[11px] cursor-pointer"
+                    >
+                      Send Reminder + QR to selected
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setSelectedGuestIds(new Set())}
                       className="px-3 py-1 rounded-full bg-white text-[#4a3a68] font-label text-[11px] cursor-pointer"
                     >
@@ -3545,6 +3562,18 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
                                   className="px-2 py-1 rounded-full bg-[#f4efff] hover:bg-[#e7dcfb] text-[#4e0e96] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
                                 >
                                   R{Math.min(3, (g.reminderCount || 0) + 1)}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPassConfirmAction({ guest: g, mode: 'reminder_qr' })}
+                                  title={
+                                    g.reminder4At
+                                      ? `Reminder + QR already sent on ${g.reminder4Ist}. Press to send it again.`
+                                      : 'Send Reminder + QR (reminder message with the QR pass of this guest)'
+                                  }
+                                  className="px-2 py-1 rounded-full bg-[#fff2ea] hover:bg-[#ffe2cf] text-[#d24a00] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                >
+                                  {g.reminder4At ? 'R+QR sent' : 'R+QR'}
                                 </button>
                                 {currentEvent.templateThankyou && (
                                   <button
@@ -7097,7 +7126,13 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="sso-panel max-w-md w-full p-6 space-y-4">
             <h2 className="text-2xl text-[#2e2145]">
-              Confirm {bulkConfirm.kind === 'pass' ? 'QR pass' : bulkConfirm.kind.replace('_', ' ')} send
+              Confirm{' '}
+              {bulkConfirm.kind === 'pass'
+                ? 'QR pass'
+                : bulkConfirm.kind === 'reminder_4'
+                  ? 'Reminder + QR'
+                  : bulkConfirm.kind.replace('_', ' ')}{' '}
+              send
             </h2>
             {currentEvent.practiceMode && (
               <div className="px-3.5 py-2 rounded-xl bg-[#fdeef1] border border-[#ce0035]/40 text-[#ce0035] text-xs font-semibold flex items-center gap-2">
@@ -7112,6 +7147,12 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
               <span className="font-mono-num font-semibold text-[#2e2145]">{bulkConfirm.recipientCount}</span> recipient(s)
               {currentEvent.practiceMode ? ' in Practice mode (no real messages sent).' : '.'}
             </p>
+            {bulkConfirm.kind === 'reminder_4' && (
+              <p className="text-xs text-[#656c78]">
+                Each guest gets the Reminder + QR message with their own QR pass. Guests who already received it are
+                skipped.
+              </p>
+            )}
             <div className="flex justify-end gap-3">
               <button
                 type="button"
@@ -7788,9 +7829,19 @@ export const OrganiserDashboard: React.FC<OrganiserDashboardProps> = ({
       {passConfirmAction && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="sso-panel max-w-md w-full p-6 space-y-4">
-            <h2 className="text-2xl text-[#2e2145]">Confirm QR pass send</h2>
+            <h2 className="text-2xl text-[#2e2145]">
+              {passConfirmAction.mode === 'reminder_qr' ? 'Confirm Reminder + QR send' : 'Confirm QR pass send'}
+            </h2>
+            {passConfirmAction.mode === 'reminder_qr' && passConfirmAction.guest.reminder4At && (
+              <p className="text-xs text-[#d24a00] bg-[#fff2ea] px-3 py-2 rounded-xl">
+                This guest already received Reminder + QR on {passConfirmAction.guest.reminder4Ist}. Confirming sends it
+                again.
+              </p>
+            )}
             <p className="text-sm text-[#4a3a68]">
-              This sends a real WhatsApp QR pass to{' '}
+              {passConfirmAction.mode === 'reminder_qr'
+                ? 'This sends a real WhatsApp reminder, with the QR pass, to'
+                : 'This sends a real WhatsApp QR pass to'}{' '}
               <span className="font-semibold text-[#2e2145]">{passConfirmAction.guest.name}</span>, number ending{' '}
               <span className="font-mono-num font-semibold text-[#2e2145]">
                 {passConfirmAction.guest.phone.slice(-4)}
