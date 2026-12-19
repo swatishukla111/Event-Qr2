@@ -4,6 +4,7 @@ import ExcelJS from 'exceljs';
 import express from 'express';
 import { describe, expect, it } from 'vitest';
 import { registerAppRoutes, reminder4AudienceWhere } from '../src/server/routes.ts';
+import { cleanTemplateParam } from '../src/server/tubelight.ts';
 import {
   checkPinRateLimit,
   clearPinAttempts,
@@ -4685,6 +4686,14 @@ describe('Reminder 4 and keeping everything after a restart', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('cleans a guest name before it goes into a WhatsApp message blank', () => {
+    expect(cleanTemplateParam('Dr. Asha\n Rao')).toBe('Dr. Asha Rao');
+    expect(cleanTemplateParam('  Dr.\tAsha      Rao \r\n')).toBe('Dr. Asha Rao');
+    expect(cleanTemplateParam('Dr. Asha\u00a0Rao')).toBe('Dr. Asha Rao');
+    expect(cleanTemplateParam('Dr. Asha Rao')).toBe('Dr. Asha Rao');
+    expect(cleanTemplateParam(' \n ')).toBe('');
   });
 
   it('after a restart of the live tool, asks for the saved copy first and never saves over it', () => {
