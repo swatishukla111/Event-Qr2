@@ -514,6 +514,17 @@ export async function templateNeedsHeaderImage(
 export const HEADER_IMAGE_REQUIRED_MESSAGE =
   'This WhatsApp template has a picture at the top, so a picture must be sent with it. Under "Header image / QR attachment" choose "Upload personalised image" and upload the picture (or pick another picture option), then send again.';
 
+/**
+ * WhatsApp refuses a message whose blank holds a line break, a tab or more than four spaces in a row
+ * (it is accepted first and dropped afterwards). Names pasted from Excel often carry these.
+ */
+export function cleanTemplateParam(value: string): string {
+  return String(value ?? '')
+    .replace(/[\r\n\t\u00a0\u200b-\u200d\ufeff]+/g, ' ')
+    .replace(/ {2,}/g, ' ')
+    .trim();
+}
+
 export function resolveTemplateBodyParams(
   bodyVarsMode: TemplateBodyVarsMode | undefined,
   guestName: string,
@@ -592,6 +603,8 @@ export async function sendWhatsAppTemplate(
       bodyParams = Array.from({ length: wanted }, (_, i) => have[i] ?? (params.guestName || 'Guest'));
     }
   }
+
+  bodyParams = bodyParams.map((p) => cleanTemplateParam(p) || 'Guest');
 
   const headerDisabled = spec?.headerFormat === 'NONE' || spec?.headerFormat === 'TEXT';
   let headerParams: string[] = !headerDisabled && params.headerImageUrl ? [params.headerImageUrl] : [];

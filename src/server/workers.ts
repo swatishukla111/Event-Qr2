@@ -236,6 +236,7 @@ function scheduleDeliveryReportFollowUp(
   phone: string,
   templateName: string,
   providerMessageId: string,
+  what: 'pass' | 'reminder_4' = 'pass',
 ): void {
   const timer = setTimeout(async () => {
     try {
@@ -277,6 +278,36 @@ function scheduleDeliveryReportFollowUp(
         now,
         messageLogId,
       );
+
+      if (what === 'reminder_4') {
+        // Reminder + QR: WhatsApp's own answer is shown on the guest, and a refused one can be sent again
+        if (dlr.status === 'failed') {
+          db.prepare(
+            `UPDATE guests
+             SET reminder_status = 'failed',
+                 reminder_4_at = NULL,
+                 last_error = ?,
+                 last_result = ?,
+                 needs_sheet_sync = 1,
+                 updated_at = ?
+             WHERE id = ?`,
+          ).run(friendlyErr, (dlr.errorDetail || friendlyErr).slice(0, 300), now, guestId);
+          scheduleImmediateSheetSync(db, eventId, undefined, guestId, 'dlr_failed');
+          logActivity(
+            db,
+            eventId,
+            'tubelight_dlr',
+            'reminder_4_failed',
+            `WhatsApp did not deliver Reminder + QR to guest #${guestId}: ${friendlyErr}`,
+          );
+        } else {
+          db.prepare(
+            `UPDATE guests SET reminder_status = ?, last_result = ?, updated_at = ? WHERE id = ?`,
+          ).run(dlr.status, `Delivery report: ${dlr.status}`, now, guestId);
+        }
+        notifyCloudDirty(db);
+        return;
+      }
 
       if (dlr.status === 'failed') {
         db.prepare(
@@ -940,6 +971,24 @@ export async function sendReminderToGuest(
     return { ok: false, error: reminderPhotoMissingMessage(wave) };
   }
 
+  if (wave === 4 && passUrl && event.practice_mode !== 1) {
+    // Same check as the QR pass message: WhatsApp must be able to open this guest's pass picture
+    const check = await verifyPublicPassUrl(passUrl);
+    if (!check.ok) {
+      const reason = check.reason || 'Pass picture link is not publicly reachable.';
+      db.prepare(
+        `INSERT INTO message_logs
+         (event_id, guest_id, guest_name, phone, kind, template_name, provider_message_id, status, error_code, error_detail, raw_response, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, '', 'failed', 'PASS_IMAGE_CHECK_FAILED', ?, ?, ?, ?)`,
+      ).run(event.id, guest.id, guest.name, guest.phone, logKind, templateName, reason, passUrl.slice(0, 400), now, now);
+      db.prepare(
+        `UPDATE guests SET reminder_status = 'failed', last_error = ?, last_result = ?, updated_at = ? WHERE id = ?`,
+      ).run(reason.slice(0, 300), reason.slice(0, 300), now, guest.id);
+      notifyCloudDirty(db);
+      return { ok: false, error: reason };
+    }
+  }
+
   const result = await sendWhatsAppTemplate(db, {
     toPhone: guest.phone,
     guestName: guest.name,
@@ -950,7 +999,7 @@ export async function sendReminderToGuest(
     bodyVarsMode,
   });
 
-  db.prepare(
+  const reminderLogInfo = db.prepare(
     `INSERT INTO message_logs
      (event_id, guest_id, guest_name, phone, kind, template_name, provider_message_id, status, error_code, error_detail, raw_response, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -993,6 +1042,19 @@ export async function sendReminderToGuest(
            updated_at = ?
        WHERE id = ?`,
     ).run(result.practice ? 'practice' : 'sent', now, wave, wave, now, result.rawSnippet.slice(0, 300), now, guest.id);
+    if (wave === 4 && !result.practice) {
+      // A minute later, ask Tubelight what WhatsApp did with it, so a refused message does not stay as "sent"
+      scheduleDeliveryReportFollowUp(
+        db,
+        Number(reminderLogInfo.lastInsertRowid),
+        guest.id,
+        event.id,
+        guest.phone,
+        templateName,
+        result.providerMessageId ?? '',
+        'reminder_4',
+      );
+    }
     scheduleImmediateSheetSync(db, event.id, undefined, guest.id, 'reminder_sent');
     notifyCloudDirty(db);
     return { ok: true };
