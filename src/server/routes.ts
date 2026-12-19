@@ -412,6 +412,19 @@ function serializeEvent(ev: EventRow, db?: Database.Database) {
   };
 }
 
+/**
+ * Who a bulk "Reminder + QR" goes to. 'all_guests' is everyone in the guest list, invited through this tool or not.
+ * The text is fixed here (never built from what the browser sends).
+ */
+export function reminder4AudienceWhere(audience: string): string {
+  if (audience === 'all_guests') return '1 = 1';
+  if (audience === 'yes_only') return "rsvp = 'yes'";
+  if (audience === 'not_checked_in') {
+    return "invite_status IN ('sent', 'delivered', 'read', 'practice') AND checked_in_at IS NULL";
+  }
+  return "invite_status IN ('sent', 'delivered', 'read', 'practice')";
+}
+
 function serializeGuest(g: GuestRow, deliveryMeta?: GuestDeliveryMeta) {
   return {
     id: g.id,
@@ -438,6 +451,8 @@ function serializeGuest(g: GuestRow, deliveryMeta?: GuestDeliveryMeta) {
     reminder2Ist: formatIst(g.reminder_2_at),
     reminder3At: g.reminder_3_at ?? null,
     reminder3Ist: formatIst(g.reminder_3_at),
+    reminder4At: g.reminder_4_at ?? null,
+    reminder4Ist: formatIst(g.reminder_4_at),
     checkinMsgStatus: g.checkin_msg_status || 'not_sent',
     checkinMsgAt: g.checkin_msg_at ?? null,
     checkinMsgIst: formatIst(g.checkin_msg_at),
@@ -1066,6 +1081,19 @@ export function registerAppRoutes(
       reminder4Sent: (
         db.prepare('SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ? AND reminder_4_at IS NOT NULL').get(ev.id) as { cnt: number }
       ).cnt,
+      // How many guests each choice in the "Send Reminder + QR" list would reach right now
+      reminder4Counts: Object.fromEntries(
+        ['all_guests', 'all', 'yes_only', 'not_checked_in'].map((a) => [
+          a,
+          (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ? AND ${reminder4AudienceWhere(a)} AND reminder_4_at IS NULL`,
+              )
+              .get(ev.id) as { cnt: number }
+          ).cnt,
+        ]),
+      ),
       registerUrl: `${baseUrl}/register/${encodeURIComponent(ev.slug)}`,
       registerQrUrl: `${baseUrl}/api/public/events/${encodeURIComponent(ev.slug)}/register-qr.png`,
       thankyouTemplateSet: Boolean((ev.template_thankyou || '').trim()),
@@ -4164,6 +4192,13 @@ export function registerAppRoutes(
       result = await sendReminderToGuest(db, ev, guest, baseUrl, 2);
     } else if (kind === 'reminder_3') {
       result = await sendReminderToGuest(db, ev, guest, baseUrl, 3);
+    } else if (kind === 'reminder_4') {
+      // Reminder + QR to this one guest. Pressed by hand, so it may be sent again to a guest who already has it.
+      if (!getEventExtras(db, ev.slug).reminder4Template) {
+        res.status(400).json({ error: 'Reminder + QR template name is empty. Type it and press Save first.' });
+        return;
+      }
+      result = await sendReminderToGuest(db, ev, guest, baseUrl, 4);
     } else if (kind === 'checkin_msg') {
       result = await sendCheckinMessageToGuest(db, ev, guest, baseUrl);
     } else if (kind === 'thankyou') {
@@ -5190,7 +5225,9 @@ export function registerAppRoutes(
     } else {
       // Reminder waves 1, 2, 3 — strictly sends ONLY to eligible guests who have NOT received that wave yet
       const baseInvited =
-        audience === 'yes_only'
+        kind === 'reminder_4'
+          ? reminder4AudienceWhere(audience)
+          : audience === 'yes_only'
           ? "rsvp = 'yes'"
           : audience === 'not_checked_in'
             ? "invite_status IN ('sent', 'delivered', 'read', 'practice') AND checked_in_at IS NULL"
