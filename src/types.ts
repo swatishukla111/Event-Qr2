@@ -187,6 +187,8 @@ export interface GuestItem {
   reminder2Ist: string;
   reminder3At: string | null;
   reminder3Ist: string;
+  reminder4At?: string | null;
+  reminder4Ist?: string;
   checkinMsgStatus: string;
   checkinMsgAt: string | null;
   checkinMsgIst: string;
