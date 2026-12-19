@@ -3,7 +3,7 @@ import http from 'node:http';
 import ExcelJS from 'exceljs';
 import express from 'express';
 import { describe, expect, it } from 'vitest';
-import { registerAppRoutes } from '../src/server/routes.ts';
+import { registerAppRoutes, reminder4AudienceWhere } from '../src/server/routes.ts';
 import {
   checkPinRateLimit,
   clearPinAttempts,
@@ -4649,6 +4649,39 @@ describe('Reminder 4 and keeping everything after a restart', () => {
 
       // It is part of the saved copy
       expect(JSON.stringify(buildWorkspaceBackupSnapshot(db))).toContain('"reminder4At"');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('bulk Reminder + QR can go to everyone in the guest list, invited through the tool or not', () => {
+    const db = createDatabase(':memory:');
+    try {
+      const ev = ensureDefaultEvent(db);
+      const now = new Date().toISOString();
+      const add = db.prepare(
+        `INSERT INTO guests (event_id, name, phone, phone_last10, pass_id, invite_status, rsvp, checked_in_at, reminder_4_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      add.run(ev.id, 'Invited', '919811100051', '9811100051', 'SSO5551abc', 'sent', '', null, null, now, now);
+      add.run(ev.id, 'Never invited', '919811100052', '9811100052', 'SSO5552abc', 'not_invited', '', null, null, now, now);
+      add.run(ev.id, 'Said yes', '919811100053', '9811100053', 'SSO5553abc', 'not_invited', 'yes', null, null, now, now);
+      add.run(ev.id, 'Arrived', '919811100054', '9811100054', 'SSO5554abc', 'delivered', 'yes', now, null, now, now);
+      add.run(ev.id, 'Has it', '919811100055', '9811100055', 'SSO5555abc', 'sent', '', null, now, now, now);
+      const count = (audience: string) =>
+        (
+          db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM guests WHERE event_id = ? AND pass_id LIKE 'SSO555%' AND ${reminder4AudienceWhere(audience)} AND reminder_4_at IS NULL`,
+            )
+            .get(ev.id) as { cnt: number }
+        ).cnt;
+      expect(count('all_guests')).toBe(4); // everyone except the guest who already has it
+      expect(count('all')).toBe(2);
+      expect(count('')).toBe(2); // the older "everyone invited" choice is unchanged
+      expect(count('yes_only')).toBe(2);
+      expect(count('not_checked_in')).toBe(1);
+      expect(reminder4AudienceWhere("x'; DROP TABLE guests; --")).toBe(reminder4AudienceWhere('all'));
     } finally {
       db.close();
     }
